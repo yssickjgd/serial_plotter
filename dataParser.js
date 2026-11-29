@@ -69,6 +69,13 @@ class DataParser {
     }
 
     getTypeLength() { return DataParser.TYPE_LENGTH[this.dataType]; }
+    _displayTime(timestamp) {
+        if (timestamp !== this.displayTimestamp) {
+            this.displayTimestamp = timestamp;
+            this.displayTime = _fmtTime(new Date(timestamp));
+        }
+        return this.displayTime;
+    }
     reset() {
         this.readOffset = 0; this.writeOffset = 0;
         this.bufferBaseByte = this.nextByte;
@@ -81,7 +88,7 @@ class DataParser {
         const metadata = this._sourceMetadata(this.readOffset, pending.length);
         this.reset();
         if (pending.length && this.onFrameError)
-            this._notify(this.onFrameError, reason, _fmtTime(new Date(metadata.timestamp)), pending, metadata);
+            this._notify(this.onFrameError, reason, this._displayTime(metadata.timestamp), pending, metadata);
     }
 
     appendData(data, metadata = {}) {
@@ -95,8 +102,7 @@ class DataParser {
         if (this.readOffset === this.writeOffset) this.bufferBaseByte = byteOffset;
         this.nextByte = source.endByte;
         this.sourceSpans.push(source);
-        const time = _fmtTime(new Date(timestamp));
-        if (this.onRawData) this._notify(this.onRawData, data, time, source);
+        if (this.onRawData) this._notify(this.onRawData, data, this._displayTime(timestamp), source);
         this._reserve(data.length);
         this.buffer.set(data, this.writeOffset);
         this.writeOffset += data.length;
@@ -151,7 +157,7 @@ class DataParser {
             const metadata = this._sourceMetadata(rejectedStart, discarded.length);
             rejectedStart = -1;
             if (this.onFrameError) this._notify(this.onFrameError,
-                'footer', _fmtTime(new Date(metadata.timestamp)), discarded, metadata);
+                'footer', this._displayTime(metadata.timestamp), discarded, metadata);
         };
         while (this.writeOffset - this.readOffset >= frameLen) {
             const start = this.readOffset;
@@ -173,7 +179,7 @@ class DataParser {
                     this.failCount++;
                     if (this.onFrameError) {
                         const metadata = this._sourceMetadata(start, frameLen);
-                        this._notify(this.onFrameError, 'checksum', _fmtTime(new Date(metadata.timestamp)), frame, metadata);
+                        this._notify(this.onFrameError, 'checksum', this._displayTime(metadata.timestamp), frame, metadata);
                     }
                     this.readOffset += frameLen;
                     continue;
@@ -187,7 +193,7 @@ class DataParser {
             if (this.onFrameParsed) {
                 const metadata = this._sourceMetadata(start, frameLen);
                 if (this.integer64Layout) metadata.integer64Layout = this.integer64Layout;
-                this._notify(this.onFrameParsed, values, _fmtTime(new Date(metadata.timestamp)),
+                this._notify(this.onFrameParsed, values, this._displayTime(metadata.timestamp),
                     frame, metadata.timestamp, metadata);
             }
             this.readOffset += frameLen;

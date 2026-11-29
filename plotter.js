@@ -1500,6 +1500,13 @@ class Plotter {
         if ((!this.isPaused || this._viewDirty) && this._dirty &&
             (!this.maxDrawFps || now - this._lastDraw >= 1000 / this.maxDrawFps) &&
             (this.displayMode === 'time' || this._viewDirty || spectrumDue)) {
+            // A data-only update can start the next transform without painting the
+            // previous spectrum again. Interaction and the first paint still draw immediately.
+            if (this.displayMode !== 'time' && !this._viewDirty && this._fftCache.size &&
+                this.fftWorkerPool && !this.frames.responseMode && this.frames.length) {
+                this._computeFftForVisibleChannels();
+                if (this._fftPending) return; // Completion or failure invalidates the view.
+            }
             this.draw();
         }
         this._scheduleRender();

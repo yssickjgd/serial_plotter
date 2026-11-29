@@ -159,8 +159,17 @@ test('worker spectra accept the next snapshot immediately after completion while
     f.flush(1000 / 144);
     assert.equal(requests.length, 2, 'completed FFT work may immediately yield to the next input snapshot');
     assert.equal(plot.completedSpectrumDraws, 1);
+    // Settle the second transform before a data-only invalidation. Requesting
+    // the next snapshot must leave the already-presented picture alone.
+    requests[1](f.context.SerialPlotter.prepareFrequencySeries(Float64Array.of(0, 1, 0, 1), false, 'hann'));
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    f.flush(1000 / 144);
+    const settledDraws = plot.completedDraws;
+    frames.append([7]); plot.onDataChanged(); f.flush(1000 / 144);
+    assert.equal(requests.length, 3);
+    assert.equal(plot.completedDraws, settledDraws);
     plot.dispose();
-    requests[1]?.(f.context.SerialPlotter.prepareFrequencySeries(Float64Array.of(0, 1, 0, 1), false, 'hann'));
+    requests[2](f.context.SerialPlotter.prepareFrequencySeries(Float64Array.of(0, 1, 0, 1), false, 'hann'));
     for (let i = 0; i < 8; i++) await Promise.resolve();
     assert.equal(f.pending.size, 0, 'a late result cannot redraw a destroyed view');
 });

@@ -157,11 +157,13 @@ function createHistoryTaskProcessor(task, dependencies) {
             step() {
                 const spectrum = dependencies.prepareFrequencySeries(task.values,
                     task.removeDc === true, task.windowType);
-                result = { ...spectrum, mags: Float64Array.from(spectrum.mags),
-                    phases: Float64Array.from(spectrum.phases ?? []),
-                    logMags: Float64Array.from(spectrum.mags,
-                        value => value > 0 && Number.isFinite(value) ? Math.log10(value) : NaN),
-                    unwrappedPhases: Float64Array.from(dependencies.unwrapPhaseDegrees(spectrum.phases ?? [])) };
+                const mags = new Float64Array(spectrum.mags), phases = new Float64Array(spectrum.phases ?? []);
+                const logMags = new Float64Array(mags.length);
+                for (let i = 0; i < mags.length; i++)
+                    logMags[i] = mags[i] > 0 && Number.isFinite(mags[i]) ? Math.log10(mags[i]) : NaN;
+                const unwrappedPhases = new Float64Array(phases.length);
+                dependencies.unwrapPhaseDegrees(phases, unwrappedPhases);
+                result = { ...spectrum, mags, phases, logMags, unwrappedPhases };
                 return true;
             },
             result() { return result; }
@@ -573,7 +575,10 @@ class HistoryWorkerPool {
         if (rows < 64 || !columns || bytes > maxWaveletGridBytes ||
             (rows * columns < 262144 && inverseSamples < 262144 && rows * task.values.length < 2097152)) return;
         const denseGrid = bytes > 128 * 1048576;
-        const largeInverse = rows >= 256 && inverseSamples >= 1500000;
+        // A full-column transform also produces magnitude and phase for every cell.
+        // Count that work when allocating lanes for grids that fit the memory budget.
+        const largeInverse = (rows >= 256 && inverseSamples >= 1500000) ||
+            (rows >= 128 && inverseSamples + rows * columns >= 1800000);
         let lanes = Math.min(free, 4);
         if (denseGrid || largeInverse) {
             const { nextPow2 } = typeof module !== 'undefined' ? require('./spectrum') : globalThis.SerialPlotter;

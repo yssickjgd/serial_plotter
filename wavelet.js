@@ -446,7 +446,15 @@
                     for (; column < limit; column++) {
                         const i = run.centers[column - run.from], index = row * columns + column;
                         const re = rowRe[i], im = -rowIm[i];
-                        const magnitude = (complex ? Math.hypot(re, im) : Math.abs(re)) * gain;
+                        // Squaring ordinary sensor values stays in the normal Float64
+                        // range. Use scaled hypot for extreme exponents to retain accuracy.
+                        let modulus = Math.abs(re);
+                        if (complex) {
+                            const square = re * re + im * im;
+                            modulus = square >= 2.2250738585072014e-308 && square < Infinity
+                                ? Math.sqrt(square) : Math.hypot(re, im);
+                        }
+                        const magnitude = modulus * gain;
                         if (!Number.isFinite(magnitude)) continue;
                         output.magnitude[index] = magnitude;
                         if (!complex) output.sign[index] = Math.sign(re);

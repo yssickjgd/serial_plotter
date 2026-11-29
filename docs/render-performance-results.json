@@ -1,0 +1,1259 @@
+{
+  "baseline": {
+    "single": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.165,
+          "p95": 1.215
+        },
+        "timeLag": {
+          "n": 1400,
+          "median": 0,
+          "p95": 0
+        },
+        "parse": {
+          "n": 2798,
+          "median": 0.035,
+          "p95": 0.095
+        },
+        "timeDraw": {
+          "n": 1399,
+          "median": 0.33,
+          "p95": 0.58
+        }
+      },
+      "runs": [
+        {
+          "scenario": "single",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        },
+        {
+          "scenario": "single",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 699
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        }
+      ]
+    },
+    "overview": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.29,
+          "p95": 1.465
+        },
+        "timeLag": {
+          "n": 5600,
+          "median": 0,
+          "p95": 0
+        },
+        "fftLag": {
+          "n": 2800,
+          "median": 0,
+          "p95": 10
+        },
+        "timeDraw": {
+          "n": 5600,
+          "median": 0.185,
+          "p95": 0.39
+        },
+        "fftDraw": {
+          "n": 4621,
+          "median": 0.335,
+          "p95": 0.58
+        },
+        "fftQueue": {
+          "n": 2800,
+          "median": 0.015,
+          "p95": 0.04
+        },
+        "fftCompute": {
+          "n": 2800,
+          "median": 0.82,
+          "p95": 1.48
+        },
+        "fftTransferAndDelivery": {
+          "n": 2800,
+          "median": 1.09,
+          "p95": 1.985
+        },
+        "parse": {
+          "n": 2796,
+          "median": 0.04,
+          "p95": 0.08
+        }
+      },
+      "runs": [
+        {
+          "scenario": "overview",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 699
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 699
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        },
+        {
+          "scenario": "overview",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 699
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        }
+      ]
+    },
+    "wavelet": {
+      "metrics": {
+        "timeDraw": {
+          "n": 5597,
+          "median": 0.285,
+          "p95": 0.535
+        },
+        "fftDraw": {
+          "n": 4478,
+          "median": 0.46,
+          "p95": 0.84
+        },
+        "replayLate": {
+          "n": 1400,
+          "median": 0.415,
+          "p95": 3.295
+        },
+        "timeLag": {
+          "n": 5600,
+          "median": 0,
+          "p95": 0
+        },
+        "fftLag": {
+          "n": 2800,
+          "median": 0,
+          "p95": 10
+        },
+        "cwtLag": {
+          "n": 1400,
+          "median": 140,
+          "p95": 190
+        },
+        "parse": {
+          "n": 2798,
+          "median": 0.055,
+          "p95": 0.11
+        },
+        "fftQueue": {
+          "n": 2795,
+          "median": 0.015,
+          "p95": 0.035
+        },
+        "fftCompute": {
+          "n": 2795,
+          "median": 1.61,
+          "p95": 1.85
+        },
+        "fftTransferAndDelivery": {
+          "n": 2795,
+          "median": 1.435,
+          "p95": 3.765
+        },
+        "cwtDraw": {
+          "n": 146,
+          "median": 2.355,
+          "p95": 3.695
+        },
+        "waveletQueue": {
+          "n": 584,
+          "median": 0.01,
+          "p95": 0.04
+        },
+        "waveletCompute": {
+          "n": 584,
+          "median": 59.465,
+          "p95": 97.845
+        },
+        "waveletTransferAndDelivery": {
+          "n": 584,
+          "median": 0.43,
+          "p95": 4.375
+        }
+      },
+      "runs": [
+        {
+          "scenario": "wavelet",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 699
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 699
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 699
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 697
+            },
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 73
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        },
+        {
+          "scenario": "wavelet",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 699
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 73
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        }
+      ]
+    }
+  },
+  "waveletOnly": {
+    "single": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.25,
+          "p95": 1.455
+        },
+        "timeLag": {
+          "n": 1400,
+          "median": 0,
+          "p95": 0
+        },
+        "parse": {
+          "n": 2800,
+          "median": 0.04,
+          "p95": 0.095
+        },
+        "timeDraw": {
+          "n": 1400,
+          "median": 0.405,
+          "p95": 0.68
+        }
+      },
+      "runs": [
+        {
+          "scenario": "single",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        },
+        {
+          "scenario": "single",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        }
+      ]
+    },
+    "overview": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.235,
+          "p95": 1.7
+        },
+        "timeLag": {
+          "n": 5600,
+          "median": 0,
+          "p95": 0
+        },
+        "fftLag": {
+          "n": 2800,
+          "median": 0,
+          "p95": 10
+        },
+        "parse": {
+          "n": 2800,
+          "median": 0.05,
+          "p95": 0.105
+        },
+        "fftDraw": {
+          "n": 4611,
+          "median": 0.47,
+          "p95": 0.84
+        },
+        "timeDraw": {
+          "n": 5600,
+          "median": 0.275,
+          "p95": 0.525
+        },
+        "fftQueue": {
+          "n": 2800,
+          "median": 0.02,
+          "p95": 0.04
+        },
+        "fftCompute": {
+          "n": 2800,
+          "median": 1.5,
+          "p95": 1.785
+        },
+        "fftTransferAndDelivery": {
+          "n": 2800,
+          "median": 1.195,
+          "p95": 3.04
+        }
+      },
+      "runs": [
+        {
+          "scenario": "overview",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 701
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 701
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        },
+        {
+          "scenario": "overview",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 701
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 701
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        }
+      ]
+    },
+    "wavelet": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 1.165,
+          "p95": 6.215
+        },
+        "timeLag": {
+          "n": 5600,
+          "median": 0,
+          "p95": 0
+        },
+        "fftLag": {
+          "n": 2800,
+          "median": 10,
+          "p95": 10
+        },
+        "cwtLag": {
+          "n": 1400,
+          "median": 120,
+          "p95": 160
+        },
+        "parse": {
+          "n": 2800,
+          "median": 0.07,
+          "p95": 0.13
+        },
+        "timeDraw": {
+          "n": 5548,
+          "median": 0.365,
+          "p95": 0.655
+        },
+        "fftDraw": {
+          "n": 3899,
+          "median": 0.67,
+          "p95": 1.1
+        },
+        "fftQueue": {
+          "n": 2770,
+          "median": 0.02,
+          "p95": 0.04
+        },
+        "fftCompute": {
+          "n": 2770,
+          "median": 1.895,
+          "p95": 2.085
+        },
+        "fftTransferAndDelivery": {
+          "n": 2770,
+          "median": 2.63,
+          "p95": 5.435
+        },
+        "cwtDraw": {
+          "n": 170,
+          "median": 3.48,
+          "p95": 4.52
+        },
+        "waveletQueue": {
+          "n": 1020,
+          "median": 0.015,
+          "p95": 0.055
+        },
+        "waveletCompute": {
+          "n": 1020,
+          "median": 46.425,
+          "p95": 79.435
+        },
+        "waveletTransferAndDelivery": {
+          "n": 1020,
+          "median": 1.945,
+          "p95": 5.805
+        }
+      },
+      "runs": [
+        {
+          "scenario": "wavelet",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 696
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 695
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 696
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 695
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 695
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 692
+            },
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 86
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        },
+        {
+          "scenario": "wavelet",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 692
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 691
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 692
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 691
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 692
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 691
+            },
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 84
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        }
+      ]
+    }
+  },
+  "final": {
+    "single": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.28,
+          "p95": 1.305
+        },
+        "timeLag": {
+          "n": 1400,
+          "median": 0,
+          "p95": 0
+        },
+        "parse": {
+          "n": 2800,
+          "median": 0.03,
+          "p95": 0.08
+        },
+        "timeDraw": {
+          "n": 1400,
+          "median": 0.32,
+          "p95": 0.52
+        }
+      },
+      "runs": [
+        {
+          "scenario": "single",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        },
+        {
+          "scenario": "single",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        }
+      ]
+    },
+    "overview": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.46,
+          "p95": 1.965
+        },
+        "timeLag": {
+          "n": 5600,
+          "median": 0,
+          "p95": 0
+        },
+        "fftLag": {
+          "n": 2800,
+          "median": 0,
+          "p95": 10
+        },
+        "parse": {
+          "n": 2800,
+          "median": 0.035,
+          "p95": 0.08
+        },
+        "timeDraw": {
+          "n": 5600,
+          "median": 0.2,
+          "p95": 0.405
+        },
+        "fftQueue": {
+          "n": 2800,
+          "median": 0.015,
+          "p95": 0.035
+        },
+        "fftCompute": {
+          "n": 2800,
+          "median": 0.625,
+          "p95": 1.1
+        },
+        "fftTransferAndDelivery": {
+          "n": 2800,
+          "median": 0.45,
+          "p95": 2.455
+        },
+        "fftDraw": {
+          "n": 2796,
+          "median": 0.4,
+          "p95": 0.725
+        }
+      },
+      "runs": [
+        {
+          "scenario": "overview",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 699
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 699
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        },
+        {
+          "scenario": "overview",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 700
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 699
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 699
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        }
+      ]
+    },
+    "wavelet": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.77,
+          "p95": 4.56
+        },
+        "timeLag": {
+          "n": 5600,
+          "median": 0,
+          "p95": 0
+        },
+        "fftLag": {
+          "n": 2800,
+          "median": 0,
+          "p95": 10
+        },
+        "cwtLag": {
+          "n": 1400,
+          "median": 100,
+          "p95": 130
+        },
+        "parse": {
+          "n": 2799,
+          "median": 0.05,
+          "p95": 0.105
+        },
+        "fftDraw": {
+          "n": 2790,
+          "median": 0.575,
+          "p95": 1.04
+        },
+        "timeDraw": {
+          "n": 5584,
+          "median": 0.31,
+          "p95": 0.57
+        },
+        "fftQueue": {
+          "n": 2792,
+          "median": 0.015,
+          "p95": 0.04
+        },
+        "fftCompute": {
+          "n": 2792,
+          "median": 1.145,
+          "p95": 1.32
+        },
+        "fftTransferAndDelivery": {
+          "n": 2792,
+          "median": 1.435,
+          "p95": 4.745
+        },
+        "cwtDraw": {
+          "n": 208,
+          "median": 2.75,
+          "p95": 3.925
+        },
+        "waveletQueue": {
+          "n": 1248,
+          "median": 0.015,
+          "p95": 0.045
+        },
+        "waveletCompute": {
+          "n": 1248,
+          "median": 38.285,
+          "p95": 66.19
+        },
+        "waveletTransferAndDelivery": {
+          "n": 1248,
+          "median": 0.78,
+          "p95": 4.38
+        }
+      },
+      "runs": [
+        {
+          "scenario": "wavelet",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 697
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 103
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        },
+        {
+          "scenario": "wavelet",
+          "counts": [
+            14500,
+            14500
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 0,
+              "kind": "time",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 1,
+              "kind": "time",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 0,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 698
+            },
+            {
+              "source": 1,
+              "kind": "fft",
+              "last": 14499,
+              "updates": 697
+            },
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 105
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ]
+        }
+      ]
+    }
+  }
+}

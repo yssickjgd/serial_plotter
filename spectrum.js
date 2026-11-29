@@ -18,13 +18,27 @@ function fftInPlace(re, im, plan, outputStages, repeat = 1) {
                 }
             }
         }
+        let firstHalf = repeat;
         if (repeat > 1) {
-            for (let i = 0; i < n; i += repeat) {
-                const real = re[i], imag = im[i];
-                for (let j = i + 1; j < i + repeat; j++) { re[j] = real; im[j] = imag; }
+            // All early butterflies duplicate one seed. Combine the two seed
+            // groups directly in the next stage, avoiding a full-array copy.
+            if (repeat < n) {
+                const len = 2 * repeat;
+                for (let start = 0; start < n; start += len) {
+                    const ar = re[start], ai = im[start], br = re[start + repeat], bi = im[start + repeat];
+                    for (let j = 0; j < repeat; j++) {
+                        const a = start + j, b = a + repeat, w = len + 2 * j;
+                        const vr = br * twiddles[w] - bi * twiddles[w + 1];
+                        const vi = br * twiddles[w + 1] + bi * twiddles[w];
+                        re[a] = ar + vr; im[a] = ai + vi; re[b] = ar - vr; im[b] = ai - vi;
+                    }
+                }
+                firstHalf = len;
+            } else {
+                re.fill(re[0]); im.fill(im[0]);
             }
         }
-        for (let half = repeat, stage = Math.log2(repeat); half < n; half *= 2, stage++) {
+        for (let half = firstHalf, stage = Math.log2(firstHalf); half < n; half *= 2, stage++) {
             const len = half * 2;
             const needed = outputStages?.[stage];
             if (needed) {

@@ -80,13 +80,17 @@ function decibelMagnitude(value, factor = 20) {
     return value > 0 && Number.isFinite(value) ? factor * Math.log10(value) : NaN;
 }
 
-function unwrapPhaseDegrees(phases) {
+function unwrapPhaseDegrees(phases, output) {
+    if (!Number.isSafeInteger(phases.length)) phases = Array.from(phases);
+    output ??= new Array(phases.length);
     let previous = null, offset = 0;
-    return Array.from(phases, value => {
-        if (!Number.isFinite(value)) { previous = null; offset = 0; return NaN; }
+    for (let i = 0; i < phases.length; i++) {
+        const value = phases[i];
+        if (!Number.isFinite(value)) { previous = null; offset = 0; output[i] = NaN; continue; }
         if (previous !== null) offset -= Math.round((value - previous) / 360) * 360;
-        previous = value; return value + offset;
-    });
+        previous = value; output[i] = value + offset;
+    }
+    return output;
 }
 
 const SystemResponse = { prepareSystemResponse, decibelMagnitude, unwrapPhaseDegrees };
