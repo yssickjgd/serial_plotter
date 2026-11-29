@@ -98,6 +98,7 @@
                     if (task.kind === 'wavelet') {
                         task.profileGpu = scenario.endsWith('profile');
                         task.residentColors = scenario.startsWith('full-resident');
+                        if (scenario.endsWith('-serial')) task.previousPhasePeak = undefined;
                     }
                     return submit.call(this, task, options).then(result => {
                         if (result.resident) lastTask = { task, result };
@@ -106,6 +107,10 @@
                             record(result.gpuRows ? 'gpuWindow' : 'cpuWindow', now()-t);
                             if (result.gpuRows && !comparison) comparison = { task, result };
                             if (result.gpuReadBytes) record('readBytes', result.gpuReadBytes);
+                            if (result.resident?.phaseVisible) {
+                                record('phaseEarlyHit', Number(!!result.resident.phaseEarlyHit));
+                                if (result.resident.phaseWaitMs !== undefined) record('phaseWait', result.resident.phaseWaitMs);
+                            }
                             for (const [key, ms] of Object.entries(result.gpuTimings ?? {})) record(key, ms);
                         }
                         return result;
@@ -188,9 +193,11 @@
             const cpu = { ...snapshot, result: processor.result(), gridKey:null, scaleKey:null, hatchingKey:null };
             // The old path uses the same Float32 high rows and the Canvas 2D palette.
             // Repeat this frozen window explicitly after timing to compare like with like.
+            const referenceRows = scenario.endsWith('-phase-overlap') ?
+                Math.min(Math.floor(cpu.result.fullRows/2), Math.floor(1600000/cpu.result.columns)) : snapshot.result.gpuRows;
             const legacyResult = await app.service.workerPool._runParallelWavelet(
                 { ...lastTask.task, residentColors:false, profileGpu:false },cpu.result.fullRows,1,
-                [{rowStart:0,rowEnd:cpu.result.fullRows-snapshot.result.gpuRows}].values(),undefined,snapshot.result.gpuRows);
+                [{rowStart:0,rowEnd:cpu.result.fullRows-referenceRows}].values(),undefined,referenceRows);
             if (!legacyResult.gpuRows || legacyResult.resident) throw Error('Legacy GPU reference unavailable');
             const legacy = { ...cpu, result:legacyResult };
             const W = SerialPlotter.WaveletPlot;
@@ -203,7 +210,7 @@
                     if (visible(i) !== expected) throw Error('Phase mask differs at cell ' + i);
                     if (!expected) blanks++;
                 }
-                phaseCheck = { cells:legacyResult.magnitude.length, blanks };
+                phaseCheck = { cells:legacyResult.magnitude.length, blanks, early:!!snapshot.result.resident.phaseEarlyHit };
             }
             const comparePixels = (mode, reference = cpu) => {
                 const phase = mode === 'phase';
@@ -255,6 +262,25 @@
             currentView.renderNow(false,true);
             if (currentView.waveletLayer.canvas !== currentView.waveletCanvas) throw Error('CPU canvas fallback failed');
             pixels.hoverAndFallback = true;
+            if (scenario.endsWith('-phase-overlap')) {
+                // Force a stale peak outside the candidate band on this exact
+                // window. The definitive classification must still match the baseline.
+                const gpuCount = snapshot.result.gpuRows, rows = cpu.result.fullRows;
+                const retried = await app.service.workerPool._runParallelWavelet(
+                    { ...lastTask.task, previousPhasePeak:snapshot.result.peak*8, profileGpu:false },
+                    rows,1,[{rowStart:0,rowEnd:rows-gpuCount}].values(),undefined,gpuCount);
+                if (!retried.resident?.phaseVisible || retried.resident.phaseEarlyHit !== false)
+                    throw Error('Out-of-band phase threshold did not use exact classification');
+                const sameScale = retried.resident.phaseScale;
+                if (sameScale.min !== snapshot.result.resident.phaseScale.min || sameScale.max !== snapshot.result.resident.phaseScale.max)
+                    throw Error('Color scale changed after exact phase retry');
+                for (let i=0; i<legacyResult.magnitude.length; i++) {
+                    if (retried.resident.phaseVisible(i) !== snapshot.result.resident.phaseVisible(i))
+                        throw Error('Phase retry changed visibility at cell ' + i);
+                }
+                retried.resident.release();
+                phaseCheck.peakJumpMatches = true;
+            }
         }
         const accuracy = comparison && checkCoefficients(comparison.task, comparison.result);
         return { scenario, counts, parseErrors, sha256: sha256.join('/'), widgets, browser:navigator.userAgent, accuracy, pixels, phaseCheck,

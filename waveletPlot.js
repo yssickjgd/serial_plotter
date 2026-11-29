@@ -290,7 +290,8 @@
                     values: frames.copyChannel?.(channel, inputStart, inputEnd) ??
                         Float64Array.from({ length: inputEnd - inputStart }, (_, i) => frames.getValue(channel, inputStart + i)) };
                 return { kind: 'wavelet', ...samples, ...gridOptions, edgeExtension, removeDc, visibleStart: start - inputStart,
-                    residentColors: !this.cpuDisplayOnly, needMagnitudes, phaseSummary };
+                    residentColors: !this.cpuDisplayOnly, needMagnitudes, phaseSummary,
+                    previousPhasePeak: phaseSummary ? this.snapshot?.result.peak : undefined };
             };
             const snapshot = { key, rate, t0, lastTime, resolutionKey: this.resolutionKey, ...position,
                 coverage: [t0 + first / rate, t0 + last / rate] };

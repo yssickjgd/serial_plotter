@@ -108,10 +108,109 @@ struct Params { columns:u32, split:u32, width:u32, phase:u32, factor:f32, low:f3
         return device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
             entries: buffers.map((buffer, i) => ({ binding:i, resource:{ buffer } })) });
     }
+    // Only the band around the previous threshold can need individual values.
+    // Both bounds and the final comparison are in the GPU coefficients' native units.
+    const phaseCandidateLimit = 1024;
+    const earlyPhaseShader = `
+struct Candidates { count:atomic<u32>, minStrong:atomic<u32>, cells:array<vec2u> }
+@group(0) @binding(0) var<storage,read> polar:array<vec2f>;
+@group(0) @binding(1) var<storage,read> bounds:array<vec2u>;
+@group(0) @binding(2) var<storage,read_write> mask:array<u32>;
+@group(0) @binding(3) var<uniform> params:vec4u;
+@group(0) @binding(4) var<storage,read_write> candidates:Candidates;
+@compute @workgroup_size(64)
+fn classify(@builtin(global_invocation_id) id:vec3u) {
+    let row=id.y; let words=(params.x+31u)/32u;
+    if (id.x >= words) { return; }
+    let first=id.x*32u; let limits=bounds[row];
+    var bits=0u; var smallest=0x7f800000u;
+    for (var col=max(first,limits.x); col<min(first+32u,limits.y); col++) {
+        let index=row*params.x+col;
+        let mag=bitcast<u32>(polar[index].x);
+        if (mag==0u || mag<params.y) { continue; }
+        if (mag>=params.z) {
+            bits |= 1u << (col-first);
+            smallest=min(smallest,mag);
+        } else {
+            let slot=atomicAdd(&candidates.count,1u);
+            if (slot<params.w) { candidates.cells[slot]=vec2u(index,mag); }
+        }
+    }
+    mask[row*words+id.x]=bits;
+    if (smallest!=0x7f800000u) { atomicMin(&candidates.minStrong,smallest); }
+}`;
     function phaseCutoff(threshold, factor) {
         const value = Float32Array.of(threshold/factor), bits = new Uint32Array(value.buffer);
         if (value[0]*factor < threshold) bits[0]++;
         return bits[0];
+    }
+    async function readEarlyPhase(api, device, polar, bounds, rawRanges, rows, columns, lower, upper, profile) {
+        const pipeline = await (api.earlyPhase ??= device.createComputePipelineAsync({ layout:'auto',
+            compute:{module:device.createShaderModule({code:earlyPhaseShader}),entryPoint:'classify'} }));
+        const words = Math.ceil(columns/32), maskBytes = rows*words*4, rangeBytes = rows*8;
+        const candidateBytes = 8 + phaseCandidateLimit*8;
+        const params = upload(device, Uint32Array.of(columns, lower, upper, phaseCandidateLimit), GPUBufferUsage.UNIFORM);
+        const mask = device.createBuffer({size:maskBytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+        const candidates = device.createBuffer({size:candidateBytes,
+            usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});
+        const bytes = rangeBytes + maskBytes + candidateBytes;
+        const staging = device.createBuffer({size:bytes,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+        try {
+            device.queue.writeBuffer(candidates,0,Uint32Array.of(0,0x7f800000));
+            const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+            pass.setPipeline(pipeline);
+            pass.setBindGroup(0,binding(device,pipeline,[polar,bounds,mask,params,candidates]));
+            pass.dispatchWorkgroups(Math.ceil(words/64),rows); pass.end();
+            if (profile) { device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone(); }
+            const start = performance.now(), copy = profile ? device.createCommandEncoder() : encoder;
+            copy.copyBufferToBuffer(rawRanges,0,staging,0,rangeBytes);
+            copy.copyBufferToBuffer(mask,0,staging,rangeBytes,maskBytes);
+            copy.copyBufferToBuffer(candidates,0,staging,rangeBytes+maskBytes,candidateBytes);
+            device.queue.submit([copy.finish()]);
+            await staging.mapAsync(GPUMapMode.READ);
+            const readMs = performance.now()-start;
+            const data = staging.getMappedRange().slice(0), offset = rangeBytes+maskBytes;
+            return { lower, upper, bytes, readMs, ranges:new Float32Array(data,0,rows*2),
+                mask:new Uint32Array(data,rangeBytes,rows*words), integers:new Uint32Array(data,offset),
+                values:new Float32Array(data,offset) };
+        } finally { params.destroy(); mask.destroy(); candidates.destroy(); staging.destroy(); }
+    }
+    function publishPhase(result, split, threshold, bits, min) {
+        const { columns } = result, words = Math.ceil(columns/32), magnitudes = result.resident.cpuMagnitude;
+        for (let i = 0; i < split*columns; i++) {
+            const value = magnitudes[i];
+            if (value > 0 && value >= threshold && value < min) min = value;
+        }
+        result.resident.phaseScale = { min:Number.isFinite(min) ? min : 0, max:result.peak };
+        result.resident.phaseVisible = index => {
+            const row = Math.floor(index/columns);
+            if (row < split) return magnitudes[index] > 0 && magnitudes[index] >= threshold;
+            const column = index % columns;
+            return !!(bits[(row-split)*words+(column>>>5)] & (1 << (column%32)));
+        };
+    }
+    function finishEarlyPhase(packet, result, split, factor) {
+        const { ranges, integers, values, mask } = packet;
+        const count = integers[0];
+        if (count > phaseCandidateLimit) return false;
+        let peak = result.peak, low = result.minMagnitude;
+        for (let i=0; i<ranges.length; i+=2) if (ranges[i] <= ranges[i+1]) {
+            low = Math.min(low,ranges[i]*factor);
+            peak = Math.max(peak,ranges[i+1]*factor);
+        }
+        const threshold = peak*1e-4, cut = phaseCutoff(threshold,factor);
+        if (cut < packet.lower || cut > packet.upper) return false;
+        const columns = result.columns, words = Math.ceil(columns/32);
+        let min = values[1]*factor;
+        for (let i=2; i<2+count*2; i+=2) if (integers[i+1]>=cut) {
+            const index = integers[i], col = index%columns;
+            mask[Math.floor(index/columns)*words+(col>>>5)] |= 1 << (col%32);
+            min = Math.min(min,values[i+1]*factor);
+        }
+        result.peak = peak; result.minMagnitude = low;
+        result.resident.pendingRange = false;
+        publishPhase(result, split, threshold, mask, min);
+        return true;
     }
     // A phase view needs the weakest visible amplitude and one visibility bit
     // per cell for hatching. These depend on the peak of both CPU and GPU rows.
@@ -188,7 +287,7 @@ var<workgroup> gpuPeak:f32;`);
             };
         } finally { params.destroy(); summary.destroy(); mask.destroy(); staging.destroy(); }
     }
-    async function capture(device, polar, input, factor, profile, needMagnitudes, phaseRequested) {
+    async function capture(device, polar, input, factor, profile, needMagnitudes, phaseRequested, previousPeak) {
         let promise = instances.get(device);
         if (!promise) instances.set(device, promise = initialize(device));
         const api = await promise;
@@ -205,10 +304,21 @@ var<workgroup> gpuPeak:f32;`);
             output.reference.fill(1, start+Math.max(from, Math.min(until,run.end-radius-visibleStart)), start+until);
         }
         const bounds = upload(device, limits, GPUBufferUsage.STORAGE);
-        let cpuBuffer;
+        let cpuBuffer, early;
         const handle = {
             active: true, factor, polar, bounds,
-            preparePhase(result) { return phaseSummary(api,device,polar,bounds,summary,result,output.rowStart,factor,profile); },
+            async preparePhase(result) {
+                const start = performance.now();
+                const packet = early && await early;
+                early = null;
+                if (packet) {
+                    result.gpuReadBytes = (result.gpuReadBytes || 0) + packet.bytes;
+                    if (profile) result.gpuTimings.gpuReadback += packet.readMs;
+                    this.phaseEarlyHit = finishEarlyPhase(packet,result,output.rowStart,factor);
+                }
+                if (!this.phaseEarlyHit) await phaseSummary(api,device,polar,bounds,summary,result,output.rowStart,factor,profile);
+                this.phaseWaitMs = performance.now()-start;
+            },
             release() {
                 if (!this.active) return;
                 this.active = false;
@@ -303,9 +413,15 @@ var<workgroup> gpuPeak:f32;`);
             pass.setBindGroup(0,binding(device,api.summary,[polar,bounds,summary,params,amplitudes]));
             pass.dispatchWorkgroups(rows); pass.end();
             if (phaseRequested && !needMagnitudes) {
-                // Return the current phase mask and ranges in one readback after joining the CPU rows.
+                // Raw ranges stay available for the exact pass if the candidate
+                // band misses. Start the optional early read before joining CPU rows.
                 device.queue.submit([encoder.finish()]);
                 handle.pendingRange = true;
+                if (previousPeak > 0 && Number.isFinite(previousPeak)) {
+                    const threshold = previousPeak * 1e-4;
+                    early = readEarlyPhase(api,device,polar,bounds,summary,rows,columns,
+                        phaseCutoff(threshold*.98,factor),phaseCutoff(threshold*1.02,factor),profile).catch(() => null);
+                }
                 if (profile) output.gpuTimings = { gpuReadback:0 };
                 return publish();
             }
@@ -354,4 +470,5 @@ var<workgroup> gpuPeak:f32;`);
         } finally { amplitudes.destroy(); staging.destroy(); params.destroy(); }
     }
     (root.SerialPlotter ??= {}).WaveletGpuHeatmap = { capture };
+    if (typeof module !== 'undefined') module.exports = { finishEarlyPhase, phaseCutoff };
 })(globalThis);

@@ -20,22 +20,31 @@ struct Params { n:u32, logR:u32, columns:u32, first:u32 }
 @group(0) @binding(4) var<storage,read_write> temp:array<vec2f>;
 @group(0) @binding(5) var<storage,read_write> result:array<vec2f>;
 var<workgroup> tile:array<vec2f,256>;
+override fixedSize:u32=0u;
+fn fftSize()->u32 { if (fixedSize!=0u) { return fixedSize; } return p.n; }
+fn workspaceIndex(n1:u32,k2:u32,r:u32)->u32 {
+    if (fixedSize==0u) { return n1*r+k2; }
+    // Consecutive lanes in the two passes traverse opposite axes.
+    // A tiled transpose keeps both passes within nearby cache lines.
+    let width=min(8u,r);
+    return (n1/8u*r+k2/width*width)*8u+(k2%width)*8u+n1%8u;
+}
 fn multiply(a:vec2f,b:vec2f)->vec2f {return vec2f(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
 fn filtered(bin:u32,row:u32)->vec2f {
-    if(bin==0u || bin>p.n/2u){return vec2f(0);}
+    if(bin==0u || bin>fftSize()/2u){return vec2f(0);}
     let ratio=f32(bin)*ratios[row];
     if(ratio>2.25){return vec2f(0);}
     let d=ratio-1.0;
     let weight=exp(-18.0*d*d)*(1.0-exp(-36.0*ratio));
     if(weight<1e-12){return vec2f(0);}
-    return signal[bin]*(weight*select(2.0,1.0,bin==p.n/2u));
+    return signal[bin]*(weight*select(2.0,1.0,bin==fftSize()/2u));
 }
 fn butterflies(t:u32,length:u32){
     for(var half=1u;half<length;half*=2u){
         workgroupBarrier();
         if(t<length/2u){
             let j=t%half; let a=(t/half)*(2u*half)+j; let b=a+half;
-            let u=tile[a]; let v=multiply(tile[b],roots[j*(p.n/(2u*half))]);
+            let u=tile[a]; let v=multiply(tile[b],roots[j*(fftSize()/(2u*half))]);
             tile[a]=u+v; tile[b]=u-v;
         }
     }
@@ -43,17 +52,17 @@ fn butterflies(t:u32,length:u32){
 }
 // N = 256 * R. First transform bins k2 + R*k1, then rotate by k2*n1/N.
 @compute @workgroup_size(128) fn first(@builtin(local_invocation_index) t:u32,@builtin(workgroup_id) g:vec3u){
-    let r=p.n/256u;
+    let r=fftSize()/256u;
     for(var i=t;i<256u;i+=128u){tile[reverseBits(i)>>24u]=filtered(g.x+r*i,g.y);}
     butterflies(t,256u);
     for(var i=t;i<256u;i+=128u){
-        temp[g.y*p.n+i*r+g.x]=multiply(tile[i],roots[i*g.x]);
+        temp[g.y*fftSize()+workspaceIndex(i,g.x,r)]=multiply(tile[i],roots[i*g.x]);
     }
 }
 // The second transform yields samples n1 + 256*n2 in natural time order.
 @compute @workgroup_size(128) fn second(@builtin(local_invocation_index) t:u32,@builtin(workgroup_id) g:vec3u){
-    let r=p.n/256u;
-    for(var i=t;i<r;i+=128u){tile[reverseBits(i)>>(32u-p.logR)]=temp[g.y*p.n+g.x*r+i];}
+    let r=fftSize()/256u;
+    for(var i=t;i<r;i+=128u){tile[reverseBits(i)>>(32u-p.logR)]=temp[g.y*fftSize()+workspaceIndex(g.x,i,r)];}
     butterflies(t,r);
     for(var i=t;i<r;i+=128u){
         let sample=g.x+256u*i;
@@ -67,7 +76,7 @@ fn butterflies(t:u32,length:u32){
             const [first, second] = await Promise.all(['first','second'].map(entryPoint =>
                 device.createComputePipelineAsync({ layout: pipelineLayout, compute: { module: shader, entryPoint } })));
             device.lost.then(() => { cached = null; ready = null; });
-            return { device, layout, first, second };
+            return { device, layout, first, second, shader, pipelineLayout };
         }
 
         function resources(api, size, rows, columns, resident) {
@@ -138,7 +147,16 @@ fn butterflies(t:u32,length:u32){
                         buffer: device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC })
                     };
                 }
-                for (const [pipeline, groups] of [[api.first, size/256], [api.second, 256]]) {
+                let first = api.first, second = api.second;
+                if (capture && viewOptions.phaseSummary && viewOptions.previousPhasePeak > 0) {
+                    if (api.phaseSize !== size) {
+                        api.phaseSize = size;
+                        api.phasePipelines = Promise.all(['first','second'].map(entryPoint => device.createComputePipelineAsync({
+                            layout:api.pipelineLayout, compute:{module:api.shader,entryPoint,constants:{fixedSize:size}} })));
+                    }
+                    [first, second] = await api.phasePipelines;
+                }
+                for (const [pipeline, groups] of [[first, size/256], [second, 256]]) {
                     const descriptor = timer ? { timestampWrites: { querySet: timer.queries,
                         ...(pipeline === api.first ? { beginningOfPassWriteIndex: 0 } : { endOfPassWriteIndex: 1 })
                     } } : {};
@@ -153,7 +171,7 @@ fn butterflies(t:u32,length:u32){
                 if (resident) {
                     try {
                         output.resident = await capture(device, resident, input, norm / size, profile,
-                            viewOptions.needMagnitudes, viewOptions.phaseSummary);
+                            viewOptions.needMagnitudes, viewOptions.phaseSummary, viewOptions.previousPhasePeak);
                     } catch (error) {
                         resident.destroy();
                         throw error;
@@ -215,7 +233,10 @@ fn butterflies(t:u32,length:u32){
         if (!globalThis.navigator?.gpu || pool.gpuUnavailable || lanes < 2 || task.basis !== 'morlet' || task.cuts?.length ||
             task.timeColumns !== task.visibleLength || task.first !== 0 || task.last !== task.visibleLength-1 ||
             grid.rows * grid.columns < 524288 || task.values.length > 16000) return 0;
-        return Math.min(Math.floor(grid.rows / 2), Math.floor(1600000 / grid.columns));
+        // With a full phase view the GPU also classifies the weak cells. Leave
+        // some of its inverse-transform work to the already concurrent CPU lanes.
+        const share = task.residentColors && task.phaseSummary && task.previousPhasePeak > 0 && lanes >= 4 ? 5/12 : .5;
+        return Math.min(Math.floor(grid.rows * share), Math.floor(1600000 / grid.columns));
     }
 
     const api = { rowCount, createBackend };

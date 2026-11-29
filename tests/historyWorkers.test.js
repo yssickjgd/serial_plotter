@@ -124,6 +124,27 @@ test('a GPU shard without a hardware adapter retries on CPU and preserves the co
     assert.deepEqual(result, cpu.result());
 });
 
+test('early phase masks use the current peak, include the exact cutoff and reject incomplete classifications', () => {
+    const { finishEarlyPhase, phaseCutoff } = require('../waveletGpuHeatmap');
+    const float = new Float32Array(8), integers = new Uint32Array(float.buffer);
+    integers[0] = 3;
+    float[1] = 10000;
+    integers.set([1,0,2,0,3,0],2);
+    float[3] = .99; float[5] = 1; float[7] = 1.01;
+    const packet = { lower:phaseCutoff(.98,1), upper:phaseCutoff(1.02,1), ranges:Float32Array.of(.99,10000),
+        integers, values:float, mask:Uint32Array.of(1) };
+    const result = { peak:5000, minMagnitude:0, columns:4, resident:{ cpuMagnitude:Float64Array.of(0,.5,1,5000) } };
+    assert.equal(finishEarlyPhase(packet,result,1,1),true);
+    assert.deepEqual(Array.from({length:8},(_,i) => result.resident.phaseVisible(i)),
+        [false,false,true,true,true,false,true,true]);
+    assert.deepEqual(result.resident.phaseScale,{min:1,max:10000});
+    const changed = { ...result, peak:20000, resident:{} };
+    assert.equal(finishEarlyPhase(packet,changed,1,1),false);
+    integers[0] = 5000;
+    assert.equal(finishEarlyPhase(packet,result,1,1),false);
+    assert.equal(phaseCutoff(1+.000000001,1),phaseCutoff(1,1)+1);
+});
+
 test('resident heatmaps keep hover, missing cells and numerical exports available after release', async t => {
     const { HistoryWorkerPool } = loadPool();
     const { createWaveletProcessor } = require('../wavelet');

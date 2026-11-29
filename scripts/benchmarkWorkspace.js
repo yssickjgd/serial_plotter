@@ -9,7 +9,8 @@ const root = path.resolve(__dirname, '..');
 const token = randomUUID();
 const browser = process.env.CHROME_PATH || (process.platform === 'win32' ?
     path.join(process.env.ProgramFiles, 'Google', 'Chrome', 'Application', 'chrome.exe') : 'google-chrome');
-const scenarios = process.argv.includes('--gpu-color-phase') ? ['full-resident-phase', 'full-legacy-phase',
+const scenarios = process.argv.includes('--phase-wait') ? ['full-resident-phase-serial', 'full-resident-phase-overlap']
+    : process.argv.includes('--gpu-color-phase') ? ['full-resident-phase', 'full-legacy-phase',
     'full-legacy-phase-profile', 'full-resident-phase-profile']
     : process.argv.includes('--gpu-color') ? ['full-resident','full-legacy','full-legacy-profile','full-resident-profile']
     : process.argv.includes('--full-wavelet') ? ['full-cpu', 'full-auto', 'full-profile'] : ['single', 'overview', 'wavelet'];
@@ -50,6 +51,7 @@ function format(results) {
             const data = group.flatMap(r => r.metrics[key] || []).sort((a,b) => a-b);
             const q = p => +data[Math.ceil(p*data.length)-1].toFixed(3);
             metrics[key] = { n: data.length, median: q(.5), p95: q(.95) };
+            if (key === 'phaseEarlyHit') metrics[key].hits = data.filter(Boolean).length;
         }
         report[scenario] = { metrics, runs: group.map(({ metrics: _, ...details }) => details) };
     }
