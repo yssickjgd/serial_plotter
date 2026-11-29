@@ -316,8 +316,8 @@
             }));
             const output = { first, hop, columns, fullColumns, positions, rowStart, fullRows, frequencies, frequencyScale: grid.frequencyScale,
                 highBandStart: highBandStart(basis, nyquist), runs: visibleRuns,
-                magnitude: new Float64Array(rows * columns).fill(NaN),
-                phase: profile.complex ? new Float64Array(rows * columns).fill(NaN) : null,
+                magnitude: range.residentOnly ? null : new Float64Array(rows * columns).fill(NaN),
+                phase: profile.complex && !range.residentOnly ? new Float64Array(rows * columns).fill(NaN) : null,
                 sign: profile.complex ? null : new Int8Array(rows * columns),
                 reference: new Uint8Array(rows * columns), peak: 0, minMagnitude: Infinity, blockWidth,
                 blockMin: blockWidth ? new Float64Array(rows * blocksPerRow).fill(Infinity) : null,
@@ -336,7 +336,7 @@
                 }
             }
             let index = 0, row = 0, active = null;
-            function prepareRun(run) {
+            function prepareRun(run, forwardOnly = false) {
                 const { start, end, from, until } = run;
                 const length = end - start, radius = windowRadius;
                 // Extend only the support missing after consuming real context. Each
@@ -362,6 +362,7 @@
                     signalRe.fill(signalRe[stop - 1], stop, stop + right);
                 }
                 fft(signalRe, signalIm, fftPlan(size));
+                if (forwardOnly) return { ...run, offset, left, right, size, signalRe, signalIm };
                 const outSize = size / foldHop, inversePlan = fftPlan(outSize);
                 const centers = new Uint32Array(until - from);
                 for (let col = from; col < until; col++) centers[col - from] = (offset + centerAt(col) - start) / foldHop;
@@ -474,6 +475,14 @@
                 return size;
             }
             return {
+                // The dense GPU inverse shares the CPU window, padding, input FFT
+                // and row validity rules. Unsupported windows keep the CPU path.
+                denseInput() {
+                    if (runs.length !== 1 || runs[0].start !== 0 || runs[0].end !== values.length ||
+                        hop !== 1 || columns !== visibleLength || basis !== 'morlet') return null;
+                    const run = prepareRun(runs[0], true);
+                    return { run, radii, visibleStart, rate, output };
+                },
                 step(budget) {
                     let remaining = Math.max(1, budget);
                     while (index < runs.length && remaining > 0) {

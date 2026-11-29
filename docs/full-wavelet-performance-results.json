@@ -1,0 +1,955 @@
+{
+  "fullSizeComparison": {
+    "full-cpu": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.445,
+          "p95": 4.445
+        },
+        "cwtLag": {
+          "n": 1400,
+          "median": 70,
+          "p95": 100
+        },
+        "parse": {
+          "n": 2798,
+          "median": 0.035,
+          "p95": 0.09
+        },
+        "cwtDraw": {
+          "n": 271,
+          "median": 5.075,
+          "p95": 7.485
+        },
+        "waveletQueue": {
+          "n": 1626,
+          "median": 0.015,
+          "p95": 0.045
+        },
+        "waveletCompute": {
+          "n": 1626,
+          "median": 32.595,
+          "p95": 50.96
+        },
+        "waveletTransferAndDelivery": {
+          "n": 1626,
+          "median": 0.24,
+          "p95": 1.165
+        },
+        "cpuWindow": {
+          "n": 271,
+          "median": 49.225,
+          "p95": 61.49
+        }
+      },
+      "runs": [
+        {
+          "scenario": "full-cpu",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 129
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "bgra8unorm-storage",
+              "texture-formats-tier1",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "timestamp-query",
+              "shader-f16",
+              "clip-distances",
+              "texture-formats-tier2",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        },
+        {
+          "scenario": "full-cpu",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 142
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "bgra8unorm-storage",
+              "texture-formats-tier1",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "timestamp-query",
+              "clip-distances",
+              "texture-formats-tier2",
+              "shader-f16",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        }
+      ]
+    },
+    "full-auto": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.505,
+          "p95": 5.07
+        },
+        "cwtLag": {
+          "n": 1400,
+          "median": 50,
+          "p95": 70
+        },
+        "parse": {
+          "n": 2800,
+          "median": 0.035,
+          "p95": 0.09
+        },
+        "cwtDraw": {
+          "n": 393,
+          "median": 5.315,
+          "p95": 8.285
+        },
+        "waveletQueue": {
+          "n": 2358,
+          "median": 0.01,
+          "p95": 0.055
+        },
+        "waveletCompute": {
+          "n": 2358,
+          "median": 13.84,
+          "p95": 21.31
+        },
+        "waveletTransferAndDelivery": {
+          "n": 2358,
+          "median": 0.3,
+          "p95": 1.93
+        },
+        "gpuWorkerQueue": {
+          "n": 393,
+          "median": 0.015,
+          "p95": 0.045
+        },
+        "gpuWorkerCompute": {
+          "n": 393,
+          "median": 30.39,
+          "p95": 40.515
+        },
+        "gpuWorkerTransferAndDelivery": {
+          "n": 393,
+          "median": 0.195,
+          "p95": 0.47
+        },
+        "gpuWindow": {
+          "n": 393,
+          "median": 32.475,
+          "p95": 43.555
+        }
+      },
+      "runs": [
+        {
+          "scenario": "full-auto",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 186
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "accuracy": {
+            "cells": 960000,
+            "magnitudeError": 9.142527509570983e-8,
+            "phaseError": 0.00007039908431072123,
+            "checkedPhases": 557769
+          },
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "texture-formats-tier1",
+              "bgra8unorm-storage",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "clip-distances",
+              "texture-formats-tier2",
+              "timestamp-query",
+              "shader-f16",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        },
+        {
+          "scenario": "full-auto",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 207
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "accuracy": {
+            "cells": 960000,
+            "magnitudeError": 9.314540224962881e-8,
+            "phaseError": 0.00006608282971987123,
+            "checkedPhases": 558059
+          },
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "texture-formats-tier1",
+              "bgra8unorm-storage",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "timestamp-query",
+              "texture-formats-tier2",
+              "clip-distances",
+              "shader-f16",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        }
+      ]
+    },
+    "full-profile": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.435,
+          "p95": 4.575
+        },
+        "cwtLag": {
+          "n": 1400,
+          "median": 50,
+          "p95": 70
+        },
+        "parse": {
+          "n": 2800,
+          "median": 0.035,
+          "p95": 0.08
+        },
+        "cwtDraw": {
+          "n": 358,
+          "median": 5.105,
+          "p95": 6.985
+        },
+        "waveletQueue": {
+          "n": 2148,
+          "median": 0.01,
+          "p95": 0.045
+        },
+        "waveletCompute": {
+          "n": 2148,
+          "median": 12.87,
+          "p95": 18.305
+        },
+        "waveletTransferAndDelivery": {
+          "n": 2148,
+          "median": 0.285,
+          "p95": 1.665
+        },
+        "gpuWorkerQueue": {
+          "n": 358,
+          "median": 0.015,
+          "p95": 0.035
+        },
+        "gpuWorkerCompute": {
+          "n": 358,
+          "median": 34.34,
+          "p95": 41.14
+        },
+        "gpuWorkerTransferAndDelivery": {
+          "n": 358,
+          "median": 0.175,
+          "p95": 0.365
+        },
+        "gpuWindow": {
+          "n": 358,
+          "median": 36.275,
+          "p95": 43.35
+        },
+        "gpuKernel": {
+          "n": 358,
+          "median": 18.285,
+          "p95": 28.246
+        },
+        "gpuPrepare": {
+          "n": 358,
+          "median": 1.285,
+          "p95": 2.155
+        },
+        "gpuUpload": {
+          "n": 358,
+          "median": 0.485,
+          "p95": 1.395
+        },
+        "gpuCompute": {
+          "n": 358,
+          "median": 20.66,
+          "p95": 30.455
+        },
+        "gpuReadback": {
+          "n": 358,
+          "median": 4.27,
+          "p95": 9.185
+        },
+        "gpuUnpack": {
+          "n": 358,
+          "median": 2.74,
+          "p95": 3.265
+        }
+      },
+      "runs": [
+        {
+          "scenario": "full-profile",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 176
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "accuracy": {
+            "cells": 960000,
+            "magnitudeError": 9.314540224962881e-8,
+            "phaseError": 0.00006608282971987123,
+            "checkedPhases": 558059
+          },
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "texture-formats-tier1",
+              "bgra8unorm-storage",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "texture-formats-tier2",
+              "timestamp-query",
+              "shader-f16",
+              "clip-distances",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        },
+        {
+          "scenario": "full-profile",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 182
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "accuracy": {
+            "cells": 960000,
+            "magnitudeError": 9.295139552391874e-8,
+            "phaseError": 0.000055253523756793044,
+            "checkedPhases": 557376
+          },
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "bgra8unorm-storage",
+              "texture-formats-tier1",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "shader-f16",
+              "timestamp-query",
+              "clip-distances",
+              "texture-formats-tier2",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "allGpuPilot": {
+    "full-cpu": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.395,
+          "p95": 4.06
+        },
+        "cwtLag": {
+          "n": 1400,
+          "median": 80,
+          "p95": 110
+        },
+        "parse": {
+          "n": 2800,
+          "median": 0.035,
+          "p95": 0.095
+        },
+        "cwtDraw": {
+          "n": 246,
+          "median": 5.37,
+          "p95": 7.42
+        },
+        "waveletQueue": {
+          "n": 1476,
+          "median": 0.015,
+          "p95": 0.055
+        },
+        "waveletCompute": {
+          "n": 1476,
+          "median": 36.18,
+          "p95": 57.28
+        },
+        "waveletTransferAndDelivery": {
+          "n": 1476,
+          "median": 0.265,
+          "p95": 1.67
+        },
+        "cpuWindow": {
+          "n": 246,
+          "median": 55.15,
+          "p95": 64.87
+        }
+      },
+      "runs": [
+        {
+          "scenario": "full-cpu",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 125
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "bgra8unorm-storage",
+              "texture-formats-tier1",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "timestamp-query",
+              "clip-distances",
+              "texture-formats-tier2",
+              "shader-f16",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        },
+        {
+          "scenario": "full-cpu",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 121
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "texture-formats-tier1",
+              "bgra8unorm-storage",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "clip-distances",
+              "texture-formats-tier2",
+              "shader-f16",
+              "timestamp-query",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        }
+      ]
+    },
+    "full-auto": {
+      "metrics": {
+        "replayLate": {
+          "n": 1400,
+          "median": 0.46,
+          "p95": 2.285
+        },
+        "cwtLag": {
+          "n": 1400,
+          "median": 90,
+          "p95": 120
+        },
+        "parse": {
+          "n": 2800,
+          "median": 0.03,
+          "p95": 0.075
+        },
+        "cwtDraw": {
+          "n": 223,
+          "median": 4.125,
+          "p95": 5.76
+        },
+        "waveletQueue": {
+          "n": 223,
+          "median": 0.025,
+          "p95": 0.055
+        },
+        "waveletCompute": {
+          "n": 223,
+          "median": 60.985,
+          "p95": 65.67
+        },
+        "waveletTransferAndDelivery": {
+          "n": 223,
+          "median": 0.155,
+          "p95": 0.28
+        },
+        "gpuWindow": {
+          "n": 223,
+          "median": 61.17,
+          "p95": 65.925
+        },
+        "gpuPrepare": {
+          "n": 223,
+          "median": 1.28,
+          "p95": 2.055
+        },
+        "gpuUpload": {
+          "n": 223,
+          "median": 0.82,
+          "p95": 3.015
+        },
+        "gpuCompute": {
+          "n": 223,
+          "median": 46.42,
+          "p95": 50.725
+        },
+        "gpuReadback": {
+          "n": 223,
+          "median": 3.64,
+          "p95": 4.925
+        },
+        "gpuUnpack": {
+          "n": 223,
+          "median": 4.805,
+          "p95": 6.205
+        }
+      },
+      "runs": [
+        {
+          "scenario": "full-auto",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 111
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "texture-formats-tier1",
+              "bgra8unorm-storage",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "clip-distances",
+              "texture-formats-tier2",
+              "shader-f16",
+              "timestamp-query",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        },
+        {
+          "scenario": "full-auto",
+          "counts": [
+            14500,
+            14500
+          ],
+          "parseErrors": [
+            0,
+            0
+          ],
+          "sha256": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+          "widgets": [
+            {
+              "source": 0,
+              "kind": "cwt",
+              "last": 14499,
+              "updates": 112
+            }
+          ],
+          "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+          "cores": 24,
+          "size": [
+            1898,
+            982
+          ],
+          "fullSize": {
+            "x": 0,
+            "y": 0,
+            "width": 1260,
+            "height": 590
+          },
+          "gpu": {
+            "vendor": "intel",
+            "architecture": "gen-12lp",
+            "description": "",
+            "fallback": false,
+            "features": [
+              "depth32float-stencil8",
+              "rg11b10ufloat-renderable",
+              "bgra8unorm-storage",
+              "texture-formats-tier1",
+              "texture-compression-bc",
+              "dual-source-blending",
+              "core-features-and-limits",
+              "float32-filterable",
+              "indirect-first-instance",
+              "float32-blendable",
+              "subgroup-size-control",
+              "texture-compression-unaligned",
+              "depth-clip-control",
+              "texture-compression-bc-sliced-3d",
+              "clip-distances",
+              "texture-formats-tier2",
+              "timestamp-query",
+              "shader-f16",
+              "primitive-index",
+              "texture-component-swizzle",
+              "subgroups"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

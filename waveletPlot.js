@@ -71,7 +71,7 @@
     // Amplitude and phase are obtained from the same transform. Share only in-flight
     // work for the same source and window; each view owns its viewport and presentation.
     const pendingByPool = new WeakMap();
-    function acquireTransform(pool, source, key, makeTask) {
+    function acquireTransform(pool, source, key, makeTask, needMagnitudes, phaseSummary) {
         let sources = pendingByPool.get(pool);
         if (!sources) pendingByPool.set(pool, sources = new WeakMap());
         let jobs = sources.get(source);
@@ -79,12 +79,15 @@
         let job = jobs.get(key);
         if (!job) {
             const abort = typeof AbortController === 'function' ? new AbortController() : null;
-            const promise = pool.runTask(makeTask(), { signal: abort?.signal });
-            job = { promise, abort, users: 0 };
+            const task = makeTask();
+            const promise = pool.runTask(task, { signal: abort?.signal });
+            job = { promise, abort, task, users: 0 };
             jobs.set(key, job);
             const forget = () => { if (jobs.get(key) === job) jobs.delete(key); };
             promise.then(forget, forget);
         }
+        if (needMagnitudes) job.task.needMagnitudes = true;
+        if (phaseSummary) job.task.phaseSummary = true;
         job.users++;
         return { promise: job.promise, release() {
             if (--job.users || jobs.get(key) !== job) return;
@@ -147,7 +150,7 @@
             return covers(this.snapshot) ? this.snapshot : covers(this.fullSnapshot) ? this.fullSnapshot : null;
         }
         update(frames, start, end, clock, settings, zoom, paused,
-            { historical, followFrom, windowPoints = end - start } = {}) {
+            { historical, followFrom, croppedY, windowPoints = end - start } = {}) {
             const { channel, basis, edgeExtension = 'mirror', removeDc = false, frequencyScale = 'log',
                 frequencyRows = 0, timeColumns = 0, timeStride = 0 } = settings;
             this.message = channel == null ? '请选择一个输入通道' : '等待有效数值样点';
@@ -280,11 +283,14 @@
             }
             this.error = '';
             this.errorKey = null;
+            const needMagnitudes = !!zoom || !!croppedY || settings.yAuto === false;
+            const phaseSummary = settings.viewMode === 'phase' && !needMagnitudes;
             const makeTask = () => {
                 const samples = input ? input.read(inputStart, inputEnd) : {
                     values: frames.copyChannel?.(channel, inputStart, inputEnd) ??
                         Float64Array.from({ length: inputEnd - inputStart }, (_, i) => frames.getValue(channel, inputStart + i)) };
-                return { kind: 'wavelet', ...samples, ...gridOptions, edgeExtension, removeDc, visibleStart: start - inputStart };
+                return { kind: 'wavelet', ...samples, ...gridOptions, edgeExtension, removeDc, visibleStart: start - inputStart,
+                    residentColors: !this.cpuDisplayOnly, needMagnitudes, phaseSummary };
             };
             const snapshot = { key, rate, t0, lastTime, resolutionKey: this.resolutionKey, ...position,
                 coverage: [t0 + first / rate, t0 + last / rate] };
@@ -292,7 +298,7 @@
                 const previous = this.snapshot;
                 this.snapshot = { ...snapshot, result };
                 if (!zoom) this.fullSnapshot = this.snapshot;
-                else if (this.fullSnapshot && this.fullSnapshot.result.magnitude.byteLength > 32 * 1024 * 1024)
+                else if (this.fullSnapshot && this.fullSnapshot.result.columns * this.fullSnapshot.result.fullRows * 8 > 32 * 1024 * 1024)
                     this.fullSnapshot = null;
                 this.error = '';
                 if (previous?.resolutionKey !== snapshot.resolutionKey || previous.rate !== rate ||
@@ -321,7 +327,7 @@
             };
             if (this.pool) {
                 try {
-                    const shared = acquireTransform(this.pool, events ?? frames, key, makeTask);
+                    const shared = acquireTransform(this.pool, events ?? frames, key, makeTask, needMagnitudes, phaseSummary);
                     request.release = shared.release;
                     shared.promise.then(complete, fail);
                 } catch (error) { fail(error); }
@@ -377,6 +383,10 @@
         });
     }
     function visibleMagnitude(result, index, phase) {
+        if (result.resident?.magnitudesReady) {
+            const magnitude = result.resident.cpuMagnitude[index];
+            return phase && (!(magnitude >= result.peak * phaseFloor) || !(magnitude > 0)) ? NaN : magnitude;
+        }
         const magnitude = result.magnitude[index];
         return phase && (!(magnitude >= result.peak * phaseFloor) || !finite(result.phase[index])) ? NaN : magnitude;
     }
@@ -455,12 +465,13 @@
     function heatmapColorScale(plot, snapshot, phase) {
         const { result } = snapshot, { frequencies, columns } = result;
         const [xMin, xMax, yMin, yMax] = plot.range;
-        if (!phase && finite(result.minMagnitude) && xMin <= snapshot.t0 + waveletColumnSample(result, 0) / snapshot.rate + 1e-10 &&
+        if ((!phase || result.resident?.phaseScale) && finite(result.minMagnitude) && xMin <= snapshot.t0 + waveletColumnSample(result, 0) / snapshot.rate + 1e-10 &&
             xMax >= snapshot.t0 + waveletColumnSample(result, columns - 1) / snapshot.rate - 1e-10 &&
             yMin <= frequencies[0] && yMax >= frequencies.at(-1))
-            return { min: result.minMagnitude, max: result.peak };
+            return phase ? result.resident.phaseScale : { min: result.minMagnitude, max: result.peak };
         const key = [phase, xMin, xMax, yMin, yMax].join('|');
         if (snapshot.scaleKey === key) return snapshot.visibleScale;
+        if (result.resident && !result.resident.magnitudesReady) result.resident.ensureAll();
         const edges = frequencyBoundaries(result), lanes = heatmapLanes(plot, snapshot);
         const { blockWidth, blockMin, blockMax } = result;
         const blocksPerRow = blockWidth ? Math.ceil(columns / blockWidth) : 0;
@@ -588,7 +599,9 @@
         if (key === snapshot.hatchingKey && snapshot.hatchingX === plot.px && snapshot.hatchingY === plot.py)
             return snapshot.hatchingAreas;
         const areas = result.reference.length <= 65536 && !result.reference.includes(1) ? [] :
-            heatmapAreas(plot, snapshot, index => result.reference[index] && finite(visibleMagnitude(result, index, phase)) ? 0 : -1,
+            heatmapAreas(plot, snapshot, index => result.reference[index] &&
+                (phase && result.resident?.phaseVisible ? result.resident.phaseVisible(index) :
+                    (!phase && result.resident) || finite(visibleMagnitude(result, index, phase))) ? 0 : -1,
                 true).get(0) ?? [];
         // Avoid retaining large vector paths in an old full-window fallback snapshot.
         snapshot.hatchingKey = areas.length <= 8192 ? key : null;
@@ -671,8 +684,10 @@
         const column = timeLane(result, (time - t0) * rate);
         if (column < 0) return null;
         const index = row * columns + column;
-        const magnitude = result.magnitude[index];
-        const phase = result.phase && magnitude >= result.peak * phaseFloor ? result.phase[index] : NaN;
+        result.resident?.ensureRow(row);
+        const magnitude = (result.resident?.cpuMagnitude ?? result.magnitude)[index];
+        const phases = result.resident?.cpuPhase ?? result.phase;
+        const phase = phases && magnitude >= result.peak * phaseFloor ? phases[index] : NaN;
         const signed = result.sign ? magnitude * result.sign[index] : NaN;
         return { magnitude, phase, signed, frequency: frequencies[row], reference: Boolean(result.reference[index]) };
     }
@@ -700,6 +715,6 @@
         }
     }
     S.WaveletPlot = { WaveletWindow, selectedTimeRange, maxWaveletWindowPoints, waveletPalette, heatmapColorScale, hasWaveletCoefficients,
-        heatmapPaths, heatmapReferenceAreas, paintHeatmap, waveletCell, waveletCsv };
+        heatmapPaths, heatmapReferenceAreas, paintHeatmap, heatmapPixelGrid, packedPalette, waveletCell, waveletCsv };
     if (typeof module !== 'undefined') module.exports = S.WaveletPlot;
 })(globalThis);

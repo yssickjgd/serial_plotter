@@ -9,7 +9,11 @@ const root = path.resolve(__dirname, '..');
 const token = randomUUID();
 const browser = process.env.CHROME_PATH || (process.platform === 'win32' ?
     path.join(process.env.ProgramFiles, 'Google', 'Chrome', 'Application', 'chrome.exe') : 'google-chrome');
-const scenarios = ['single','overview','wavelet'];
+const scenarios = process.argv.includes('--gpu-color-phase') ? ['full-resident-phase', 'full-legacy-phase',
+    'full-legacy-phase-profile', 'full-resident-phase-profile']
+    : process.argv.includes('--gpu-color') ? ['full-resident','full-legacy','full-legacy-profile','full-resident-profile']
+    : process.argv.includes('--full-wavelet') ? ['full-cpu', 'full-auto', 'full-profile'] : ['single', 'overview', 'wavelet'];
+if (process.argv.includes('--cpu-only')) scenarios.splice(1);
 const runs = Number(process.env.BENCH_RUNS || 2);
 if (!Number.isSafeInteger(runs) || runs < 1) throw Error('BENCH_RUNS must be a positive integer');
 const order = Array.from({ length: runs }, (_, i) => i % 2 ? [...scenarios].reverse() : scenarios).flat();
@@ -24,7 +28,7 @@ function instrument(source) {
     for (const [needle, replacement] of [
         ['this.jobs.add(job);', 'this.jobs.add(job); globalThis.replayProbe.queued(this, job);'],
         ['slot.worker.postMessage({ id: job.id', 'globalThis.replayProbe.dispatch(this, job); slot.worker.postMessage({ id: job.id'],
-        ['self.onmessage = ({ data }) => {', 'self.onmessage = ({ data }) => { const workStart = performance.now();'],
+        ['self.onmessage = async ({ data }) => {', 'self.onmessage = async ({ data }) => { const workStart = performance.now();'],
         ['self.postMessage({ id: data.id, result }, transfer);', 'self.postMessage({ id: data.id, result, workMs: performance.now() - workStart }, transfer);'],
         ['if (!job || data?.id !== job.id) return;', 'if (!job || data?.id !== job.id) return; globalThis.replayProbe.returned(this, job, data);']
     ]) source = replaceOnce(source, needle, replacement);

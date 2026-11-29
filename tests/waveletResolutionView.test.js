@@ -22,8 +22,11 @@ test('wavelet views share pending coefficients only for identical source windows
     t.after(() => views.forEach(view => view.clear()));
     const update = (view, data, options) => view.update(data, 0, data.length, clock, { ...base, ...options }, null, true);
     update(views[0], frames, { viewMode: 'magnitude' });
+    assert.equal(queued[0].task.needMagnitudes, false);
     update(views[1], frames, { viewMode: 'phase' });
     assert.equal(queued.length, 1);
+    assert.equal(queued[0].task.phaseSummary, true, 'a phase subscriber needs the weak-coefficient visibility mask');
+    assert.equal(queued[0].task.needMagnitudes, false, 'a full phase view can use the mask without reading every amplitude');
     assert.equal(reads.mock.callCount(), 1);
     update(views[2], frames, { frequencyScale: 'linear' });
     update(views[3], source(256), {});

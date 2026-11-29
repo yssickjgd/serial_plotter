@@ -310,6 +310,7 @@ function historyWorkerDependencies() {
     const spectrum = typeof module !== 'undefined' ? require('./spectrum') : globalThis.SerialPlotter;
     const pairs = typeof module !== 'undefined' ? require('./pairSpectrum') : globalThis.SerialPlotter;
     const wavelet = typeof module !== 'undefined' ? require('./wavelet') : globalThis.SerialPlotter;
+    const gpu = typeof module !== 'undefined' ? require('./waveletGpu') : globalThis.SerialPlotter.WaveletGpu;
     const phase = typeof module !== 'undefined' ? require('./systemResponse') : globalThis.SerialPlotter;
     const Protocol = typeof module !== 'undefined' ? require('./protocolEngine').Protocol : globalThis.SerialPlotter.Protocol;
     const search = typeof module !== 'undefined' ? require('./monitorSearch') : globalThis.SerialPlotter.MonitorSearch;
@@ -320,7 +321,7 @@ function historyWorkerDependencies() {
     const bytes = typeof module !== 'undefined' ? require('./byteUtils') : globalThis.SerialPlotter;
     const { formatDisplayNumber } = typeof module !== 'undefined' ? require('./plotMath') : globalThis.SerialPlotter;
     return { ...codec, ...numeric, ...layout, ...spectrum, unwrapPhaseDegrees: phase.unwrapPhaseDegrees,
-        pairSpectrum: pairs.pairSpectrum, createPairSpectrumSource: pairs.createPairSpectrumSource,
+        pairSpectrum: pairs.pairSpectrum, createPairSpectrumSource: pairs.createPairSpectrumSource, gpu,
         createWaveletProcessor: wavelet.createWaveletProcessor, createWaveletSource: wavelet.createWaveletSource,
         formatCsvExportRow: csv.formatCsvExportRow, formatHexExportRecord: hex.formatHexExportRecord, ByteUtils: bytes.ByteUtils,
         TYPE_LENGTH: parser.TYPE_LENGTH, Protocol, search, records, formatDisplayNumber, searchTransform: channels.transformChannelValue,
@@ -356,7 +357,8 @@ function buildHistoryWorkerSource(dependencies = historyWorkerDependencies()) {
         ['parseMonitorSearch', 'parseProtocolFieldSearch', 'MonitorSearchSession', 'ProtocolFieldSearchSession', 'createMonitorSearchProcessor', 'scanTimestampRange']
             .map(name => dependencies.search[name].toString()).join('\n') + '\n' +
         validateProtocolHistoryTask.toString() + '\n' +
-        createHistoryTaskProcessor.toString() + `\nself.onmessage = ({ data }) => {
+        'const gpuWavelet = (' + dependencies.gpu.createBackend.toString() + ')();\n' +
+        createHistoryTaskProcessor.toString() + `\nself.onmessage = async ({ data }) => {
             try {
                 const processor = createHistoryTaskProcessor(data.task,
                     { TextCharacterCounter, MappedTextDecoder, textCells, appendCompactTokens,
@@ -366,8 +368,8 @@ function buildHistoryWorkerSource(dependencies = historyWorkerDependencies()) {
                 if (data.reportProgress) {
                     while (!processor.step(${protocolStreamProgressBytes}))
                         self.postMessage({ id: data.id, processedBytes: processor.processedBytes });
-                } else processor.step(Infinity);
-                const result = processor.result();
+                } else if (!data.task.gpuInverse) processor.step(Infinity);
+                const result = data.task.gpuInverse ? await gpuWavelet(processor, data.task.profileGpu) : processor.result();
                 const transfer = ArrayBuffer.isView(result) ? [result.buffer] : [];
                 if (data.task.kind === 'fft') transfer.push(result.mags.buffer, result.phases.buffer,
                     result.logMags.buffer, result.unwrappedPhases.buffer);
@@ -595,10 +597,13 @@ class HistoryWorkerPool {
         // Only the current batches duplicate coefficient storage.
         const rowBytes = (bytes - (grid.positions?.byteLength ?? 0)) / rows + Float64Array.BYTES_PER_ELEMENT;
         const maxRows = Math.max(1, Math.floor(waveletParallelBatchBytes / lanes / rowBytes));
-        return this._runParallelWavelet(task, rows, lanes, waveletRowBatches(grid, lanes, maxRows, inverseStride), signal);
+        const gpuCount = free > lanes ? globalThis.SerialPlotter?.WaveletGpu?.rowCount(this, task, grid, lanes) || 0 : 0;
+        const cpuRows = rows - gpuCount;
+        const batches = waveletRowBatches({ ...grid, rows: cpuRows }, lanes, maxRows, inverseStride);
+        return this._runParallelWavelet(task, rows, lanes, batches, signal, gpuCount);
     }
 
-    async _runParallelWavelet(task, rows, lanes, batches, signal) {
+    async _runParallelWavelet(task, rows, lanes, batches, signal, gpuCount = 0) {
         this.parallelWavelet = true;
         const controller = new AbortController();
         const abort = () => controller.abort();
@@ -606,7 +611,7 @@ class HistoryWorkerPool {
             if (this.disposed || controller.signal.aborted) throw historyAbortError();
         };
         signal?.addEventListener('abort', abort, { once: true });
-        let output;
+        let output, residentPart;
         const append = async (part, rowStart) => {
             const partRows = part.frequencies.length;
             if (!output) {
@@ -617,6 +622,9 @@ class HistoryWorkerPool {
                 }
             }
             output.peak = Math.max(output.peak, part.peak);
+            if (part.gpuRows) output.gpuRows = part.gpuRows;
+            if (part.gpuReadBytes) output.gpuReadBytes = part.gpuReadBytes;
+            if (part.gpuTimings) output.gpuTimings = part.gpuTimings;
             output.minMagnitude = Math.min(output.minMagnitude, part.minMagnitude);
             let copiedBytes = 0;
             for (const key of waveletRowArrays) {
@@ -644,14 +652,99 @@ class HistoryWorkerPool {
                 await append(part, waveletRows.rowStart);
             }
         };
-        const tasks = Array.from({ length: lanes }, work);
+        const gpuWork = async () => {
+            const waveletRows = { rowStart: rows - gpuCount, rowEnd: rows };
+            const options = { signal: controller.signal };
+            let part;
+            try {
+                const gpu = globalThis.SerialPlotter;
+                if (task.residentColors && gpu.WaveletGpuHeatmap && !this.gpuDisplayUnavailable &&
+                    !(task.phaseSummary && this.gpuPhaseUnavailable)) {
+                    try {
+                        const compute = this.gpuDisplayCompute ??= gpu.WaveletGpu.createBackend();
+                        const processor = gpu.createWaveletProcessor(task, { ...waveletRows, residentOnly: true });
+                        residentPart = await compute(processor, task.profileGpu, gpu.WaveletGpuHeatmap.capture, task);
+                        check();
+                        return;
+                    } catch (error) {
+                        check();
+                        if (error.code !== 'gpu-window') {
+                            this.gpuDisplayUnavailable = true;
+                            this.gpuDisplayError = error.message;
+                        }
+                    }
+                }
+                part = await this._queueTask({ ...task, waveletRows, gpuInverse: true }, options);
+            } catch (error) {
+                check();
+                if (error.code !== 'gpu-window') this.gpuUnavailable = true;
+                part = await this._queueTask({ ...task, waveletRows }, options);
+            }
+            check();
+            await append(part, waveletRows.rowStart);
+        };
+        const tasks = gpuCount ? [gpuWork()] : [];
+        tasks.push(...Array.from({ length: lanes }, work));
         try {
             await Promise.all(tasks);
+            check();
+            if (residentPart) {
+                await append(residentPart, rows - gpuCount);
+                const handle = output.resident = residentPart.resident;
+                handle.cpuMagnitude = output.magnitude;
+                handle.cpuPhase = output.phase;
+                // Zooms, exports and GPU loss can request the original CPU grid.
+                // A hover needs at most one additional frequency row.
+                const loaded = new Set();
+                const loadRows = (rowStart, rowEnd) => {
+                    const processor = globalThis.SerialPlotter.createWaveletProcessor(task, { rowStart, rowEnd });
+                    processor.step(Infinity);
+                    const data = processor.result(), offset = rowStart * output.columns;
+                    if (handle.pendingRange) {
+                        output.minMagnitude = Math.min(output.minMagnitude, data.minMagnitude);
+                        output.peak = Math.max(output.peak, data.peak);
+                    }
+                    if (!handle.magnitudesReady) handle.cpuMagnitude.set(data.magnitude, offset);
+                    handle.cpuPhase.set(data.phase, offset);
+                    if (output.blockWidth && !handle.magnitudesReady) {
+                        const block = rowStart * Math.ceil(output.columns / output.blockWidth);
+                        output.blockMin.set(data.blockMin, block);
+                        output.blockMax.set(data.blockMax, block);
+                    }
+                    for (let row = rowStart; row < rowEnd; row++) loaded.add(row);
+                };
+                handle.ensureRow = row => {
+                    if (row >= rows - gpuCount && !loaded.has(row)) loadRows(row, row + 1);
+                };
+                handle.ensureAll = () => {
+                    if (loaded.size < gpuCount) loadRows(rows - gpuCount, rows);
+                    Object.defineProperties(output, {
+                        magnitude: { configurable:true, enumerable:true, value:handle.cpuMagnitude },
+                        phase: { configurable:true, enumerable:true, value:handle.cpuPhase }
+                    });
+                    handle.magnitudesReady = true;
+                };
+                for (const [key, values] of [['magnitude', handle.cpuMagnitude], ['phase', handle.cpuPhase]]) {
+                    Object.defineProperty(output, key, { configurable:true, enumerable:true,
+                        get() { handle.ensureAll(); return values; } });
+                }
+                if (task.phaseSummary && !handle.magnitudesReady) {
+                    try { await handle.preparePhase(output); }
+                    catch (error) {
+                        check();
+                        this.gpuPhaseUnavailable = true;
+                        this.gpuDisplayError = error.message;
+                        handle.release();
+                        handle.ensureAll();
+                    }
+                }
+            }
             check();
             return output;
         } catch (error) {
             abort();
             await Promise.allSettled(tasks);
+            residentPart?.resident.release();
             throw error;
         } finally {
             signal?.removeEventListener('abort', abort);
@@ -904,6 +997,7 @@ class HistoryWorkerPool {
     }
 
     dispose() {
+        this.gpuDisplayCompute?.dispose();
         if (this.disposed) return;
         this.disposed = true;
         this.available = false;

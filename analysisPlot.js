@@ -876,7 +876,7 @@
             }
             if (cwt && !freezeWavelet) cwt.update(frames, start, end, this.getSpectrumClock, s, this.zoom?.x,
                 this.isPaused || this.historyOrdinal != null, { followFrom: this.waveletFollowFrom,
-                    windowPoints: this.windowPoints, historical: this.historyOrdinal != null });
+                    windowPoints: this.windowPoints, historical: this.historyOrdinal != null, croppedY: !!this.zoom?.y });
             // Replacing a running job does not change an already displayed heatmap.
             const waveletStatus = cwt && !wavelet.hasWaveletCoefficients(cwt.snapshot?.result)
                 ? cwt.request ? 'pending' : cwt.message : '';
@@ -1104,8 +1104,23 @@
                     { 'text-anchor': 'end', 'font-size': 10 });
                 label(legend, right + 4, 14, phase ? '+' + unit : formatAxisValue(scale.max), { 'font-size': 10 });
             }
-            const canvas = this.waveletCanvas ??= svg.ownerDocument.createElement('canvas');
-            if (wavelet.paintHeatmap(this, snapshot, mode, palette, canvas, scale)) {
+            let canvas, painted = false;
+            const resident = snapshot.result.resident;
+            if (resident?.active) {
+                canvas = this.waveletGpuCanvas ??= svg.ownerDocument.createElement('canvas');
+                try {
+                    painted = resident.paint(canvas, wavelet.heatmapPixelGrid(this, snapshot),
+                        wavelet.packedPalette(palette), scale, snapshot.result, phase, this.waveletGpuLost ??= () => {
+                            if (!this.disposed) { this.paintKey = null; this.invalidateData(); }
+                        });
+                } catch { resident.release(); }
+                if (!painted) {
+                    try { job.cpuDisplayOnly = !canvas.getContext('webgpu'); }
+                    catch { job.cpuDisplayOnly = true; }
+                }
+            }
+            if (!painted) canvas = this.waveletCanvas ??= svg.ownerDocument.createElement('canvas');
+            if (painted || wavelet.paintHeatmap(this, snapshot, mode, palette, canvas, scale)) {
                 const bounds = [left, top, width, height].join('|');
                 if (this.waveletLayer?.bounds === bounds && this.waveletLayer.canvas === canvas) group.appendChild(this.waveletLayer.element);
                 else {
@@ -1495,6 +1510,9 @@
         dispose() {
             this.viewport.cancel();
             this.wavelet?.clear(); this.waveletDrawSnapshot = null; this.waveletCanvas = null;
+            try { this.waveletGpuCanvas?.getContext('webgpu')?.unconfigure(); }
+            catch { /* A browser that rejected context creation has nothing to unconfigure. */ }
+            this.waveletGpuCanvas = null;
             this.waveletLayer = null; this.waveletRamp = null;
             this.disposed = true; this.cancelRender(); this.cancelSpectrumRequest(); this.observer?.disconnect();
             this.cleanups.splice(0).forEach(f => f()); this.traces = null; this.histogram = null; this.hitPoints = null; this.spectra = null;

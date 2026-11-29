@@ -108,6 +108,58 @@ test('dense wavelet jobs preserve the entire global grid across real worker shar
     assert.ok(Number.isNaN(values[699]));
 });
 
+test('a GPU shard without a hardware adapter retries on CPU and preserves the complete window', async t => {
+    const { HistoryWorkerPool } = loadPool();
+    const { createWaveletProcessor } = require('../wavelet');
+    const pool = new HistoryWorkerPool({ hardwareConcurrency: 4, workerFactory: nodeWorkerFactory() });
+    t.after(() => pool.dispose());
+    const values = Float64Array.from({ length: 512 }, (_, i) => 9 + Math.sin(i / 11));
+    const task = { kind: 'wavelet', values, rate: 1000, basis: 'morlet', visibleLength: 512,
+        timeColumns: 512, frequencyRows: 8, first: 0, last: 511 };
+    const batches = [{ rowStart: 0, rowEnd: 4 }].values();
+    const result = await pool._runParallelWavelet(task, 8, 1, batches, undefined, 4);
+    const cpu = createWaveletProcessor(task);
+    cpu.step(Infinity);
+    assert.equal(pool.gpuUnavailable, true);
+    assert.deepEqual(result, cpu.result());
+});
+
+test('resident heatmaps keep hover, missing cells and numerical exports available after release', async t => {
+    const { HistoryWorkerPool } = loadPool();
+    const { createWaveletProcessor } = require('../wavelet');
+    const { waveletCell, waveletCsv } = require('../waveletPlot');
+    require('../waveletGpuHeatmap');
+    const pool = new HistoryWorkerPool({ hardwareConcurrency:4, workerFactory:nodeWorkerFactory() });
+    t.after(() => pool.dispose());
+    const task = { kind:'wavelet', basis:'morlet', rate:1000, visibleLength:512,
+        values:Float64Array.from({length:512}, (_, i) => Math.sin(i/8)), timeColumns:512, frequencyRows:8,
+        first:0, last:511, residentColors:true };
+    const cpu = createWaveletProcessor(task);
+    cpu.step(Infinity);
+    const expected = cpu.result();
+    pool.gpuDisplayCompute = Object.assign(async processor => {
+        const { output } = processor.denseInput();
+        output.reference.set(expected.reference.subarray(4*512));
+        for (const value of expected.magnitude.subarray(4*512)) if (Number.isFinite(value)) {
+            output.minMagnitude = Math.min(output.minMagnitude, value);
+            output.peak = Math.max(output.peak, value);
+        }
+        return Object.assign(output, { gpuRows:4, resident:{ active:true, release() { this.active = false; } } });
+    }, { dispose() {} });
+    const result = await pool._runParallelWavelet(task,8,1,[{rowStart:0,rowEnd:4}].values(),undefined,4);
+    assert.ok(Object.getOwnPropertyDescriptor(result,'phase').get, 'full-grid access remains deferred');
+    result.resident.release();
+    const position = { t0:0, lastTime:.511, rate:1000 };
+    const snapshot = { ...position, result }, reference = { ...position, result:expected };
+    for (const row of [0,4,7]) for (const time of [0,.256,.511]) {
+        assert.deepEqual(waveletCell(snapshot,time,result.frequencies[row]),waveletCell(reference,time,result.frequencies[row]));
+    }
+    assert.ok(Object.getOwnPropertyDescriptor(result,'phase').get, 'hover only resolves the requested rows');
+    assert.deepEqual([...waveletCsv(snapshot)], [...waveletCsv(reference)]);
+    assert.deepEqual(result.magnitude,expected.magnitude);
+    assert.deepEqual(result.phase,expected.phase);
+});
+
 test('real wavelet workers transfer and assemble signed coefficients from every frequency shard', async t => {
     const { HistoryWorkerPool } = loadPool();
     const { createWaveletProcessor } = require('../wavelet');
