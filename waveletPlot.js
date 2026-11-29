@@ -113,6 +113,9 @@
             request?.release?.();
             clearTimeout(request?.timer);
         }
+        discardPending() {
+            if (this.request) this.request.discard = true;
+        }
         resumeFullWindow() {
             this.cancel();
             this.snapshot = null;
@@ -212,6 +215,8 @@
                 }
             }
             const ordinal = input ? 0 : frames.frameOrdinalAt?.(0) ?? frames.head ?? 0;
+            const wholeWindow = selection && rate > 0 &&
+                Math.abs((selection[1]-selection[0])*rate-(windowPoints-1)) < 1e-3;
             if (selection) {
                 // Cropping a displayed window must keep its sample grid, mean and wavelet scales.
                 const anchor = this.snapshot ?? this.requestedWindow;
@@ -219,7 +224,14 @@
                 const anchoredStart = anchor && anchor.windowOrdinal - ordinal + shift;
                 const anchoredEnd = anchor && anchoredStart + anchor.windowCount;
                 const tolerance = 1e-6 / rate;
-                if (anchor && rate === anchor.rate && anchoredStart >= from && anchoredEnd <= until &&
+                if (wholeWindow) {
+                    // Scrollbar moves of a full-width window can land between two sample times.
+                    // Snap the end to the nearest sample and retain exactly one analysis window.
+                    const timeAt = input ? input.timeAt : frameTime;
+                    if (end-2 >= from && Math.abs(timeAt(end-2)-selection[1]) < Math.abs(timeAt(end-1)-selection[1])) end--;
+                    end = Math.min(until, Math.max(end, from + windowPoints));
+                    start = Math.max(from, end-windowPoints);
+                } else if (anchor && rate === anchor.rate && anchoredStart >= from && anchoredEnd <= until &&
                     selection[0] >= anchor.t0 + shift / rate - tolerance &&
                     selection[1] <= anchor.lastTime + shift / rate + tolerance) {
                     start = anchoredStart; end = anchoredEnd;
@@ -244,7 +256,7 @@
             if (count < 16) return;
             const lastTime = finite(time) ? time : (frames.frameOrdinalAt?.(end - 1) ?? end - 1) / rate;
             const t0 = lastTime - (count - 1) / rate;
-            if (selection) selection = selectedTimeRange(selection, [t0, lastTime], 0, rate);
+            if (selection) selection = wholeWindow ? [t0,lastTime] : selectedTimeRange(selection, [t0, lastTime], 0, rate);
             const first = selection ? clamp(Math.floor((selection[0] - t0) * rate) - 1, 0, count - 1) : 0;
             const last = selection ? clamp(Math.ceil((selection[1] - t0) * rate) + 1, first, count - 1) : count - 1;
             const minimumHop = paused ? 1 : Math.max(1, count / 8192);
@@ -283,7 +295,7 @@
             }
             this.error = '';
             this.errorKey = null;
-            const needMagnitudes = !!zoom || !!croppedY || settings.yAuto === false;
+            const needMagnitudes = !!selection && !wholeWindow || !!croppedY || settings.yAuto === false;
             const phaseSummary = settings.viewMode === 'phase' && !needMagnitudes;
             const makeTask = () => {
                 const samples = input ? input.read(inputStart, inputEnd) : {
@@ -318,12 +330,14 @@
             // picks the latest input, so intermediate windows never build up.
             const complete = result => {
                 if (this.request !== request) return;
-                this.request = null; publish(result);
+                this.request = null;
+                if (!request.discard) publish(result);
                 this.redraw();
             };
             const fail = error => {
                 if (this.request !== request) return;
-                this.request = null; this.error = error.message; this.errorKey = key;
+                this.request = null;
+                if (!request.discard) { this.error = error.message; this.errorKey = key; }
                 this.redraw();
             };
             if (this.pool) {
@@ -670,7 +684,7 @@
         Object.assign(buffer, { grid, mode, palette, minimum: scale.min, maximum: scale.max });
         return true;
     }
-    function waveletCell(snapshot, time, frequency) {
+    function waveletCell(snapshot, time, frequency, requestRow) {
         const { result, t0, rate } = snapshot, { frequencies, columns } = result;
         if (!frequencies.length || time < t0 || time > snapshot.lastTime ||
             frequency < frequencies[0] || frequency > frequencies.at(-1)) return null;
@@ -685,7 +699,12 @@
         const column = timeLane(result, (time - t0) * rate);
         if (column < 0) return null;
         const index = row * columns + column;
-        result.resident?.ensureRow(row);
+        const resident = result.resident;
+        if (requestRow && resident?.requestRow && resident.needsRow(row)) {
+            requestRow(resident,row);
+            return { pending:true };
+        }
+        resident?.ensureRow(row);
         const magnitude = (result.resident?.cpuMagnitude ?? result.magnitude)[index];
         const phases = result.resident?.cpuPhase ?? result.phase;
         const phase = phases && magnitude >= result.peak * phaseFloor ? phases[index] : NaN;

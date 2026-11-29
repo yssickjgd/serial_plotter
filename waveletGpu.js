@@ -21,6 +21,7 @@ struct Params { n:u32, logR:u32, columns:u32, first:u32 }
 @group(0) @binding(5) var<storage,read_write> result:array<vec2f>;
 var<workgroup> tile:array<vec2f,256>;
 override fixedSize:u32=0u;
+override finalLanes:u32=128u;
 fn fftSize()->u32 { if (fixedSize!=0u) { return fixedSize; } return p.n; }
 fn workspaceIndex(n1:u32,k2:u32,r:u32)->u32 {
     if (fixedSize==0u) { return n1*r+k2; }
@@ -39,8 +40,8 @@ fn filtered(bin:u32,row:u32)->vec2f {
     if(weight<1e-12){return vec2f(0);}
     return signal[bin]*(weight*select(2.0,1.0,bin==fftSize()/2u));
 }
-fn butterflies(t:u32,length:u32){
-    for(var half=1u;half<length;half*=2u){
+fn butterflies(t:u32,length:u32,start:u32,end:u32){
+    for(var half=start;half<end;half*=2u){
         workgroupBarrier();
         if(t<length/2u){
             let j=t%half; let a=(t/half)*(2u*half)+j; let b=a+half;
@@ -53,17 +54,51 @@ fn butterflies(t:u32,length:u32){
 // N = 256 * R. First transform bins k2 + R*k1, then rotate by k2*n1/N.
 @compute @workgroup_size(128) fn first(@builtin(local_invocation_index) t:u32,@builtin(workgroup_id) g:vec3u){
     let r=fftSize()/256u;
+    if (fixedSize!=0u) {
+        // In bit-reversed order only the Nyquist bin can contribute to an odd input.
+        let bin=g.x+r*(reverseBits(2u*t)>>24u);
+        let low=filtered(bin,g.y);
+        var high=vec2f(0);
+        if (bin==0u) { high=multiply(filtered(fftSize()/2u,g.y),roots[0]); }
+        tile[2u*t]=low+high;
+        tile[2u*t+1u]=low-high;
+        butterflies(t,256u,2u,128u);
+        let u=tile[t]; let v=multiply(tile[t+128u],roots[t*r]);
+        let base=g.y*fftSize();
+        temp[base+workspaceIndex(t,g.x,r)]=multiply(u+v,roots[t*g.x]);
+        temp[base+workspaceIndex(t+128u,g.x,r)]=multiply(u-v,roots[(t+128u)*g.x]);
+        return;
+    }
     for(var i=t;i<256u;i+=128u){tile[reverseBits(i)>>24u]=filtered(g.x+r*i,g.y);}
-    butterflies(t,256u);
+    butterflies(t,256u,1u,256u);
     for(var i=t;i<256u;i+=128u){
         temp[g.y*fftSize()+workspaceIndex(i,g.x,r)]=multiply(tile[i],roots[i*g.x]);
     }
 }
 // The second transform yields samples n1 + 256*n2 in natural time order.
-@compute @workgroup_size(128) fn second(@builtin(local_invocation_index) t:u32,@builtin(workgroup_id) g:vec3u){
+@compute @workgroup_size(finalLanes) fn second(@builtin(local_invocation_index) t:u32,@builtin(workgroup_id) g:vec3u){
     let r=fftSize()/256u;
-    for(var i=t;i<r;i+=128u){tile[reverseBits(i)>>(32u-p.logR)]=temp[g.y*fftSize()+workspaceIndex(g.x,i,r)];}
-    butterflies(t,r);
+    for(var i=t;i<r;i+=finalLanes){tile[reverseBits(i)>>(32u-p.logR)]=temp[g.y*fftSize()+workspaceIndex(g.x,i,r)];}
+    if (fixedSize!=0u) {
+        // Keep the final pair in registers and write both time samples from one lane.
+        let half=r/2u;
+        butterflies(t,r,1u,half);
+        let sample=g.x+256u*t;
+        let other=sample+fftSize()/2u;
+        let visible=sample>=p.first && sample-p.first<p.columns;
+        let otherVisible=other>=p.first && other-p.first<p.columns;
+        if (visible || otherVisible) {
+            let u=tile[t]; let v=multiply(tile[t+half],roots[t*256u]);
+            if(visible){
+                let z=u+v; result[g.y*p.columns+sample-p.first]=vec2f(length(z),atan2(z.y,z.x));
+            }
+            if(otherVisible){
+                let z=u-v; result[g.y*p.columns+other-p.first]=vec2f(length(z),atan2(z.y,z.x));
+            }
+        }
+        return;
+    }
+    butterflies(t,r,1u,r);
     for(var i=t;i<r;i+=128u){
         let sample=g.x+256u*i;
         if(sample>=p.first && sample-p.first<p.columns){
@@ -152,9 +187,11 @@ fn butterflies(t:u32,length:u32){
                     if (api.phaseSize !== size) {
                         api.phaseSize = size;
                         api.phasePipelines = Promise.all(['first','second'].map(entryPoint => device.createComputePipelineAsync({
-                            layout:api.pipelineLayout, compute:{module:api.shader,entryPoint,constants:{fixedSize:size}} })));
+                            layout:api.pipelineLayout, compute:{module:api.shader,entryPoint,constants:entryPoint === 'second'
+                                ? {fixedSize:size,finalLanes:size/512} : {fixedSize:size}} }))).catch(() => null);
                     }
-                    [first, second] = await api.phasePipelines;
+                    const specialized = await api.phasePipelines;
+                    if (specialized) [first, second] = specialized;
                 }
                 for (const [pipeline, groups] of [[first, size/256], [second, 256]]) {
                     const descriptor = timer ? { timestampWrites: { querySet: timer.queries,
@@ -231,7 +268,7 @@ fn butterflies(t:u32,length:u32){
 
     function rowCount(pool, task, grid, lanes) {
         if (!globalThis.navigator?.gpu || pool.gpuUnavailable || lanes < 2 || task.basis !== 'morlet' || task.cuts?.length ||
-            task.timeColumns !== task.visibleLength || task.first !== 0 || task.last !== task.visibleLength-1 ||
+            grid.hop !== 1 || grid.columns !== task.visibleLength || task.first !== 0 || task.last !== task.visibleLength-1 ||
             grid.rows * grid.columns < 524288 || task.values.length > 16000) return 0;
         // With a full phase view the GPU also classifies the weak cells. Leave
         // some of its inverse-transform work to the already concurrent CPU lanes.

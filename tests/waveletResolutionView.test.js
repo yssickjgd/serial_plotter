@@ -46,6 +46,58 @@ test('wavelet views share pending coefficients only for identical source windows
     assert.equal(views[0].snapshot, null);
 });
 
+test('scrolling a full wavelet window between samples still requests a complete GPU-compatible phase grid', t => {
+    const queued = [], frames = source(10000);
+    const window = new WaveletWindow({runTask(task) {
+        queued.push(task);
+        return new Promise(() => {});
+    }}, () => {});
+    t.after(() => window.clear());
+    const options = { ...base, viewMode:'phase', frequencyRows:192, timeColumns:5000 };
+    window.update(frames, 5000, frames.length, clock, options, [2.5004,7.4994], false);
+    assert.equal(queued[0].visibleLength,5000);
+    assert.deepEqual([queued[0].first,queued[0].last],[0,4999]);
+    assert.equal(queued[0].needMagnitudes,false);
+    assert.equal(queued[0].phaseSummary,true);
+    window.cancel();
+    window.update(frames, 5000, frames.length, clock, options, [2.5,6.5], false);
+    assert.equal(queued[1].needMagnitudes,true,'a narrower viewport still needs its own color scale');
+});
+
+test('an underfilled window can use GPU rows when the requested columns resolve to one per sample', t => {
+    const { rowCount } = require('../waveletGpu');
+    const { waveletResolutionGrid } = require('../wavelet');
+    const original = Object.getOwnPropertyDescriptor(navigator,'gpu');
+    Object.defineProperty(navigator,'gpu',{configurable:true,value:{}});
+    t.after(() => {
+        if (original) Object.defineProperty(navigator,'gpu',original);
+        else delete navigator.gpu;
+    });
+    const task = { ...base, rate:1000, values:new Float64Array(4350), visibleLength:4350, frequencyRows:192,
+        first:0, last:4349, timeColumns:5000 };
+    assert.ok(rowCount({},task,waveletResolutionGrid(task),4)>0);
+    const cropped = { ...task, last:task.last-1 };
+    assert.equal(rowCount({},cropped,waveletResolutionGrid(cropped),4),0);
+});
+
+test('a superseded full-width scroll can keep workers warm without publishing the old result', async t => {
+    let resolveWork, signal, redraws = 0;
+    const window = new WaveletWindow({runTask(task, options) {
+        signal = options.signal;
+        return new Promise(resolve => { resolveWork = resolve; });
+    }}, () => { redraws++; });
+    t.after(() => window.clear());
+    const frames = source(512);
+    window.update(frames,0,frames.length,clock,base,null,false);
+    window.discardPending();
+    assert.equal(signal.aborted,false);
+    resolveWork({});
+    await Promise.resolve();
+    assert.equal(window.snapshot,null);
+    assert.equal(window.request,null);
+    assert.equal(redraws,1);
+});
+
 test('returning from a crop reuses the retained full wavelet window until the underlying data changes', () => {
     const frames = source(256), job = new WaveletWindow(null, () => {});
     const update = zoom => job.update(frames, 0, frames.length, clock, base, zoom, true);

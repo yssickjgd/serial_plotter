@@ -172,6 +172,13 @@ test('resident heatmaps keep hover, missing cells and numerical exports availabl
     result.resident.release();
     const position = { t0:0, lastTime:.511, rate:1000 };
     const snapshot = { ...position, result }, reference = { ...position, result:expected };
+    let hoverRequest;
+    const frequency = result.frequencies[4];
+    assert.deepEqual(waveletCell(snapshot,.256,frequency,(resident,row) => {
+        hoverRequest = resident.requestRow(row);
+    }), {pending:true});
+    await hoverRequest;
+    assert.deepEqual(waveletCell(snapshot,.256,frequency),waveletCell(reference,.256,frequency));
     for (const row of [0,4,7]) for (const time of [0,.256,.511]) {
         assert.deepEqual(waveletCell(snapshot,time,result.frequencies[row]),waveletCell(reference,time,result.frequencies[row]));
     }

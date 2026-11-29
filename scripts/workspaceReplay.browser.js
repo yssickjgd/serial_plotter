@@ -1,6 +1,11 @@
 /* Loaded only by benchmarkWorkspace.js, before the ordinary application starts. */
 (() => {
     const scenario = new URLSearchParams(location.search).get('scene');
+    const stall = scenario === 'overview-phase-stall-profile';
+    const trace = [], gaps = [], actions = [];
+    const traceEvent = (kind, from, to, details = {}) => {
+        if (stall && measured(from)) trace.push({kind,from,to,...details});
+    };
     const format = { channelsCount: '25', dataType: 'float32', endianness: 'little',
         enableHeader: false, headerHex: 'AB', enableFooter: true, footerHex: '00 00 80 7F', enableChecksum: false };
     const engine = { mode: 'Data_Array', array: format };
@@ -15,6 +20,12 @@
     const record = (name, value) => { if (Number.isFinite(value)) (metrics[name] ??= []).push(value); };
     const measured = time => time >= start && time < end;
     window.replayProbe = {
+        syncRows(start, rows) { traceEvent('syncRows',start,now(),{rows}); },
+        gpuMetric(name, value, start) {
+            if (measured(start)) record(name,value);
+            if (name === 'gpuKernels' || name === 'gpuSubmitToTimestampMap')
+                traceEvent(name,start,now(),{ms:value});
+        },
         queued(pool, job) { job.replayQueued = now(); },
         dispatch(pool, job) { job.replayDispatched = now(); },
         returned(pool, job, data) {
@@ -23,6 +34,10 @@
             record(kind + 'Queue', job.replayDispatched - job.replayQueued);
             record(kind + 'Compute', data.workMs);
             record(kind + 'TransferAndDelivery', now() - job.replayDispatched - data.workMs);
+            if (Number.isFinite(data.posted)) record(kind + 'ResultDelivery', Math.max(0,performance.timeOrigin+now()-data.posted));
+            if (kind === 'wavelet' || kind === 'fft')
+                traceEvent(kind+'Worker',job.replayDispatched,now(),
+                    {posted:data.posted-performance.timeOrigin,compute:data.workMs,rows:job.task.waveletRows?.rowStart});
         }
     };
     function tape(source, points) {
@@ -66,13 +81,28 @@
         const sources = [app.service, app.serialSources.get('serial-2')?.capture];
         if (!sources[1]) throw Error('Configuration failed to install both sources');
         const full = scenario.startsWith('full-');
+        const overviewPhase = scenario.startsWith('overview-phase');
+        const longTasks = [];
+        const observer = overviewPhase && PerformanceObserver.supportedEntryTypes.includes('longtask') ?
+            new PerformanceObserver(list => longTasks.push(...list.getEntries())) : null;
+        observer?.observe({type:'longtask'});
         const fullSize = { x: 0, y: 0, width: Math.floor((app.workspace.viewport.clientWidth-20)/10)*10,
             height: Math.floor((app.workspace.viewport.clientHeight-20)/10)*10 };
-        const adapter = full && await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
+        const adapter = (full || overviewPhase) && await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
         const layout = full ? ['cwt'] : scenario === 'single' ? ['A'] : ['A','B','A','B','fft','fftB'];
         if (scenario === 'full-cpu' && SerialPlotter.WaveletGpu) SerialPlotter.WaveletGpu.rowCount = () => 0;
-        if (scenario === 'wavelet') layout.push('cwt');
+        if (scenario === 'wavelet' || overviewPhase) layout.push('cwt');
+        if (stall) {
+            const wavelet = SerialPlotter.WaveletPlot;
+            const colorScale = wavelet.heatmapColorScale;
+            wavelet.heatmapColorScale = (...args) => {
+                const from = now(), result = colorScale(...args);
+                if (now()-from >= 4) traceEvent('colorScale',from,now());
+                return result;
+            };
+        }
         let comparison, currentView, lastTask;
+        const widgetIds = [];
         const widgets = layout.map((name, i) => {
             const cwt = name === 'cwt', fft = name.startsWith('fft');
             const source = name.endsWith('B') ? 1 : 0, type = cwt ? 'wavelet' : 'wave';
@@ -84,8 +114,9 @@
             const widget = app.widgets.create({ type, settings, rect: full ? fullSize : {
                 x: (i % 3)*390, y: Math.floor(i/3)*200, width: 380, height: 190 } });
             const { view } = widget, method = cwt ? 'renderNow' : 'draw', draw = view[method];
+            widgetIds.push(widget.id);
             currentView = view;
-            if (full) {
+            if (full || overviewPhase && cwt) {
                 const pool = view.wavelet.pool, submit = pool.runTask;
                 const queue = pool._queueTask;
                 pool._queueTask = function(task, options) {
@@ -96,13 +127,16 @@
                 pool.runTask = function(task, options) {
                     const t = now();
                     if (task.kind === 'wavelet') {
-                        task.profileGpu = scenario.endsWith('profile');
-                        task.residentColors = scenario.startsWith('full-resident');
+                        task.replayProfile = overviewPhase && scenario.endsWith('profile');
+                        task.profileGpu = !overviewPhase && scenario.endsWith('profile');
+                        task.residentColors = overviewPhase || scenario.startsWith('full-resident');
                         if (scenario.endsWith('-serial')) task.previousPhasePeak = undefined;
                     }
                     return submit.call(this, task, options).then(result => {
                         if (result.resident) lastTask = { task, result };
                         if (task.kind === 'wavelet' && measured(t)) {
+                            traceEvent('window',t,now(),{gpuRows:result.gpuRows || 0,columns:result.columns,viewportMagnitudes:task.needMagnitudes,
+                                phaseWait:result.resident?.phaseWaitMs,bytes:result.gpuReadBytes});
                             if (result.resident && task.profileGpu) result.resident.onPaintTiming = ms => record('gpuShade',ms);
                             record(result.gpuRows ? 'gpuWindow' : 'cpuWindow', now()-t);
                             if (result.gpuRows && !comparison) comparison = { task, result };
@@ -117,7 +151,18 @@
                     });
                 };
             }
+            if (cwt && overviewPhase) {
+                for (const name of ['drawWavelet','drawWaveletReference','axes','updateScrollbars']) {
+                    const original = view[name];
+                    view[name] = function(...args) {
+                        const start = now(), value = original.apply(this,args);
+                        if (measured(start)) record(name,now()-start);
+                        return value;
+                    };
+                }
+            }
             const state = { source, kind: cwt ? 'cwt' : fft ? 'fft' : 'time', last: null, updates: 0 };
+            let lastUpdate;
             view[method] = function(...args) {
                 const before = now(), count = this.completedDraws;
                 const result = draw.apply(this, args);
@@ -128,7 +173,17 @@
                         d ? this.frames.frameOrdinalAt(Math.min(this.frames.length-1, d.startIdx+d.visibleCnt-1)) : null;
                     if (measured(before)) {
                         record(state.kind + 'Draw', now()-before);
-                        if (last !== state.last && Number.isFinite(last)) state.updates++;
+                        if (last !== state.last && Number.isFinite(last)) {
+                            state.updates++;
+                            if (measured(lastUpdate)) {
+                                const gap = before-lastUpdate;
+                                record(state.kind+'Gap',gap);
+                                if (stall && gap >= (cwt ? 75 : 50))
+                                    gaps.push({widget:i,kind:state.kind,from:lastUpdate,to:before,ms:gap});
+                            }
+                            if (stall && cwt) traceEvent('draw',before,now(),{ordinal:last,pointer:!!this.pointer});
+                            lastUpdate = before;
+                        }
                     }
                     if (Number.isFinite(last)) state.last = last;
                 }
@@ -145,13 +200,42 @@
             if (box.left < area.left-2 || box.top < area.top-2 || box.right > area.right+2 || box.bottom > area.bottom+2)
                 throw Error('Control outside viewport ' + JSON.stringify([entry.id, box, area, innerWidth, innerHeight]));
         }
-        const warm = 2500, duration = 7000, prefill = 5000, batch = 10, points = prefill + warm + duration;
-        const tapes = [tape(0,points),tape(1,points)];
+        const warm = 2500, prefill = 5000, batch = 10, tapePoints = 14500;
+        const points = tapePoints * replayLoops, duration = points - prefill - warm;
+        const tapes = replayCaptured ? await Promise.all([0,1].map(async source => {
+            const response = await fetch(replayReportPath+'/'+source);
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            if (!response.ok || bytes.length !== tapePoints*104) throw Error('Captured tape unavailable');
+            return bytes;
+        })) : [tape(0,tapePoints),tape(1,tapePoints)];
         const sha256 = await Promise.all(tapes.map(async a => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',a)),
             b => b.toString(16).padStart(2,'0')).join('')));
         const epoch = Date.now()-prefill;
-        const receive = (i, n, k) => sources[i].receive(tapes[i].subarray(104*k,104*(k+n)),
-            { timestamp: epoch+k+n, arrival: k+n });
+        const receive = (i, n, k) => {
+            const offset = k % tapePoints;
+            return sources[i].receive(tapes[i].subarray(104*offset,104*(offset+n)),
+                { timestamp: epoch+k+n, arrival: k+n });
+        };
+        const clearAt = 20000;
+        const activate = () => {
+            app.workspace.activate(widgetIds.at(-1));
+            const view = currentView, rect = view.svg.getBoundingClientRect();
+            view.svg.dispatchEvent(new PointerEvent('pointermove',{
+                clientX:rect.left+rect.width*(view.area.left + view.area.width*.5)/view.width,
+                clientY:rect.top+rect.height*(view.area.top + view.area.height*.2)/view.height, bubbles:true
+            }));
+        };
+        const gestures = new Map([[clearAt,['clear',() => document.getElementById('btn-clear').click()]]]);
+        for (const sample of [40000, 78000, 96000]) {
+            gestures.set(sample,['history',() => currentView.panScrollbar('x',.45)]);
+            gestures.set(sample+3000,['latest',() => currentView.panScrollbar('x',1)]);
+            gestures.set(sample+4500,['activate-other',() => {
+                currentView.svg.dispatchEvent(new PointerEvent('pointerleave'));
+                app.workspace.activate(widgetIds[0]);
+            }]);
+            gestures.set(sample+6000,['activate-wavelet',activate]);
+            gestures.set(sample+8000,['reset-zoom',() => currentView.resetZoom()]);
+        }
         for (const capture of sources) {
             const parser = capture.numericSource.parser, append = parser.appendData;
             parser.appendData = function(...args) {
@@ -166,24 +250,44 @@
             const due = origin+k-prefill;
             const remaining = due-now();
             if (remaining>0) await wait(remaining);
+            if (stall && gestures.has(k)) {
+                const [kind, action] = gestures.get(k), from = now();
+                action();
+                actions.push({kind,from,to:now(),sample:k});
+                if (kind === 'clear') for (const state of widgets) state.last = null;
+            }
             if (measured(due)) {
                 record('replayLate',Math.max(0,now()-due));
-                for (const state of widgets) if (state.last !== null)
-                    record(state.kind+'Lag',k-1-state.last);
+                for (const state of widgets) if (state.last !== null) {
+                    const frames = sources[state.source].numericSource.frames;
+                    const latest = stall ? frames.frameOrdinalAt?.(frames.length-1) : k-1;
+                    record(state.kind+'Lag',latest-state.last);
+                }
             }
             for (let i=0;i<2;i++) receive(i,batch,k);
         }
         await wait(500);
+        observer?.disconnect();
+        for (const entry of longTasks) if (measured(entry.startTime)) {
+            record('mainLongTask',entry.duration);
+            traceEvent('longtask',entry.startTime,entry.startTime+entry.duration);
+        }
+        const traceRanges = gaps.filter(gap => gap.kind === 'cwt' || gap.ms >= 100).concat(
+            actions.map(action => ({from:action.from,to:action.to+(action.kind === 'clear' ? 5500 : 300)})));
+        const stallTrace = stall && {actions,gaps,trace:trace.filter(event =>
+            traceRanges.some(range => event.to >= range.from-50 && event.from <= range.to+50))};
         const counts = sources.map(c => c.numericSource.frames.length);
         const parseErrors = sources.map(c => c.numericSource.parser.failCount);
         if ((scenario === 'full-auto' && !metrics.gpuWindow?.length) ||
-            (scenario === 'full-profile' && !metrics.gpuCompute?.length))
+            (scenario === 'full-profile' && !metrics.gpuCompute?.length) ||
+            (overviewPhase && scenario.endsWith('-profile') && !metrics.gpuKernels?.length))
             throw Error('GPU did not execute: ' + app.service.workerPool.replayGpuError);
-        if (counts.some(n => n !== points) || parseErrors.some(Boolean) || widgets.some(w => !w.updates) ||
+        const expectedCount = stall ? Math.min(60000,points-clearAt) : points;
+        if (counts.some(n => n !== expectedCount) || parseErrors.some(Boolean) || widgets.some(w => !w.updates) ||
             (!full && scenario !== 'single' && !metrics.fftCompute?.length) || (scenario === 'wavelet' && !metrics.waveletCompute?.length))
             throw Error('Incomplete replay ' + JSON.stringify({ counts, parseErrors, widgets, metrics:Object.keys(metrics) }));
         let pixels, phaseCheck;
-        if (scenario.startsWith('full-resident')) {
+        if (scenario.startsWith('full-resident') || overviewPhase) {
             const snapshot = currentView.waveletDrawSnapshot;
             if (!lastTask || snapshot?.result !== lastTask.result ||
                 currentView.waveletLayer?.canvas !== currentView.waveletGpuCanvas)
@@ -201,7 +305,7 @@
             if (!legacyResult.gpuRows || legacyResult.resident) throw Error('Legacy GPU reference unavailable');
             const legacy = { ...cpu, result:legacyResult };
             const W = SerialPlotter.WaveletPlot;
-            if (scenario.startsWith('full-resident-phase')) {
+            if (scenario.startsWith('full-resident-phase') || overviewPhase) {
                 const visible = snapshot.result.resident.phaseVisible;
                 if (!visible) throw Error('Phase mask unavailable');
                 let blanks = 0;
@@ -284,14 +388,18 @@
         }
         const accuracy = comparison && checkCoefficients(comparison.task, comparison.result);
         return { scenario, counts, parseErrors, sha256: sha256.join('/'), widgets, browser:navigator.userAgent, accuracy, pixels, phaseCheck,
-            cores:navigator.hardwareConcurrency, size:[innerWidth,innerHeight], ...(full && {fullSize,
+            ...(stall && {measuredSeconds:duration/1000,inputFrames:points,captured:replayCaptured,stallTrace}),
+            cores:navigator.hardwareConcurrency, size:[innerWidth,innerHeight], ...(full && {fullSize}), ...((full || overviewPhase) && {
                 gpu: adapter ? { vendor: adapter.info.vendor, architecture: adapter.info.architecture, description: adapter.info.description,
                     fallback: adapter.info.isFallbackAdapter, features:[...adapter.features] } : null}), metrics };
     }
     addEventListener('load', async () => {
         let data;
         try { data = await run(); } catch (error) { data = { error: String(error.stack || error) }; }
-        const response = await fetch(replayReportPath, { method:'POST', body: JSON.stringify(data) });
+        const json = new Blob([JSON.stringify(data)], {type:'application/json'});
+        const body = stall ? await new Response(json.stream().pipeThrough(new CompressionStream('gzip'))).blob() : json;
+        const response = await fetch(replayReportPath, { method:'POST', body,
+            ...(stall && {headers:{'Content-Encoding':'gzip'}}) });
         if (response.ok) { const { next } = await response.json(); if (next) location.replace('/?scene='+next+'&run='+Date.now()); }
     });
 })();

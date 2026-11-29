@@ -329,8 +329,10 @@ var<workgroup> gpuPeak:f32;`);
                 const base = result.peak || 1;
                 const multiplier = Math.fround(factor / base);
                 if (!Number.isFinite(multiplier) || !multiplier) return false;
+                const split = output.rowStart;
+                const stride = phase ? 2 : 1;
                 if (grid.width > device.limits.maxTextureDimension2D || grid.height > device.limits.maxTextureDimension2D ||
-                    output.rowStart * grid.width * (phase ? 8 : 4) > device.limits.maxStorageBufferBindingSize) return false;
+                    Math.min(split,grid.height) * grid.width * stride * 4 > device.limits.maxStorageBufferBindingSize) return false;
                 const ctx = canvas.getContext?.('webgpu');
                 if (!ctx) return false;
                 if (canvas.width !== grid.width) canvas.width = grid.width;
@@ -345,12 +347,21 @@ var<workgroup> gpuPeak:f32;`);
                 }
                 if (!cpuBuffer || this.phaseBuffer !== phase || this.grid !== grid) {
                     cpuBuffer?.destroy();
-                    const stride = phase ? 2 : 1;
-                    const values = new Float32Array(output.rowStart * grid.width * stride);
+                    const sourceRows = [];
+                    const rowMap = new Int32Array(split).fill(-1);
+                    this.screenRows = grid.rows.map(row => {
+                        if (row < 0 || row >= split) return row;
+                        if (rowMap[row] < 0) {
+                            rowMap[row] = sourceRows.length;
+                            sourceRows.push(row);
+                        }
+                        return rowMap[row];
+                    });
+                    const values = new Float32Array(Math.max(1,sourceRows.length * grid.width * stride));
                     let dest = 0;
                     // Only screen columns are consumed by the fragment shader. Keep
                     // the unthinned arrays for hover and numerical export.
-                    for (let row = 0; row < output.rowStart; row++) {
+                    for (const row of sourceRows) {
                         const offset = row * columns;
                         for (let x = 0; x < grid.width; x++) {
                             const column = grid.columns[x];
@@ -364,7 +375,7 @@ var<workgroup> gpuPeak:f32;`);
                     this.grid = grid;
                 }
                 const axes = new Int32Array(grid.width+grid.height);
-                axes.set(grid.columns); axes.set(grid.rows,grid.width);
+                axes.set(grid.columns); axes.set(this.screenRows,grid.width);
                 const params = new Uint32Array(8);
                 params.set([columns,output.rowStart,grid.width,Number(phase)]);
                 new Float32Array(params.buffer).set([multiplier,scale.min/base,scale.max/base,1e-4],4);

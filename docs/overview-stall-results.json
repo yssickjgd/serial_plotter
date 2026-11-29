@@ -1,0 +1,3429 @@
+{
+  "baseline": {
+    "inputHash": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+    "measuredSeconds": 123,
+    "captured": false,
+    "counts": [
+      60000,
+      60000
+    ],
+    "parseErrors": [
+      0,
+      0
+    ],
+    "effectiveRefresh": [
+      91.84,
+      91.83,
+      91.84,
+      91.83,
+      54.85,
+      54.7,
+      23.58
+    ],
+    "cwtP95": 65.74,
+    "cwtP99": 78.295,
+    "gpuWindow": {
+      "n": 2533,
+      "median": 33.61,
+      "p95": 45.38
+    },
+    "gpuKernels": {
+      "n": 2536,
+      "median": 17.498,
+      "p95": 25.297
+    },
+    "cpuWindow": {
+      "n": 368,
+      "median": 57.155,
+      "p95": 76.845
+    },
+    "waveletCompute": {
+      "n": 16952,
+      "median": 21.89,
+      "p95": 37.06
+    },
+    "waveletResultDelivery": {
+      "n": 16952,
+      "median": 1.335,
+      "p95": 5.335
+    },
+    "intentionalIdleGaps": 3,
+    "longestCwtGap": 230.29,
+    "longGaps": 11,
+    "longMainTaskCount": 0,
+    "longMainTasks": [],
+    "syncRowCalls": 32,
+    "pixels": {
+      "magnitude": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "phase": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "legacyMagnitude": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "legacyPhase": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "hatchingMatches": true,
+      "hoverAndFallback": true
+    },
+    "phaseCheck": {
+      "cells": 960000,
+      "blanks": 402204,
+      "early": true
+    },
+    "actionWindows": [
+      {
+        "kind": "clear",
+        "from": 15927.520000040531,
+        "to": 15938.415000021458,
+        "sample": 20000,
+        "firstDrawMs": 31.95,
+        "worstWindow": {
+          "kind": "window",
+          "from": 20276.5150000453,
+          "to": 20428.785000026226,
+          "gpuRows": 0,
+          "columns": 4350,
+          "viewportMagnitudes": false
+        },
+        "gpuWindows": 1,
+        "cpuWindows": 136
+      },
+      {
+        "kind": "history",
+        "from": 35930.77500003576,
+        "to": 35931.375,
+        "sample": 40000,
+        "firstDrawMs": 116.03,
+        "worstWindow": {
+          "kind": "window",
+          "from": 35932.405000030994,
+          "to": 36025.09500002861,
+          "gpuRows": 0,
+          "columns": 5000,
+          "viewportMagnitudes": true
+        },
+        "gpuWindows": 0,
+        "cpuWindows": 1
+      },
+      {
+        "kind": "latest",
+        "from": 38928.49500000477,
+        "to": 38928.58500003815,
+        "sample": 43000,
+        "firstDrawMs": 94.6,
+        "worstWindow": {
+          "kind": "window",
+          "from": 38991.935000002384,
+          "to": 39094.96500003338,
+          "gpuRows": 0,
+          "columns": 5000,
+          "viewportMagnitudes": true
+        },
+        "gpuWindows": 0,
+        "cpuWindows": 5
+      },
+      {
+        "kind": "activate-wavelet",
+        "from": 41928.35000002384,
+        "to": 41934.955000042915,
+        "sample": 46000,
+        "firstDrawMs": 20.55,
+        "worstWindow": {
+          "kind": "window",
+          "from": 42130.24000000954,
+          "to": 42196.40000003576,
+          "gpuRows": 0,
+          "columns": 5000,
+          "viewportMagnitudes": true
+        },
+        "gpuWindows": 0,
+        "cpuWindows": 6
+      },
+      {
+        "kind": "reset-zoom",
+        "from": 43927.54000002146,
+        "to": 43927.905000030994,
+        "sample": 48000,
+        "firstDrawMs": 141.78,
+        "worstWindow": {
+          "kind": "window",
+          "from": 43930.32000005245,
+          "to": 44037.72000002861,
+          "gpuRows": 96,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 9.985000014305115,
+          "bytes": 61824
+        },
+        "gpuWindows": 6,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "history",
+        "from": 73936.22000002861,
+        "to": 73936.44000005722,
+        "sample": 78000,
+        "firstDrawMs": 234.12,
+        "worstWindow": {
+          "kind": "window",
+          "from": 73938.625,
+          "to": 74150.72000002861,
+          "gpuRows": 0,
+          "columns": 5000,
+          "viewportMagnitudes": true
+        },
+        "gpuWindows": 0,
+        "cpuWindows": 1
+      },
+      {
+        "kind": "latest",
+        "from": 76927.78500002623,
+        "to": 76927.83000004292,
+        "sample": 81000,
+        "firstDrawMs": 94.69,
+        "worstWindow": {
+          "kind": "window",
+          "from": 76995.97000002861,
+          "to": 77095.68000000715,
+          "gpuRows": 0,
+          "columns": 5000,
+          "viewportMagnitudes": true
+        },
+        "gpuWindows": 0,
+        "cpuWindows": 6
+      },
+      {
+        "kind": "activate-wavelet",
+        "from": 79928.7350000143,
+        "to": 79933.02000004053,
+        "sample": 84000,
+        "firstDrawMs": 51.48,
+        "worstWindow": {
+          "kind": "window",
+          "from": 80278.43000000715,
+          "to": 80343.94000005722,
+          "gpuRows": 0,
+          "columns": 5000,
+          "viewportMagnitudes": true
+        },
+        "gpuWindows": 0,
+        "cpuWindows": 6
+      },
+      {
+        "kind": "reset-zoom",
+        "from": 81927.44000005722,
+        "to": 81927.68000000715,
+        "sample": 86000,
+        "firstDrawMs": 51.23,
+        "worstWindow": {
+          "kind": "window",
+          "from": 82012.40000003576,
+          "to": 82092.70000004768,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 0.8950000405311584,
+          "bytes": 59080
+        },
+        "gpuWindows": 9,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "history",
+        "from": 91928.32000005245,
+        "to": 91928.530000031,
+        "sample": 96000,
+        "firstDrawMs": 213.32,
+        "worstWindow": {
+          "kind": "window",
+          "from": 91931.11500000954,
+          "to": 92134.09000003338,
+          "gpuRows": 0,
+          "columns": 5000,
+          "viewportMagnitudes": true
+        },
+        "gpuWindows": 0,
+        "cpuWindows": 1
+      },
+      {
+        "kind": "latest",
+        "from": 94929.99500000477,
+        "to": 94930.04000002146,
+        "sample": 99000,
+        "firstDrawMs": 127.94,
+        "worstWindow": {
+          "kind": "window",
+          "from": 94933.655000031,
+          "to": 95047.3900000453,
+          "gpuRows": 0,
+          "columns": 5000,
+          "viewportMagnitudes": true
+        },
+        "gpuWindows": 0,
+        "cpuWindows": 7
+      },
+      {
+        "kind": "activate-wavelet",
+        "from": 97929.60000002384,
+        "to": 97933.94000005722,
+        "sample": 102000,
+        "firstDrawMs": 40.23,
+        "worstWindow": {
+          "kind": "window",
+          "from": 98093.03500002623,
+          "to": 98158.30500000715,
+          "gpuRows": 0,
+          "columns": 5000,
+          "viewportMagnitudes": true
+        },
+        "gpuWindows": 0,
+        "cpuWindows": 6
+      },
+      {
+        "kind": "reset-zoom",
+        "from": 99934.19500005245,
+        "to": 99934.54000002146,
+        "sample": 104000,
+        "firstDrawMs": 121.67,
+        "worstWindow": {
+          "kind": "window",
+          "from": 99938,
+          "to": 100046.35000002384,
+          "gpuRows": 96,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 8.5799999833107,
+          "bytes": 61824
+        },
+        "gpuWindows": 7,
+        "cpuWindows": 0
+      }
+    ],
+    "incidents": [
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 20276.3900000453,
+        "to": 20433.92000001669,
+        "ms": 157.52999997138977,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 20206.575000047684,
+            "to": 20240.060000002384,
+            "posted": 20237.175048828125,
+            "compute": 30.459999978542328,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20206.650000035763,
+            "to": 20243.365000009537,
+            "posted": 20243.195068359375,
+            "compute": 36.480000019073486,
+            "rows": 48
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20206.685000002384,
+            "to": 20253.80000001192,
+            "posted": 20252.900146484375,
+            "compute": 46.12999999523163,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20206.71500003338,
+            "to": 20274.310000002384,
+            "posted": 20270.5751953125,
+            "compute": 63.79000002145767,
+            "rows": 144
+          },
+          {
+            "kind": "window",
+            "from": 20206.39500004053,
+            "to": 20275.150000035763,
+            "gpuRows": 0,
+            "columns": 4280,
+            "viewportMagnitudes": false
+          },
+          {
+            "kind": "colorScale",
+            "from": 20276.975000023842,
+            "to": 20282.635000050068
+          },
+          {
+            "kind": "draw",
+            "from": 20276.3900000453,
+            "to": 20285.125,
+            "ordinal": 4279,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20276.615000009537,
+            "to": 20326.225000023842,
+            "posted": 20319.920166015625,
+            "compute": 43.22999995946884,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20276.680000007153,
+            "to": 20337.935000002384,
+            "posted": 20337.400146484375,
+            "compute": 60.66500002145767,
+            "rows": 48
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20276.710000038147,
+            "to": 20359.19000005722,
+            "posted": 20358.955078125,
+            "compute": 82.1700000166893,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20276.740000009537,
+            "to": 20427.555000007153,
+            "posted": 20424.965087890625,
+            "compute": 148.00999999046326,
+            "rows": 144
+          },
+          {
+            "kind": "window",
+            "from": 20276.5150000453,
+            "to": 20428.785000026226,
+            "gpuRows": 0,
+            "columns": 4350,
+            "viewportMagnitudes": false
+          },
+          {
+            "kind": "colorScale",
+            "from": 20434.700000047684,
+            "to": 20440.775000035763
+          },
+          {
+            "kind": "draw",
+            "from": 20433.92000001669,
+            "to": 20442.505000054836,
+            "ordinal": 4349,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20434.320000052452,
+            "to": 20487.59500002861,
+            "posted": 20485.8701171875,
+            "compute": 51.41499996185303,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20434.400000035763,
+            "to": 20504.805000007153,
+            "posted": 20500.56005859375,
+            "compute": 66.0799999833107,
+            "rows": 48
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20434.42500001192,
+            "to": 20525.200000047684,
+            "posted": 20520.900146484375,
+            "compute": 86.40000003576279,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20434.450000047684,
+            "to": 20557.735000014305,
+            "posted": 20557.565185546875,
+            "compute": 122.58500003814697,
+            "rows": 144
+          },
+          {
+            "kind": "window",
+            "from": 20434.22000002861,
+            "to": 20558.555000007153,
+            "gpuRows": 0,
+            "columns": 4510,
+            "viewportMagnitudes": false
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 20433.92000001669,
+        "to": 20561.195000052452,
+        "ms": 127.27500003576279,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 20276.740000009537,
+            "to": 20427.555000007153,
+            "posted": 20424.965087890625,
+            "compute": 148.00999999046326,
+            "rows": 144
+          },
+          {
+            "kind": "window",
+            "from": 20276.5150000453,
+            "to": 20428.785000026226,
+            "gpuRows": 0,
+            "columns": 4350,
+            "viewportMagnitudes": false
+          },
+          {
+            "kind": "colorScale",
+            "from": 20434.700000047684,
+            "to": 20440.775000035763
+          },
+          {
+            "kind": "draw",
+            "from": 20433.92000001669,
+            "to": 20442.505000054836,
+            "ordinal": 4349,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20434.320000052452,
+            "to": 20487.59500002861,
+            "posted": 20485.8701171875,
+            "compute": 51.41499996185303,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20434.400000035763,
+            "to": 20504.805000007153,
+            "posted": 20500.56005859375,
+            "compute": 66.0799999833107,
+            "rows": 48
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20434.42500001192,
+            "to": 20525.200000047684,
+            "posted": 20520.900146484375,
+            "compute": 86.40000003576279,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20434.450000047684,
+            "to": 20557.735000014305,
+            "posted": 20557.565185546875,
+            "compute": 122.58500003814697,
+            "rows": 144
+          },
+          {
+            "kind": "window",
+            "from": 20434.22000002861,
+            "to": 20558.555000007153,
+            "gpuRows": 0,
+            "columns": 4510,
+            "viewportMagnitudes": false
+          },
+          {
+            "kind": "colorScale",
+            "from": 20561.875,
+            "to": 20567.875
+          },
+          {
+            "kind": "draw",
+            "from": 20561.195000052452,
+            "to": 20570.730000019073,
+            "ordinal": 4509,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20561.560000002384,
+            "to": 20607.27000004053,
+            "posted": 20606.85009765625,
+            "compute": 45.19499999284744,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20561.615000009537,
+            "to": 20615.3900000453,
+            "posted": 20613.8701171875,
+            "compute": 52.185000002384186,
+            "rows": 48
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20561.635000050068,
+            "to": 20638.94000005722,
+            "posted": 20638.715087890625,
+            "compute": 77.01999998092651,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20561.655000030994,
+            "to": 20679.160000026226,
+            "posted": 20676.280029296875,
+            "compute": 114.56499999761581,
+            "rows": 144
+          },
+          {
+            "kind": "window",
+            "from": 20561.455000042915,
+            "to": 20680.1400000453,
+            "gpuRows": 0,
+            "columns": 4640,
+            "viewportMagnitudes": false
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 20561.195000052452,
+        "to": 20682.27000004053,
+        "ms": 121.07499998807907,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 20434.42500001192,
+            "to": 20525.200000047684,
+            "posted": 20520.900146484375,
+            "compute": 86.40000003576279,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20434.450000047684,
+            "to": 20557.735000014305,
+            "posted": 20557.565185546875,
+            "compute": 122.58500003814697,
+            "rows": 144
+          },
+          {
+            "kind": "window",
+            "from": 20434.22000002861,
+            "to": 20558.555000007153,
+            "gpuRows": 0,
+            "columns": 4510,
+            "viewportMagnitudes": false
+          },
+          {
+            "kind": "colorScale",
+            "from": 20561.875,
+            "to": 20567.875
+          },
+          {
+            "kind": "draw",
+            "from": 20561.195000052452,
+            "to": 20570.730000019073,
+            "ordinal": 4509,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20561.560000002384,
+            "to": 20607.27000004053,
+            "posted": 20606.85009765625,
+            "compute": 45.19499999284744,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20561.615000009537,
+            "to": 20615.3900000453,
+            "posted": 20613.8701171875,
+            "compute": 52.185000002384186,
+            "rows": 48
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20561.635000050068,
+            "to": 20638.94000005722,
+            "posted": 20638.715087890625,
+            "compute": 77.01999998092651,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20561.655000030994,
+            "to": 20679.160000026226,
+            "posted": 20676.280029296875,
+            "compute": 114.56499999761581,
+            "rows": 144
+          },
+          {
+            "kind": "window",
+            "from": 20561.455000042915,
+            "to": 20680.1400000453,
+            "gpuRows": 0,
+            "columns": 4640,
+            "viewportMagnitudes": false
+          },
+          {
+            "kind": "colorScale",
+            "from": 20683.185000002384,
+            "to": 20688.79500001669
+          },
+          {
+            "kind": "draw",
+            "from": 20682.27000004053,
+            "to": 20690.905000030994,
+            "ordinal": 4639,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.64500004053,
+            "to": 20707.490000009537,
+            "posted": 20707.364990234375,
+            "compute": 24.57499998807907,
+            "rows": 0
+          },
+          {
+            "kind": "fftWorker",
+            "from": 20692.755000054836,
+            "to": 20719.09000003338,
+            "posted": 20718.9150390625,
+            "compute": 13.1700000166893
+          },
+          {
+            "kind": "fftWorker",
+            "from": 20693.725000023842,
+            "to": 20725.200000047684,
+            "posted": 20721.969970703125,
+            "compute": 11.740000009536743
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.755000054836,
+            "to": 20725.225000023842,
+            "posted": 20722.205078125,
+            "compute": 39.280000030994415,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.790000021458,
+            "to": 20726.02000004053,
+            "posted": 20723.06005859375,
+            "compute": 40.02499997615814,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.820000052452,
+            "to": 20737.695000052452,
+            "posted": 20731.22998046875,
+            "compute": 48.310000002384186,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.885000050068,
+            "to": 20743.44000005722,
+            "posted": 20742.344970703125,
+            "compute": 59.360000014305115,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.930000007153,
+            "to": 20769.485000014305,
+            "posted": 20767.455078125,
+            "compute": 84.44499999284744,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 20682.480000019073,
+            "to": 20770.280000030994,
+            "gpuRows": 0,
+            "columns": 4760,
+            "viewportMagnitudes": false
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 20772.460000038147,
+        "to": 20919.705000042915,
+        "ms": 147.24500000476837,
+        "events": [
+          {
+            "kind": "fftWorker",
+            "from": 20693.725000023842,
+            "to": 20725.200000047684,
+            "posted": 20721.969970703125,
+            "compute": 11.740000009536743
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.755000054836,
+            "to": 20725.225000023842,
+            "posted": 20722.205078125,
+            "compute": 39.280000030994415,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.790000021458,
+            "to": 20726.02000004053,
+            "posted": 20723.06005859375,
+            "compute": 40.02499997615814,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.820000052452,
+            "to": 20737.695000052452,
+            "posted": 20731.22998046875,
+            "compute": 48.310000002384186,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.885000050068,
+            "to": 20743.44000005722,
+            "posted": 20742.344970703125,
+            "compute": 59.360000014305115,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20682.930000007153,
+            "to": 20769.485000014305,
+            "posted": 20767.455078125,
+            "compute": 84.44499999284744,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 20682.480000019073,
+            "to": 20770.280000030994,
+            "gpuRows": 0,
+            "columns": 4760,
+            "viewportMagnitudes": false
+          },
+          {
+            "kind": "colorScale",
+            "from": 20773.180000007153,
+            "to": 20779.380000054836
+          },
+          {
+            "kind": "draw",
+            "from": 20772.460000038147,
+            "to": 20781.850000023842,
+            "ordinal": 4759,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20772.730000019073,
+            "to": 20805.070000052452,
+            "posted": 20803.64501953125,
+            "compute": 30.8400000333786,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20772.775000035763,
+            "to": 20816.360000014305,
+            "posted": 20812.425048828125,
+            "compute": 39.589999973773956,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20772.805000007153,
+            "to": 20817.29500001669,
+            "posted": 20816.360107421875,
+            "compute": 43.33499997854233,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20772.84500002861,
+            "to": 20828.945000052452,
+            "posted": 20826.93017578125,
+            "compute": 53.94499999284744,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20772.885000050068,
+            "to": 20905.52000004053,
+            "posted": 20904.580078125,
+            "compute": 131.55500000715256,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20772.910000026226,
+            "to": 20915.930000007153,
+            "posted": 20914.919921875,
+            "compute": 141.86000001430511,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 20772.635000050068,
+            "to": 20916.62000000477,
+            "gpuRows": 0,
+            "columns": 4850,
+            "viewportMagnitudes": false
+          },
+          {
+            "kind": "colorScale",
+            "from": 20921.875,
+            "to": 20926.42000001669
+          },
+          {
+            "kind": "draw",
+            "from": 20919.705000042915,
+            "to": 20928.055000007153,
+            "ordinal": 4849,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20921.505000054836,
+            "to": 20939.885000050068,
+            "posted": 20935.800048828125,
+            "compute": 14.175000011920929,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20921.570000052452,
+            "to": 20941.780000030994,
+            "posted": 20937.630126953125,
+            "compute": 15.974999964237213,
+            "rows": 19
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20921.665000021458,
+            "to": 20942.92500001192,
+            "posted": 20942.085205078125,
+            "compute": 20.30000001192093,
+            "rows": 76
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20921.605000019073,
+            "to": 20947.24500000477,
+            "posted": 20942.9951171875,
+            "compute": 21.314999997615814,
+            "rows": 38
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20921.635000050068,
+            "to": 20947.81500005722,
+            "posted": 20946.594970703125,
+            "compute": 24.730000019073486,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20921.695000052452,
+            "to": 20955.080000042915,
+            "posted": 20949.35009765625,
+            "compute": 27.560000002384186,
+            "rows": 95
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 20920.035000026226,
+            "to": 20956.235000014305,
+            "ms": 21.495808
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 20920.035000026226,
+            "to": 20956.235000014305,
+            "ms": 27.709999978542328
+          },
+          {
+            "kind": "window",
+            "from": 20919.855000019073,
+            "to": 20957.59000003338,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 1.6100000143051147,
+            "bytes": 59080
+          },
+          {
+            "kind": "draw",
+            "from": 20962.705000042915,
+            "to": 20967.130000054836,
+            "ordinal": 4999,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20964.375,
+            "to": 20988.610000014305,
+            "posted": 20982.239990234375,
+            "compute": 17.794999957084656,
+            "rows": 19
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20964.330000042915,
+            "to": 20989.49500000477,
+            "posted": 20983.740234375,
+            "compute": 19.319999992847443,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20964.39500004053,
+            "to": 20990.17000001669,
+            "posted": 20987.75,
+            "compute": 23.299999952316284,
+            "rows": 38
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20964.410000026226,
+            "to": 20997.37000000477,
+            "posted": 20990.03515625,
+            "compute": 25.55000001192093,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20964.430000007153,
+            "to": 20997.860000014305,
+            "posted": 20994.260009765625,
+            "compute": 29.735000014305115,
+            "rows": 76
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 20962.985000014305,
+            "to": 20998.735000014305,
+            "ms": 18.35008
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 20962.985000014305,
+            "to": 20998.740000009537,
+            "ms": 31.1599999666214
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 20964.455000042915,
+            "to": 20998.81500005722,
+            "posted": 20997.89501953125,
+            "compute": 33.3400000333786,
+            "rows": 95
+          },
+          {
+            "kind": "window",
+            "from": 20962.855000019073,
+            "to": 21000.290000021458,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 0.9800000190734863,
+            "bytes": 59080
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 35894.80000001192,
+        "to": 36029.30000001192,
+        "ms": 134.5,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 35826.84000003338,
+            "to": 35847.85500001907,
+            "posted": 35847.710205078125,
+            "compute": 20.7950000166893,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35826.880000054836,
+            "to": 35849,
+            "posted": 35848.89501953125,
+            "compute": 21.860000014305115,
+            "rows": 19
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35826.90000003576,
+            "to": 35850.34000003338,
+            "posted": 35850.22509765625,
+            "compute": 23.214999973773956,
+            "rows": 38
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35826.92000001669,
+            "to": 35851.80500000715,
+            "posted": 35851.695068359375,
+            "compute": 24.67500001192093,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35826.96500003338,
+            "to": 35855.39500004053,
+            "posted": 35854.255126953125,
+            "compute": 27.240000009536743,
+            "rows": 95
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 35825.08500003815,
+            "to": 35856.035000026226,
+            "ms": 21.692416
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 35825.08500003815,
+            "to": 35856.04000002146,
+            "ms": 26.269999980926514
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35826.94000005722,
+            "to": 35856.10500001907,
+            "posted": 35855.735107421875,
+            "compute": 28.7049999833107,
+            "rows": 76
+          },
+          {
+            "kind": "window",
+            "from": 35824.875,
+            "to": 35857.92500001192,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 1.274999976158142,
+            "bytes": 59080
+          },
+          {
+            "kind": "draw",
+            "from": 35859.10500001907,
+            "to": 35863.68000000715,
+            "ordinal": 19899,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35860.625,
+            "to": 35880.98000001907,
+            "posted": 35880.865234375,
+            "compute": 20.17500001192093,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35860.66500002146,
+            "to": 35882.23000001907,
+            "posted": 35880.97509765625,
+            "compute": 20.24500000476837,
+            "rows": 19
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 35859.30000001192,
+            "to": 35886.59000003338,
+            "ms": 14.548992
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 35859.30000001192,
+            "to": 35886.60000002384,
+            "ms": 22.509999990463257
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35860.69000005722,
+            "to": 35886.705000042915,
+            "posted": 35883.175048828125,
+            "compute": 22.37000000476837,
+            "rows": 38
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35860.74000000954,
+            "to": 35887.3900000453,
+            "posted": 35885.76513671875,
+            "compute": 24.950000047683716,
+            "rows": 76
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35860.72000002861,
+            "to": 35888.455000042915,
+            "posted": 35887.89013671875,
+            "compute": 27.075000047683716,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35860.76000005007,
+            "to": 35892.77500003576,
+            "posted": 35889.14013671875,
+            "compute": 28.22000002861023,
+            "rows": 95
+          },
+          {
+            "kind": "window",
+            "from": 35859.16500002146,
+            "to": 35894.38500005007,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 1.1100000143051147,
+            "bytes": 59080
+          },
+          {
+            "kind": "draw",
+            "from": 35894.80000001192,
+            "to": 35899.16500002146,
+            "ordinal": 19939,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35897.1400000453,
+            "to": 35914.580000042915,
+            "posted": 35911.60009765625,
+            "compute": 14.375,
+            "rows": 19
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35897.160000026226,
+            "to": 35920.530000030994,
+            "posted": 35917.75,
+            "compute": 20.474999964237213,
+            "rows": 38
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35897.09500002861,
+            "to": 35921.48000001907,
+            "posted": 35918.485107421875,
+            "compute": 21.30000001192093,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35897.18000000715,
+            "to": 35922.935000002384,
+            "posted": 35922.275146484375,
+            "compute": 25.009999990463257,
+            "rows": 57
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 35895.110000014305,
+            "to": 35923.60500001907,
+            "ms": 17.956864
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 35895.110000014305,
+            "to": 35923.610000014305,
+            "ms": 24.24500000476837
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35897.21000003815,
+            "to": 35927.98000001907,
+            "posted": 35925.75,
+            "compute": 28.32499998807907,
+            "rows": 95
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35897.200000047684,
+            "to": 35928.630000054836,
+            "posted": 35925.7900390625,
+            "compute": 28.355000019073486,
+            "rows": 76
+          },
+          {
+            "kind": "window",
+            "from": 35894.905000030994,
+            "to": 35930.67000001669,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 1.300000011920929,
+            "bytes": 59080
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35932.700000047684,
+            "to": 35976.22500002384,
+            "posted": 35974.175048828125,
+            "compute": 41.375,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35932.785000026226,
+            "to": 35977.35000002384,
+            "posted": 35977.10009765625,
+            "compute": 44.22500002384186,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35932.87000000477,
+            "to": 35987.81500005722,
+            "posted": 35986.34521484375,
+            "compute": 53.41500002145767,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35932.93000000715,
+            "to": 35989.34500002861,
+            "posted": 35989.215087890625,
+            "compute": 56.17500001192093,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35933,
+            "to": 36006.69500005245,
+            "posted": 36006.60498046875,
+            "compute": 73.52999997138977,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 35933.06500005722,
+            "to": 36024.42500001192,
+            "posted": 36024.239990234375,
+            "compute": 91.10499995946884,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 35932.405000030994,
+            "to": 36025.09500002861,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          },
+          {
+            "kind": "colorScale",
+            "from": 36029.54500001669,
+            "to": 36043.22000002861
+          },
+          {
+            "kind": "draw",
+            "from": 36029.30000001192,
+            "to": 36046.80500000715,
+            "ordinal": 11722,
+            "pointer": false
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 38991.60500001907,
+        "to": 39099.72000002861,
+        "ms": 108.11500000953674,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 38930.530000030994,
+            "to": 38956.99000000954,
+            "posted": 38955.6650390625,
+            "compute": 25.02999997138977,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38930.575000047684,
+            "to": 38966.40000003576,
+            "posted": 38964.0400390625,
+            "compute": 33.39999997615814,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38930.59500002861,
+            "to": 38968.89500004053,
+            "posted": 38966.755126953125,
+            "compute": 35.80500000715256,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38930.61500000954,
+            "to": 38973.535000026226,
+            "posted": 38970.690185546875,
+            "compute": 40.00499999523163,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38930.630000054836,
+            "to": 38983.60000002384,
+            "posted": 38980.18505859375,
+            "compute": 49.469999969005585,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38930.64500004053,
+            "to": 38989.04500001669,
+            "posted": 38988.9501953125,
+            "compute": 58.12000000476837,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 38930.325000047684,
+            "to": 38989.65000003576,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          },
+          {
+            "kind": "colorScale",
+            "from": 38992.67500001192,
+            "to": 39017.96500003338
+          },
+          {
+            "kind": "draw",
+            "from": 38991.60500001907,
+            "to": 39023.09000003338,
+            "ordinal": 23009,
+            "pointer": false
+          },
+          {
+            "kind": "fftWorker",
+            "from": 38991.580000042915,
+            "to": 39025.88500005007,
+            "posted": 38992.52001953125,
+            "compute": 0.8799999952316284
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38992.27000004053,
+            "to": 39025.96000003815,
+            "posted": 39024.14501953125,
+            "compute": 31.75,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38992.21500003338,
+            "to": 39027.22000002861,
+            "posted": 39024.300048828125,
+            "compute": 32.0349999666214,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38992.330000042915,
+            "to": 39034.47000002861,
+            "posted": 39033.80517578125,
+            "compute": 41.424999952316284,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38992.37000000477,
+            "to": 39042.22500002384,
+            "posted": 39042.080078125,
+            "compute": 49.610000014305115,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38992.410000026226,
+            "to": 39059.310000002384,
+            "posted": 39058.275146484375,
+            "compute": 65.75499999523163,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 38992.46000003815,
+            "to": 39094.30500000715,
+            "posted": 39089.91015625,
+            "compute": 97.34500002861023,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 38991.935000002384,
+            "to": 39094.96500003338,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          },
+          {
+            "kind": "colorScale",
+            "from": 39100.380000054836,
+            "to": 39109.92000001669
+          },
+          {
+            "kind": "draw",
+            "from": 39099.72000002861,
+            "to": 39111.910000026226,
+            "ordinal": 23069,
+            "pointer": false
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 39100.110000014305,
+            "to": 39121.12000000477,
+            "posted": 39121.010009765625,
+            "compute": 20.835000038146973,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 39100.15000003576,
+            "to": 39129.51000005007,
+            "posted": 39129.405029296875,
+            "compute": 29.17500001192093,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 39100.19000005722,
+            "to": 39134.110000014305,
+            "posted": 39133.52001953125,
+            "compute": 33.2950000166893,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 39100.17500001192,
+            "to": 39138.09500002861,
+            "posted": 39137.97021484375,
+            "compute": 37.75,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 39100.21000003815,
+            "to": 39141.58500003815,
+            "posted": 39141.43505859375,
+            "compute": 41.13499999046326,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 39100.22000002861,
+            "to": 39153,
+            "posted": 39152.91015625,
+            "compute": 52.58499997854233,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 39100.030000030994,
+            "to": 39153.60000002384,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 43891.880000054836,
+        "to": 44039.2650000453,
+        "ms": 147.38499999046326,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 43825.77500003576,
+            "to": 43845.360000014305,
+            "posted": 43844.56005859375,
+            "compute": 18.694999992847443,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43825.810000002384,
+            "to": 43848.6400000453,
+            "posted": 43848.480224609375,
+            "compute": 22.600000023841858,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43825.825000047684,
+            "to": 43865.98000001907,
+            "posted": 43865.855224609375,
+            "compute": 39.90499997138977,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43825.84000003338,
+            "to": 43873.10000002384,
+            "posted": 43867.9501953125,
+            "compute": 42.014999985694885,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43825.85500001907,
+            "to": 43874.27500003576,
+            "posted": 43873.760009765625,
+            "compute": 47.77499997615814,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43825.87000000477,
+            "to": 43887.06500005722,
+            "posted": 43886.150146484375,
+            "compute": 60.2049999833107,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 43825.72500002384,
+            "to": 43887.80500000715,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          },
+          {
+            "kind": "draw",
+            "from": 43891.880000054836,
+            "to": 43898.1400000453,
+            "ordinal": 27899,
+            "pointer": true
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43892.035000026226,
+            "to": 43924.280000030994,
+            "posted": 43924.175048828125,
+            "compute": 32.0799999833107,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43933.130000054836,
+            "to": 43948.49500000477,
+            "posted": 43942.699951171875,
+            "compute": 9.460000038146973,
+            "rows": 0
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 43930.875,
+            "to": 43973.325000047684,
+            "ms": 24.182783999999998
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 43930.875,
+            "to": 43973.330000042915,
+            "ms": 32.27000004053116
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43933.310000002384,
+            "to": 44009.83500003815,
+            "posted": 44009.39990234375,
+            "compute": 46.660000026226044,
+            "rows": 16
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43933.39500004053,
+            "to": 44011.49000000954,
+            "posted": 44011.219970703125,
+            "compute": 48.60000002384186,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43933.630000054836,
+            "to": 44018.94000005722,
+            "posted": 44018.635009765625,
+            "compute": 55.189999997615814,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43933.485000014305,
+            "to": 44024.96500003338,
+            "posted": 44019.139892578125,
+            "compute": 56.3400000333786,
+            "rows": 48
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 43933.79500001669,
+            "to": 44027.13500005007,
+            "posted": 44026.93017578125,
+            "compute": 64.39499998092651,
+            "rows": 80
+          },
+          {
+            "kind": "window",
+            "from": 43930.32000005245,
+            "to": 44037.72000002861,
+            "gpuRows": 96,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 9.985000014305115,
+            "bytes": 61824
+          },
+          {
+            "kind": "syncRows",
+            "from": 44045.09500002861,
+            "to": 44068.6400000453,
+            "rows": 1
+          },
+          {
+            "kind": "draw",
+            "from": 44039.2650000453,
+            "to": 44069.31500005722,
+            "ordinal": 28009,
+            "pointer": true
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 44041.205000042915,
+            "to": 44075.97000002861,
+            "posted": 44059.14013671875,
+            "compute": 17.850000023841858,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 44041.27000004053,
+            "to": 44077.24500000477,
+            "posted": 44064.2001953125,
+            "compute": 22.8400000333786,
+            "rows": 19
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 44041.29000002146,
+            "to": 44077.66500002146,
+            "posted": 44067.389892578125,
+            "compute": 25.97000002861023,
+            "rows": 38
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 44041.31500005722,
+            "to": 44081.34500002861,
+            "posted": 44077.21484375,
+            "compute": 35.780000030994415,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 44041.35000002384,
+            "to": 44082.005000054836,
+            "posted": 44079.844970703125,
+            "compute": 38.375,
+            "rows": 76
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 44041.375,
+            "to": 44082.74500000477,
+            "posted": 44080.25,
+            "compute": 38.82499998807907,
+            "rows": 95
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 44039.54000002146,
+            "to": 44107.6400000453,
+            "ms": 20.905984
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 44039.54000002146,
+            "to": 44107.6400000453,
+            "ms": 35.29000002145767
+          },
+          {
+            "kind": "window",
+            "from": 44039.35500001907,
+            "to": 44109.76000005007,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 26.464999973773956,
+            "bytes": 59080
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 73924.780000031,
+        "to": 74155.06500005722,
+        "ms": 230.28500002622604,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 73865.68000000715,
+            "to": 73879.70500004292,
+            "posted": 73879.26489257812,
+            "compute": 13.365000009536743,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73865.76000005007,
+            "to": 73885.75,
+            "posted": 73885.06005859375,
+            "compute": 19.22999995946884,
+            "rows": 76
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73865.71500003338,
+            "to": 73886.60000002384,
+            "posted": 73886.3798828125,
+            "compute": 20.625,
+            "rows": 19
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73865.74500000477,
+            "to": 73887.280000031,
+            "posted": 73886.455078125,
+            "compute": 20.639999985694885,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73865.73000001907,
+            "to": 73889.21500003338,
+            "posted": 73887.48999023438,
+            "compute": 21.719999969005585,
+            "rows": 38
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 73864.5150000453,
+            "to": 73890.59000003338,
+            "ms": 13.828095999999999
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 73864.5150000453,
+            "to": 73890.59500002861,
+            "ms": 19.75
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73865.77000004053,
+            "to": 73891.6400000453,
+            "posted": 73891.38012695312,
+            "compute": 25.535000026226044,
+            "rows": 95
+          },
+          {
+            "kind": "window",
+            "from": 73864.36500000954,
+            "to": 73893.46500003338,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 1.3350000381469727,
+            "bytes": 59080
+          },
+          {
+            "kind": "syncRows",
+            "from": 73897.70000004768,
+            "to": 73900.905000031,
+            "rows": 1
+          },
+          {
+            "kind": "draw",
+            "from": 73894.59000003338,
+            "to": 73901.80000001192,
+            "ordinal": 57939,
+            "pointer": true
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73895.91500002146,
+            "to": 73910.70500004292,
+            "posted": 73907.34521484375,
+            "compute": 11.355000019073486,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73895.96500003338,
+            "to": 73915.68500000238,
+            "posted": 73911.52001953125,
+            "compute": 15.475000023841858,
+            "rows": 38
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73895.95000004768,
+            "to": 73916.38500005007,
+            "posted": 73913.33984375,
+            "compute": 17.235000014305115,
+            "rows": 19
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73895.9850000143,
+            "to": 73916.91500002146,
+            "posted": 73913.57006835938,
+            "compute": 17.460000038146973,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73896.0150000453,
+            "to": 73917.62000000477,
+            "posted": 73916.15991210938,
+            "compute": 20.060000002384186,
+            "rows": 95
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73896,
+            "to": 73918.58000004292,
+            "posted": 73918.2099609375,
+            "compute": 22.110000014305115,
+            "rows": 76
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 73894.79500001669,
+            "to": 73919.67500001192,
+            "ms": 15.007743999999999
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 73894.79500001669,
+            "to": 73919.68000000715,
+            "ms": 17.44999998807907
+          },
+          {
+            "kind": "window",
+            "from": 73894.66000002623,
+            "to": 73920.79500001669,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 1.5799999833106995,
+            "bytes": 59080
+          },
+          {
+            "kind": "syncRows",
+            "from": 73927.93500000238,
+            "to": 73931.6100000143,
+            "rows": 1
+          },
+          {
+            "kind": "draw",
+            "from": 73924.780000031,
+            "to": 73932.43500000238,
+            "ordinal": 57969,
+            "pointer": true
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 73924.96500003338,
+            "to": 73961.08000004292,
+            "ms": 16.252928
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 73924.96500003338,
+            "to": 73961.08000004292,
+            "ms": 28.319999992847443
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73938.95500004292,
+            "to": 74047.655000031,
+            "posted": 74047.36010742188,
+            "compute": 85.68000000715256,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73938.84000003338,
+            "to": 74053.71000003815,
+            "posted": 74051.11010742188,
+            "compute": 89.5450000166893,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73939.13000005484,
+            "to": 74056.32500004768,
+            "posted": 74056.08520507812,
+            "compute": 93.9650000333786,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73939.30500000715,
+            "to": 74084.32500004768,
+            "posted": 74083.94506835938,
+            "compute": 120.42500001192093,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73939.43500000238,
+            "to": 74096.18000000715,
+            "posted": 74094.63500976562,
+            "compute": 131.05500000715256,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 73939.56500005722,
+            "to": 74149.875,
+            "posted": 74148.27490234375,
+            "compute": 176.67500001192093,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 73938.625,
+            "to": 74150.72000002861,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          },
+          {
+            "kind": "colorScale",
+            "from": 74155.50500005484,
+            "to": 74168.34000003338
+          },
+          {
+            "kind": "draw",
+            "from": 74155.06500005722,
+            "to": 74170.34000003338,
+            "ordinal": 28836,
+            "pointer": true
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 76995.85500001907,
+        "to": 77099.32500004768,
+        "ms": 103.47000002861023,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 76928.87000000477,
+            "to": 76965.875,
+            "posted": 76964.65991210938,
+            "compute": 35.62000000476837,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76928.90000003576,
+            "to": 76972.5,
+            "posted": 76970.7451171875,
+            "compute": 41.69999998807907,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76928.95500004292,
+            "to": 76979.51000005007,
+            "posted": 76979.365234375,
+            "compute": 50.08499997854233,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76928.91500002146,
+            "to": 76981.88000005484,
+            "posted": 76981.80004882812,
+            "compute": 52.65499997138977,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76929.03500002623,
+            "to": 76992.24500000477,
+            "posted": 76991.78491210938,
+            "compute": 62.34999996423721,
+            "rows": 160
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76928.99000000954,
+            "to": 76993.0150000453,
+            "posted": 76991.80493164062,
+            "compute": 62.394999980926514,
+            "rows": 128
+          },
+          {
+            "kind": "window",
+            "from": 76928.82500004768,
+            "to": 76993.67500001192,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          },
+          {
+            "kind": "colorScale",
+            "from": 76996.4850000143,
+            "to": 77019.66000002623
+          },
+          {
+            "kind": "draw",
+            "from": 76995.85500001907,
+            "to": 77022.47500002384,
+            "ordinal": 61009,
+            "pointer": true
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76996.07000005245,
+            "to": 77024.28500002623,
+            "posted": 77020.52001953125,
+            "compute": 24.32499998807907,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76996.20500004292,
+            "to": 77037.2650000453,
+            "posted": 77035.69018554688,
+            "compute": 39.35499995946884,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76996.13000005484,
+            "to": 77040.42000001669,
+            "posted": 77039.38012695312,
+            "compute": 43.14500004053116,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76996.17000001669,
+            "to": 77041.57000005245,
+            "posted": 77040.89501953125,
+            "compute": 44.480000019073486,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76996.2350000143,
+            "to": 77059.16500002146,
+            "posted": 77055.8251953125,
+            "compute": 59.22500002384186,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 76996.27000004053,
+            "to": 77094.85500001907,
+            "posted": 77094.69506835938,
+            "compute": 98.03000003099442,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 76995.97000002861,
+            "to": 77095.68000000715,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          },
+          {
+            "kind": "colorScale",
+            "from": 77100.25,
+            "to": 77116.10000002384
+          },
+          {
+            "kind": "draw",
+            "from": 77099.32500004768,
+            "to": 77118.62000000477,
+            "ordinal": 61069,
+            "pointer": true
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 77099.49500000477,
+            "to": 77127.99000000954,
+            "posted": 77127.86010742188,
+            "compute": 28.2849999666214,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 77099.59000003338,
+            "to": 77133.66500002146,
+            "posted": 77133.57006835938,
+            "compute": 33.9200000166893,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 77099.67000001669,
+            "to": 77137.71000003815,
+            "posted": 77137.455078125,
+            "compute": 37.689999997615814,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 77099.7650000453,
+            "to": 77146.00500005484,
+            "posted": 77145.90014648438,
+            "compute": 46.06999999284744,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 77099.84000003338,
+            "to": 77148.48000001907,
+            "posted": 77147.7900390625,
+            "compute": 47.889999985694885,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 77099.92000001669,
+            "to": 77169.5,
+            "posted": 77169.40502929688,
+            "compute": 69.16500002145767,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 77099.42500001192,
+            "to": 77170.17500001192,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 91905.34000003338,
+        "to": 92135.44500005245,
+        "ms": 230.1050000190735,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 91834.20500004292,
+            "to": 91856.41000002623,
+            "posted": 91853.2548828125,
+            "compute": 18.975000023841858,
+            "rows": 19
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91834.30000001192,
+            "to": 91857.11500000954,
+            "posted": 91854.14013671875,
+            "compute": 19.790000021457672,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91834.25,
+            "to": 91860.125,
+            "posted": 91859.2451171875,
+            "compute": 24.875,
+            "rows": 38
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 91832.60500001907,
+            "to": 91860.79000002146,
+            "ms": 15.990784000000001
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 91832.60500001907,
+            "to": 91860.80000001192,
+            "ms": 20.474999964237213
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91834.34500002861,
+            "to": 91860.88000005484,
+            "posted": 91860.64501953125,
+            "compute": 26.17500001192093,
+            "rows": 76
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91834.3900000453,
+            "to": 91864.69500005245,
+            "posted": 91862.4599609375,
+            "compute": 27.935000002384186,
+            "rows": 95
+          },
+          {
+            "kind": "window",
+            "from": 91832.46000003815,
+            "to": 91866.29000002146,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 1.024999976158142,
+            "bytes": 59080
+          },
+          {
+            "kind": "syncRows",
+            "from": 91873.280000031,
+            "to": 91876.96500003338,
+            "rows": 1
+          },
+          {
+            "kind": "draw",
+            "from": 91868.26000005007,
+            "to": 91877.70500004292,
+            "ordinal": 75909,
+            "pointer": true
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91870.76000005007,
+            "to": 91893.63500005007,
+            "posted": 91891.22998046875,
+            "compute": 20.314999997615814,
+            "rows": 38
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91870.80000001192,
+            "to": 91894.43500000238,
+            "posted": 91891.46508789062,
+            "compute": 20.569999992847443,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91870.71500003338,
+            "to": 91894.94500005245,
+            "posted": 91892.330078125,
+            "compute": 21.5450000166893,
+            "rows": 19
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91870.63500005007,
+            "to": 91895.49000000954,
+            "posted": 91892.56518554688,
+            "compute": 21.81500005722046,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91870.83500003815,
+            "to": 91897.2350000143,
+            "posted": 91896.54516601562,
+            "compute": 25.60499995946884,
+            "rows": 76
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91870.86500000954,
+            "to": 91901.17000001669,
+            "posted": 91898.4150390625,
+            "compute": 27.389999985694885,
+            "rows": 95
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 91868.56000000238,
+            "to": 91901.91000002623,
+            "ms": 18.743296
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 91868.56000000238,
+            "to": 91901.91500002146,
+            "ms": 23.894999980926514
+          },
+          {
+            "kind": "window",
+            "from": 91868.35000002384,
+            "to": 91903.18000000715,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 1.4699999690055847,
+            "bytes": 59080
+          },
+          {
+            "kind": "syncRows",
+            "from": 91909.08500003815,
+            "to": 91913.32000005245,
+            "rows": 1
+          },
+          {
+            "kind": "draw",
+            "from": 91905.34000003338,
+            "to": 91914.1400000453,
+            "ordinal": 75949,
+            "pointer": true
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91906.81000000238,
+            "to": 91927.0150000453,
+            "posted": 91924.26513671875,
+            "compute": 17.375,
+            "rows": 0
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 91905.59000003338,
+            "to": 91948.16500002146,
+            "ms": 16.842752
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 91905.59000003338,
+            "to": 91948.17000001669,
+            "ms": 33.685000002384186
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91931.25500005484,
+            "to": 91973.50500005484,
+            "posted": 91971.30004882812,
+            "compute": 39.94999998807907,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91931.73000001907,
+            "to": 92064.7650000453,
+            "posted": 92062.84008789062,
+            "compute": 98.5,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91931.54500001669,
+            "to": 92065.60000002384,
+            "posted": 92064.40502929688,
+            "compute": 99.94999998807907,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91931.89500004053,
+            "to": 92078.6400000453,
+            "posted": 92078.43017578125,
+            "compute": 113.96999996900558,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91932.125,
+            "to": 92095.79500001669,
+            "posted": 92094.2548828125,
+            "compute": 129.79999995231628,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 91932.3600000143,
+            "to": 92133.375,
+            "posted": 92131.2900390625,
+            "compute": 166.75499999523163,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 91931.11500000954,
+            "to": 92134.09000003338,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          },
+          {
+            "kind": "draw",
+            "from": 92135.44500005245,
+            "to": 92141.6400000453,
+            "ordinal": 45699,
+            "pointer": true
+          }
+        ]
+      },
+      {
+        "widget": 6,
+        "kind": "cwt",
+        "from": 99913.79000002146,
+        "to": 100047.79500001669,
+        "ms": 134.00499999523163,
+        "events": [
+          {
+            "kind": "waveletWorker",
+            "from": 99841.23000001907,
+            "to": 99868.06500005722,
+            "posted": 99863.60009765625,
+            "compute": 22.25499999523163,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99841.33000004292,
+            "to": 99875.91500002146,
+            "posted": 99875.43994140625,
+            "compute": 34.0450000166893,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99841.38000005484,
+            "to": 99884.99500000477,
+            "posted": 99884.88989257812,
+            "compute": 43.37999999523163,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99841.42500001192,
+            "to": 99887.24500000477,
+            "posted": 99887.11499023438,
+            "compute": 45.5799999833107,
+            "rows": 96
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99841.45500004292,
+            "to": 99894.12000000477,
+            "posted": 99893.9951171875,
+            "compute": 52.39999997615814,
+            "rows": 128
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99841.49000000954,
+            "to": 99912.45500004292,
+            "posted": 99908.35009765625,
+            "compute": 66.7849999666214,
+            "rows": 160
+          },
+          {
+            "kind": "window",
+            "from": 99841.04000002146,
+            "to": 99913.50500005484,
+            "gpuRows": 0,
+            "columns": 5000,
+            "viewportMagnitudes": true
+          },
+          {
+            "kind": "colorScale",
+            "from": 99914.30500000715,
+            "to": 99920.16000002623
+          },
+          {
+            "kind": "draw",
+            "from": 99913.79000002146,
+            "to": 99923.64500004053,
+            "ordinal": 83919,
+            "pointer": true
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99941.00500005484,
+            "to": 99959.32000005245,
+            "posted": 99955.60986328125,
+            "compute": 14.425000011920929,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99941.07000005245,
+            "to": 99963.03500002623,
+            "posted": 99958.21997070312,
+            "compute": 17.064999997615814,
+            "rows": 16
+          },
+          {
+            "kind": "fftWorker",
+            "from": 99948.22000002861,
+            "to": 99983.82000005245,
+            "posted": 99981.5849609375,
+            "compute": 10.280000030994415
+          },
+          {
+            "kind": "fftWorker",
+            "from": 99946.79500001669,
+            "to": 99983.90000003576,
+            "posted": 99982.57495117188,
+            "compute": 11.305000007152557
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 99938.29500001669,
+            "to": 99989.90000003576,
+            "ms": 32.768
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 99938.29500001669,
+            "to": 99989.90000003576,
+            "ms": 44.70999997854233
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99941.30000001192,
+            "to": 100034.81000000238,
+            "posted": 100030.4599609375,
+            "compute": 63.29000002145767,
+            "rows": 48
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99941.35500001907,
+            "to": 100035.25500005484,
+            "posted": 100034.01489257812,
+            "compute": 62.81999999284744,
+            "rows": 64
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99941.22500002384,
+            "to": 100035.60500001907,
+            "posted": 100034.31494140625,
+            "compute": 66.22499996423721,
+            "rows": 32
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 99941.42000001669,
+            "to": 100037.31500005722,
+            "posted": 100037.03515625,
+            "compute": 65.73000001907349,
+            "rows": 80
+          },
+          {
+            "kind": "window",
+            "from": 99938,
+            "to": 100046.35000002384,
+            "gpuRows": 96,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 8.5799999833107,
+            "bytes": 61824
+          },
+          {
+            "kind": "syncRows",
+            "from": 100051.18500000238,
+            "to": 100055.16500002146,
+            "rows": 1
+          },
+          {
+            "kind": "draw",
+            "from": 100047.79500001669,
+            "to": 100055.86500000954,
+            "ordinal": 84009,
+            "pointer": true
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 100049.51000005007,
+            "to": 100067.79500001669,
+            "posted": 100067.68481445312,
+            "compute": 18.0900000333786,
+            "rows": 0
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 100049.56000000238,
+            "to": 100070.36500000954,
+            "posted": 100070.18994140625,
+            "compute": 20.570000052452087,
+            "rows": 19
+          },
+          {
+            "kind": "gpuKernels",
+            "from": 100048.030000031,
+            "to": 100080.39500004053,
+            "ms": 17.170431999999998
+          },
+          {
+            "kind": "gpuSubmitToTimestampMap",
+            "from": 100048.030000031,
+            "to": 100080.39500004053,
+            "ms": 22.259999990463257
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 100049.59500002861,
+            "to": 100082.29000002146,
+            "posted": 100082.14990234375,
+            "compute": 32.480000019073486,
+            "rows": 57
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 100049.57500004768,
+            "to": 100087.27000004053,
+            "posted": 100087.15502929688,
+            "compute": 37.485000014305115,
+            "rows": 38
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 100049.625,
+            "to": 100096.52500003576,
+            "posted": 100095.5,
+            "compute": 45.7399999499321,
+            "rows": 95
+          },
+          {
+            "kind": "waveletWorker",
+            "from": 100049.6100000143,
+            "to": 100097.06000000238,
+            "posted": 100096.0048828125,
+            "compute": 46.314999997615814,
+            "rows": 76
+          },
+          {
+            "kind": "window",
+            "from": 100047.8600000143,
+            "to": 100099.07000005245,
+            "gpuRows": 80,
+            "columns": 5000,
+            "viewportMagnitudes": false,
+            "phaseWait": 1.4649999737739563,
+            "bytes": 59080
+          }
+        ]
+      }
+    ]
+  },
+  "fixed": {
+    "inputHash": "207d683ebf0a89e2703162aedeb43265b628ac6ca8ebfcdbffa959196198bb3f/82f60e7a765c94877faf80d2c84d6b61526e82f1616db3ea3663b52da80e9c1f",
+    "measuredSeconds": 123,
+    "captured": false,
+    "counts": [
+      60000,
+      60000
+    ],
+    "parseErrors": [
+      0,
+      0
+    ],
+    "effectiveRefresh": [
+      96.12,
+      96.11,
+      96.12,
+      96.11,
+      56.73,
+      56.59,
+      26.76
+    ],
+    "cwtP95": 44.025,
+    "cwtP99": 51.315,
+    "gpuWindow": {
+      "n": 3195,
+      "median": 31.97,
+      "p95": 40.525
+    },
+    "gpuKernels": {
+      "n": 3196,
+      "median": 15.925,
+      "p95": 22.217
+    },
+    "cpuWindow": {
+      "n": 99,
+      "median": 22.225,
+      "p95": 53.645
+    },
+    "waveletCompute": {
+      "n": 21362,
+      "median": 21,
+      "p95": 28.335
+    },
+    "waveletResultDelivery": {
+      "n": 21362,
+      "median": 1.52,
+      "p95": 5.55
+    },
+    "intentionalIdleGaps": 3,
+    "longestCwtGap": 76.7,
+    "longGaps": 0,
+    "longMainTaskCount": 0,
+    "longMainTasks": [],
+    "syncRowCalls": 0,
+    "pixels": {
+      "magnitude": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "phase": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "legacyMagnitude": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "legacyPhase": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "hatchingMatches": true,
+      "hoverAndFallback": true
+    },
+    "phaseCheck": {
+      "cells": 960000,
+      "blanks": 402204,
+      "early": true
+    },
+    "actionWindows": [
+      {
+        "kind": "clear",
+        "from": 15770.479999959469,
+        "to": 15778.40499997139,
+        "sample": 20000,
+        "firstDrawMs": 50.79,
+        "worstWindow": {
+          "kind": "window",
+          "from": 20574.489999949932,
+          "to": 20648.594999969006,
+          "gpuRows": 80,
+          "columns": 4810,
+          "viewportMagnitudes": false,
+          "phaseWait": 8.780000030994415,
+          "bytes": 106760
+        },
+        "gpuWindows": 77,
+        "cpuWindows": 99
+      },
+      {
+        "kind": "history",
+        "from": 35772.82499998808,
+        "to": 35773.42999994755,
+        "sample": 40000,
+        "firstDrawMs": 64.57,
+        "worstWindow": {
+          "kind": "window",
+          "from": 35797.83499997854,
+          "to": 35831.369999945164,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 1.0099999904632568,
+          "bytes": 59080
+        },
+        "gpuWindows": 1,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "latest",
+        "from": 38767.119999945164,
+        "to": 38767.22499996424,
+        "sample": 43000,
+        "firstDrawMs": 49.44,
+        "worstWindow": {
+          "kind": "window",
+          "from": 38771.719999969006,
+          "to": 38807.97999995947,
+          "gpuRows": 96,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 12.485000014305115,
+          "bytes": 61824
+        },
+        "gpuWindows": 10,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "activate-wavelet",
+        "from": 41769.564999997616,
+        "to": 41778.869999945164,
+        "sample": 46000,
+        "firstDrawMs": 38.61,
+        "worstWindow": {
+          "kind": "window",
+          "from": 42040.06999999285,
+          "to": 42092.40999996662,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 16.580000042915344,
+          "bytes": 110600
+        },
+        "gpuWindows": 8,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "reset-zoom",
+        "from": 43775.264999985695,
+        "to": 43775.494999945164,
+        "sample": 48000,
+        "firstDrawMs": 39.95,
+        "worstWindow": {
+          "kind": "window",
+          "from": 44012.339999973774,
+          "to": 44055.15499997139,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 2.3700000047683716,
+          "bytes": 59080
+        },
+        "gpuWindows": 8,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "history",
+        "from": 73767.42499995232,
+        "to": 73767.53499996662,
+        "sample": 78000,
+        "firstDrawMs": 55.13,
+        "worstWindow": {
+          "kind": "window",
+          "from": 73785.094999969,
+          "to": 73815.7349999547,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 0.9850000143051147,
+          "bytes": 59080
+        },
+        "gpuWindows": 1,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "latest",
+        "from": 76767.75999999046,
+        "to": 76767.79999995232,
+        "sample": 81000,
+        "firstDrawMs": 42.04,
+        "worstWindow": {
+          "kind": "window",
+          "from": 76806.20499998331,
+          "to": 76841.92999994755,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 1.399999976158142,
+          "bytes": 59080
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "activate-wavelet",
+        "from": 79768.31999999285,
+        "to": 79775.22499996424,
+        "sample": 84000,
+        "firstDrawMs": 26.85,
+        "worstWindow": {
+          "kind": "window",
+          "from": 79788.62999999523,
+          "to": 79825.86499994993,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 2.1050000190734863,
+          "bytes": 59080
+        },
+        "gpuWindows": 10,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "reset-zoom",
+        "from": 81770.47999995947,
+        "to": 81770.54499995708,
+        "sample": 86000,
+        "firstDrawMs": 32.7,
+        "worstWindow": {
+          "kind": "window",
+          "from": 81872.4849999547,
+          "to": 81912.67999994755,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 1.5,
+          "bytes": 59080
+        },
+        "gpuWindows": 9,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "history",
+        "from": 91773.17499995232,
+        "to": 91773.23999994993,
+        "sample": 96000,
+        "firstDrawMs": 61.2,
+        "worstWindow": {
+          "kind": "window",
+          "from": 91800.58999997377,
+          "to": 91831.57499998808,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 1.3700000047683716,
+          "bytes": 59080
+        },
+        "gpuWindows": 1,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "latest",
+        "from": 94768.52999997139,
+        "to": 94768.625,
+        "sample": 99000,
+        "firstDrawMs": 43.53,
+        "worstWindow": {
+          "kind": "window",
+          "from": 95002.39499998093,
+          "to": 95038.30499994755,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 1.2649999856948853,
+          "bytes": 59080
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "activate-wavelet",
+        "from": 97771.80499994755,
+        "to": 97777.37999999523,
+        "sample": 102000,
+        "firstDrawMs": 34.09,
+        "worstWindow": {
+          "kind": "window",
+          "from": 97836.05999994278,
+          "to": 97877.6399999857,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 1.1800000071525574,
+          "bytes": 59080
+        },
+        "gpuWindows": 10,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "reset-zoom",
+        "from": 99767.56499999762,
+        "to": 99767.69999998808,
+        "sample": 104000,
+        "firstDrawMs": 16.72,
+        "worstWindow": {
+          "kind": "window",
+          "from": 99876.45499998331,
+          "to": 99910.18499994278,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 0.9649999737739563,
+          "bytes": 59080
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      }
+    ],
+    "incidents": []
+  },
+  "captured": {
+    "inputHash": "4a7217d6c7d96fd6f0f74840d0f59f26b405d70777be6bfaa292abc85d0018ba/87755c497c2d5cf52185986c012aa6d60e1a299919a4a4615ca55dc6c19920e0",
+    "measuredSeconds": 123,
+    "captured": true,
+    "counts": [
+      60000,
+      60000
+    ],
+    "parseErrors": [
+      0,
+      0
+    ],
+    "effectiveRefresh": [
+      97.2,
+      97.2,
+      97.2,
+      97.2,
+      57.59,
+      57.5,
+      27.53
+    ],
+    "cwtP95": 42.22,
+    "cwtP99": 51.03,
+    "gpuWindow": {
+      "n": 3282,
+      "median": 30.965,
+      "p95": 38.605
+    },
+    "gpuKernels": {
+      "n": 3283,
+      "median": 15.729,
+      "p95": 22.282
+    },
+    "cpuWindow": {
+      "n": 107,
+      "median": 21.79,
+      "p95": 45.95
+    },
+    "waveletCompute": {
+      "n": 21966,
+      "median": 20.35,
+      "p95": 27.09
+    },
+    "waveletResultDelivery": {
+      "n": 21966,
+      "median": 1.285,
+      "p95": 5.11
+    },
+    "intentionalIdleGaps": 3,
+    "longestCwtGap": 85.41,
+    "longGaps": 0,
+    "longMainTaskCount": 0,
+    "longMainTasks": [],
+    "syncRowCalls": 0,
+    "pixels": {
+      "magnitude": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "phase": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "legacyMagnitude": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "legacyPhase": {
+        "count": 24960,
+        "different": 0,
+        "worst": 0,
+        "alphaDifferences": 0
+      },
+      "hatchingMatches": true,
+      "hoverAndFallback": true
+    },
+    "phaseCheck": {
+      "cells": 960000,
+      "blanks": 18,
+      "early": true
+    },
+    "actionWindows": [
+      {
+        "kind": "clear",
+        "from": 15796.915000021458,
+        "to": 15805.030000030994,
+        "sample": 20000,
+        "firstDrawMs": 29.36,
+        "worstWindow": {
+          "kind": "window",
+          "from": 18570.189999997616,
+          "to": 18647.37999999523,
+          "gpuRows": 80,
+          "columns": 2780,
+          "viewportMagnitudes": false,
+          "phaseWait": 12.754999995231628,
+          "bytes": 36680
+        },
+        "gpuWindows": 77,
+        "cpuWindows": 107
+      },
+      {
+        "kind": "history",
+        "from": 35798.14500004053,
+        "to": 35798.764999985695,
+        "sample": 40000,
+        "firstDrawMs": 52.12,
+        "worstWindow": {
+          "kind": "window",
+          "from": 35801.905000030994,
+          "to": 35845.35500001907,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 10.444999992847443,
+          "bytes": 110600
+        },
+        "gpuWindows": 1,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "latest",
+        "from": 38799.22500002384,
+        "to": 38799.31999999285,
+        "sample": 43000,
+        "firstDrawMs": 52.19,
+        "worstWindow": {
+          "kind": "window",
+          "from": 38803.89500004053,
+          "to": 38843.80500000715,
+          "gpuRows": 96,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 19.105000019073486,
+          "bytes": 61824
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "activate-wavelet",
+        "from": 41797.00999999046,
+        "to": 41804.39500004053,
+        "sample": 46000,
+        "firstDrawMs": 28.62,
+        "worstWindow": {
+          "kind": "window",
+          "from": 42121.139999985695,
+          "to": 42156.69999998808,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 7.589999973773956,
+          "bytes": 59080
+        },
+        "gpuWindows": 10,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "reset-zoom",
+        "from": 43798.71500003338,
+        "to": 43798.910000026226,
+        "sample": 48000,
+        "firstDrawMs": 22.11,
+        "worstWindow": {
+          "kind": "window",
+          "from": 43876.66500002146,
+          "to": 43907.560000002384,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 1.149999976158142,
+          "bytes": 59080
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "history",
+        "from": 73800.03500002623,
+        "to": 73800.09500002861,
+        "sample": 78000,
+        "firstDrawMs": 48.52,
+        "worstWindow": {
+          "kind": "window",
+          "from": 73811.08500003815,
+          "to": 73844.70500004292,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 0.9799999594688416,
+          "bytes": 59080
+        },
+        "gpuWindows": 1,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "latest",
+        "from": 76796.44499999285,
+        "to": 76796.47500002384,
+        "sample": 81000,
+        "firstDrawMs": 54.4,
+        "worstWindow": {
+          "kind": "window",
+          "from": 76802.02000004053,
+          "to": 76842.19499999285,
+          "gpuRows": 96,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 18.974999964237213,
+          "bytes": 61824
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "activate-wavelet",
+        "from": 79798.2649999857,
+        "to": 79803.30000001192,
+        "sample": 84000,
+        "firstDrawMs": 10.25,
+        "worstWindow": {
+          "kind": "window",
+          "from": 80098.77000004053,
+          "to": 80140.31499999762,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 1.225000023841858,
+          "bytes": 59080
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "reset-zoom",
+        "from": 81796.57499998808,
+        "to": 81796.71500003338,
+        "sample": 86000,
+        "firstDrawMs": 26.29,
+        "worstWindow": {
+          "kind": "window",
+          "from": 81881.82499998808,
+          "to": 81913.98000001907,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 0.9900000095367432,
+          "bytes": 59080
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "history",
+        "from": 91797.83000004292,
+        "to": 91797.91000002623,
+        "sample": 96000,
+        "firstDrawMs": 52.74,
+        "worstWindow": {
+          "kind": "window",
+          "from": 91809.55000001192,
+          "to": 91846.21000003815,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 10.399999976158142,
+          "bytes": 110600
+        },
+        "gpuWindows": 1,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "latest",
+        "from": 94797.67000001669,
+        "to": 94797.77500003576,
+        "sample": 99000,
+        "firstDrawMs": 49.94,
+        "worstWindow": {
+          "kind": "window",
+          "from": 94801.5,
+          "to": 94842.29000002146,
+          "gpuRows": 96,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 17.50499999523163,
+          "bytes": 61824
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "activate-wavelet",
+        "from": 97796.60000002384,
+        "to": 97803.42500001192,
+        "sample": 102000,
+        "firstDrawMs": 37.07,
+        "worstWindow": {
+          "kind": "window",
+          "from": 98082.81999999285,
+          "to": 98121.8600000143,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 10.780000030994415,
+          "bytes": 59080
+        },
+        "gpuWindows": 10,
+        "cpuWindows": 0
+      },
+      {
+        "kind": "reset-zoom",
+        "from": 99798.80000001192,
+        "to": 99798.93500000238,
+        "sample": 104000,
+        "firstDrawMs": 14.25,
+        "worstWindow": {
+          "kind": "window",
+          "from": 99935.94999998808,
+          "to": 99971.14500004053,
+          "gpuRows": 80,
+          "columns": 5000,
+          "viewportMagnitudes": false,
+          "phaseWait": 1.1699999570846558,
+          "bytes": 59080
+        },
+        "gpuWindows": 11,
+        "cpuWindows": 0
+      }
+    ],
+    "incidents": []
+  }
+}

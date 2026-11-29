@@ -696,10 +696,8 @@ class HistoryWorkerPool {
                 // Zooms, exports and GPU loss can request the original CPU grid.
                 // A hover needs at most one additional frequency row.
                 const loaded = new Set();
-                const loadRows = (rowStart, rowEnd) => {
-                    const processor = globalThis.SerialPlotter.createWaveletProcessor(task, { rowStart, rowEnd });
-                    processor.step(Infinity);
-                    const data = processor.result(), offset = rowStart * output.columns;
+                const storeRows = (data, rowStart, rowEnd) => {
+                    const offset = rowStart * output.columns;
                     if (handle.pendingRange) {
                         output.minMagnitude = Math.min(output.minMagnitude, data.minMagnitude);
                         output.peak = Math.max(output.peak, data.peak);
@@ -713,9 +711,17 @@ class HistoryWorkerPool {
                     }
                     for (let row = rowStart; row < rowEnd; row++) loaded.add(row);
                 };
-                handle.ensureRow = row => {
-                    if (row >= rows - gpuCount && !loaded.has(row)) loadRows(row, row + 1);
+                const loadRows = (rowStart, rowEnd) => {
+                    const processor = globalThis.SerialPlotter.createWaveletProcessor(task, { rowStart, rowEnd });
+                    processor.step(Infinity);
+                    storeRows(processor.result(),rowStart,rowEnd);
                 };
+                handle.needsRow = row => row >= rows - gpuCount && !loaded.has(row);
+                handle.ensureRow = row => {
+                    if (handle.needsRow(row)) loadRows(row, row + 1);
+                };
+                handle.requestRow = row => this._queueTask({ ...task, waveletRows:{rowStart:row,rowEnd:row+1} }, {})
+                    .then(data => { if (handle.needsRow(row)) storeRows(data,row,row+1); });
                 handle.ensureAll = () => {
                     if (loaded.size < gpuCount) loadRows(rows - gpuCount, rows);
                     Object.defineProperties(output, {

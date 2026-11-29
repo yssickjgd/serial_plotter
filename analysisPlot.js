@@ -462,7 +462,13 @@
         panScrollbar(axis, fraction) {
             if (axis === 'x') {
                 const bounds = panPlotAxis(this.horizontalZoomLimits(), this.scrollbarXView(), fraction);
-                if (bounds) this.setZoom(bounds, this.zoom?.y, fraction === 1 ? 'follow' : 'history');
+                if (bounds) {
+                    const rate = (this.wavelet?.snapshot ?? this.wavelet?.fullSnapshot)?.rate;
+                    const count = Math.min(this.windowPoints,wavelet.maxWaveletWindowPoints);
+                    const fullWindow = rate > 0 && Math.abs((bounds[1]-bounds[0])*rate-(count-1)) < 1e-3;
+                    this.setZoom(fraction === 1 && fullWindow ? null : bounds, this.zoom?.y,
+                        fraction === 1 ? 'follow' : 'history');
+                }
             } else {
                 const bounds = panPlotAxis(this.yZoomBase, this.zoom?.y, fraction, this.yZoomScale, true);
                 if (bounds) this.setZoom(this.zoom?.x, bounds);
@@ -1325,7 +1331,14 @@
                     if (x[1] - x[0] > span) x = [x[1] - span, x[1]];
                 }
                 if (navigationMode) this.historyOrdinal = null;
-                if (x) this.wavelet.cancel();
+                if (x) {
+                    const fullCount = Math.min(this.windowPoints,wavelet.maxWaveletWindowPoints);
+                    const fullScroll = navigationMode === 'history' && snapshot?.result.resident?.active &&
+                        Math.abs((x[1]-x[0])*snapshot.rate-(fullCount-1)) < 1e-3;
+                    // Let the current transform finish so the scroll can use warm Workers.
+                    if (fullScroll) this.wavelet.discardPending();
+                    else this.wavelet.cancel();
+                }
                 else if (this.zoom?.x) { this.wavelet.resumeFullWindow(); this.waveletDrawSnapshot = null; }
             }
             this.xZoomBase = x ? this.xZoomBase ?? limits : null;
@@ -1436,9 +1449,16 @@
                 const [time, frequency] = this.coords(p.x, p.y), snapshot = this.waveletDrawSnapshot;
                 node(this.overlay, 'path', { d: 'M' + this.area.left + ' ' + p.y + 'H' + this.area.right +
                     'M' + p.x + ' ' + this.area.top + 'V' + this.area.bottom, stroke: '#888', 'stroke-dasharray': '4 3' });
-                const cell = snapshot && wavelet.waveletCell(snapshot, time, frequency);
+                const cell = snapshot && wavelet.waveletCell(snapshot, time, frequency, (resident, row) => {
+                    if (this.waveletHoverPending) return;
+                    const pending = this.waveletHoverPending = resident.requestRow(row);
+                    pending.then(() => {
+                        this.waveletHoverPending = null;
+                        if (this.visible && !this.disposed && this.pointer?.inside) this.drawOverlay();
+                    }, () => { this.waveletHoverPending = null; });
+                });
                 const qualifier = cell?.reference ? '参考' : '';
-                let value = '该位置暂无有效系数';
+                let value = cell?.pending ? '正在读取系数…' : '该位置暂无有效系数';
                 if (this.settings.viewMode === 'phase' && finite(cell?.phase)) {
                     const degrees = this.settings.phaseUnit === 'degrees';
                     value = qualifier + '相位 ' + numberLabel(degrees ? cell.phase * 180 / Math.PI : cell.phase, 6) + (degrees ? ' °' : ' rad');
