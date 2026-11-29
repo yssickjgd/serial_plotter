@@ -10,9 +10,21 @@
         workspaceChannels: { timebases: { primary: fixed, 'serial-2': fixed } },
         serialSources: { nextNumber: 3, entries: [{ id: 'serial-2', name: 'Replay B', channelCount: 25, engine }] },
         widgets: [], workspace: { step: 10, rects: {} } };
-    const now = () => performance.now();
+    const metrics = {}, now = () => performance.now();
     let start = Infinity, end = Infinity;
+    const record = (name, value) => { if (Number.isFinite(value)) (metrics[name] ??= []).push(value); };
     const measured = time => time >= start && time < end;
+    window.replayProbe = {
+        queued(pool, job) { job.replayQueued = now(); },
+        dispatch(pool, job) { job.replayDispatched = now(); },
+        returned(pool, job, data) {
+            if (!measured(job.replayQueued) || !Number.isFinite(data.workMs)) return;
+            const kind = job.task.gpuInverse ? 'gpuWorker' : job.task.kind;
+            record(kind + 'Queue', job.replayDispatched - job.replayQueued);
+            record(kind + 'Compute', data.workMs);
+            record(kind + 'TransferAndDelivery', now() - job.replayDispatched - data.workMs);
+        }
+    };
     function tape(source, points) {
         const bytes = new Uint8Array(points * 104), dv = new DataView(bytes.buffer);
         for (let k = 0; k < points; k++) {
@@ -55,6 +67,7 @@
                         fft ? (this._fftCache.size && this._fftInputRange ? this._fftInputRange.end - 1 : null) :
                         d ? this.frames.frameOrdinalAt(Math.min(this.frames.length-1, d.startIdx+d.visibleCnt-1)) : null;
                     if (measured(before)) {
+                        record(state.kind + 'Draw', now()-before);
                         if (last !== state.last && Number.isFinite(last)) state.updates++;
                     }
                     if (Number.isFinite(last)) state.last = last;
@@ -79,21 +92,35 @@
         const epoch = Date.now()-prefill;
         const receive = (i, n, k) => sources[i].receive(tapes[i].subarray(104*k,104*(k+n)),
             { timestamp: epoch+k+n, arrival: k+n });
+        for (const capture of sources) {
+            const parser = capture.numericSource.parser, append = parser.appendData;
+            parser.appendData = function(...args) {
+                const t = now(); const result = append.apply(this,args);
+                if (measured(t)) record('parse',now()-t);
+                return result;
+            };
+        }
         for (let k=0; k<prefill; k+=batch) for (let i=0;i<2;i++) receive(i,batch,k);
         const origin = now(); start = origin+warm; end = start+duration;
         for (let k=prefill; k<points; k+=batch) {
             const due = origin+k-prefill;
             const remaining = due-now();
             if (remaining>0) await wait(remaining);
+            if (measured(due)) {
+                record('replayLate',Math.max(0,now()-due));
+                for (const state of widgets) if (state.last !== null)
+                    record(state.kind+'Lag',k-1-state.last);
+            }
             for (let i=0;i<2;i++) receive(i,batch,k);
         }
         await wait(500);
         const counts = sources.map(c => c.numericSource.frames.length);
         const parseErrors = sources.map(c => c.numericSource.parser.failCount);
-        if (counts.some(n => n !== points) || parseErrors.some(Boolean) || widgets.some(w => !w.updates))
-            throw Error('Incomplete replay ' + JSON.stringify({ counts, parseErrors, widgets, }));
+        if (counts.some(n => n !== points) || parseErrors.some(Boolean) || widgets.some(w => !w.updates) ||
+            (scenario !== 'single' && !metrics.fftCompute?.length) || (scenario === 'wavelet' && !metrics.waveletCompute?.length))
+            throw Error('Incomplete replay ' + JSON.stringify({ counts, parseErrors, widgets, metrics:Object.keys(metrics) }));
         return { scenario, counts, parseErrors, sha256:sha256.join('/'), widgets, browser:navigator.userAgent,
-            cores:navigator.hardwareConcurrency, size:[innerWidth,innerHeight] };
+            cores:navigator.hardwareConcurrency, size:[innerWidth,innerHeight], metrics };
     }
     addEventListener('load', async () => {
         let data;
