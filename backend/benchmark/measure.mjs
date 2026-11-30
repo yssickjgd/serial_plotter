@@ -34,6 +34,12 @@ export async function runInBrowser(options) {
         ['JustFloat B', serialB, serialB.dataEngine.arraySource],
         ['Stereo PCM', pcm, pcm.dataEngine.pcmSource]
     ];
+    // Replay parser idle boundaries against the same input clock. A page that
+    // processes two queued blocks late must not invent a different serial gap.
+    for (const [, , source] of sources.slice(0, 2)) {
+        source.parser.idleTimeout.cancel();
+        source.parser.suspendTimers = true;
+    }
     const counters = () => sources.map(([name, capture, source]) => ({
         name, bytes: capture.stats.rxBytes, frames: source.parser.frameCount,
         errors: source.parser.failCount ?? 0, retained: source.frames.length
@@ -67,7 +73,7 @@ export async function runInBrowser(options) {
         const inputComplete = new Promise(resolve => { completeInput = resolve; });
         worker.onmessage = ({ data: { i0, iEnd, x, y, a, b } }) => {
             pcm.receiveAudio([x, y], inputEpoch + 1000 * i0 / pcmRate, pcmRate);
-            const stamp = { timestamp: inputEpoch + iEnd, arrival: performance.now() };
+            const stamp = { timestamp: inputEpoch + iEnd, arrival: inputStarts + 1000 * (i0 + pcmBlock) / pcmRate };
             app.service.receive(a, stamp);
             serialB.receive(b, stamp);
             deliveredPcm += x.length;
