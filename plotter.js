@@ -180,7 +180,7 @@ class Plotter {
         if (typeof ResizeObserver !== 'undefined') {
             this.resizeObserver = new ResizeObserver(() => this.resize());
             this.resizeObserver.observe(this.canvas.parentElement);
-            if (this.plotHeader) this.resizeObserver.observe(this.plotHeader);
+            if (this.plotHeader) this.resizeObserver.observe(this.plotHeader, { box: 'border-box' });
         }
         if (typeof IntersectionObserver !== 'undefined') {
             this.intersectionObserver = new IntersectionObserver(entries => {
@@ -383,6 +383,8 @@ class Plotter {
         this.width = Math.max(100, Math.floor(rect.width / displayScale - insetX));
         this.height = Math.max(1, Math.floor(rect.height / displayScale - sbH - headH - insetY));
         this._layoutHeaderHeight = headH;
+        this._scrollbarWidth = this.scrollbarWrap?.clientWidth;
+        this._yTrackLayout = null;
         if (this._selection) {
             this.vp[this._selection.mode].autoFollow = this._selection.autoFollow;
             this._selection = null;
@@ -1313,7 +1315,10 @@ class Plotter {
         const selection = this._selection;
         if (!selection || event.pointerId !== selection.pointerId) return;
         // Layout may have changed before ResizeObserver gets its next delivery.
-        if ((this.plotHeader?.offsetHeight ?? 0) !== this._layoutHeaderHeight) this.draw();
+        if (this.plotHeader && this.plotHeader.offsetHeight !== this._layoutHeaderHeight) {
+            this._syncCanvasSize();
+            this.draw();
+        }
         if (this._selection === selection) this._onPointerMove(event);
         const selectionValid = this._selection === selection;
         this._selection = null;
@@ -1481,14 +1486,19 @@ class Plotter {
     }
 
     _updateScrollbar() {
-        if (!this._presentationDeferred && this.scrollbarWrap) this.xScrollBar.update();
+        if (!this._presentationDeferred && this.scrollbarWrap)
+            this.xScrollBar.update({ width: this._scrollbarWidth });
     }
 
     _updateYScrollbar() {
         if (!this.yScrollbarWrap) return;
-        const state = this._drawState;
-        if (!state) { this.yScrollBar.update(); return; }
-        this.yScrollBar.update(this.viewport.verticalTrack(this._displayScale()));
+        const mode = this.displayMode;
+        if (!this._drawState || !this._zoomBaseY[mode] || !this._boxZoomY[mode]) {
+            this.yScrollBar.update();
+            return;
+        }
+        this._yTrackLayout ??= this.viewport.verticalTrack(this._displayScale());
+        this.yScrollBar.update(this._yTrackLayout);
     }
 
     /* ── 渲染 ── */
@@ -1540,7 +1550,10 @@ class Plotter {
 
     _startCanvasFrame(stats) {
         this._emitStats(stats);
-        if ((this.plotHeader?.offsetHeight ?? 0) !== this._layoutHeaderHeight) this._syncCanvasSize();
+        // Statistics can invalidate DOM layout. ResizeObserver supplies new dimensions
+        // without synchronously flushing layout on every data frame.
+        if (!this.resizeObserver && this.plotHeader && this.plotHeader.offsetHeight !== this._layoutHeaderHeight)
+            this._syncCanvasSize();
         const W = this.width, H = this.height;
         this.ctx.setTransform(this.canvas.width / W, 0, 0, this.canvas.height / H, 0, 0);
         const { mode, decimalPlaces, significantDigits } = this.axisNumberFormats.y;

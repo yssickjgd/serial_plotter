@@ -74,6 +74,30 @@ test('header-only layout changes redraw visible plots and keep offscreen bitmaps
     plot.dispose(); assert.equal(resize.disconnected, true);
 });
 
+test('steady draws use observed plot layout without synchronous header or scrollbar measurements', () => {
+    const f = fixture(), frames = new FrameBuffer(1, 3000), header = target();
+    for (let i = 0; i < 2200; i++) frames.append([i]);
+    let headerReads = 0, trackReads = 0, geometryReads = 0, height = 32;
+    Object.defineProperty(header, 'offsetHeight', { get() { headerReads++; return height; } });
+    const scrollWrap = target(), scrollThumb = target();
+    Object.defineProperty(scrollWrap, 'clientWidth', { get() { trackReads++; return 800; } });
+    const plot = f.plot(frames, { elements: { header, scrollWrap, scrollThumb } });
+    const geometry = plot.canvas.getBoundingClientRect;
+    plot.canvas.getBoundingClientRect = () => { geometryReads++; return geometry(); };
+    plot.setChannelCount(1); plot.setAllChannelsVisible(true); f.flush();
+    plot.onStatsUpdate = stats => { if (stats) height = 80; };
+    headerReads = trackReads = geometryReads = 0;
+    frames.append([2200]); plot.onDataChanged(); f.flush();
+    assert.deepEqual([headerReads, trackReads, geometryReads], [0, 0, 0]);
+    assert.equal(plot.height, 356, 'current paint uses the last observed size');
+    const resize = f.observers.find(observer => observer.targets?.includes(header));
+    resize.fn([{ target: header }]); f.flush();
+    assert.equal(plot.height, 308, 'observer updates the backing store when statistics wrap');
+    assert.equal(plot.canvas.height, 308);
+    assert.ok(parseFloat(scrollThumb.style.width) < 800, 'the horizontal thumb still uses the measured width');
+    plot.dispose();
+});
+
 test('offscreen plots release backing bitmaps and restore sharp rendering without touching samples', () => {
     const f = fixture(), frames = new FrameBuffer(1, 100);
     frames.append([7]);

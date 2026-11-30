@@ -143,7 +143,7 @@
             });
         }
 
-        update({ top, height } = {}) {
+        update({ top, height, width } = {}) {
             const { track, thumb, reverse, showFull } = this;
             if (!track || !thumb) return;
             const { base, view, scale } = this.viewport();
@@ -158,7 +158,7 @@
                 track.style.height = height + 'px';
             }
             track.hidden = false;
-            const pixels = reverse ? height : track.clientWidth;
+            const pixels = reverse ? height : width ?? track.clientWidth;
             const desired = pixels * window.span / window.total;
             const size = Math.min(pixels, Math.max(reverse ? 20 : 24, reverse ? desired : Math.round(desired)));
             const offset = window.fraction * (pixels - size);
