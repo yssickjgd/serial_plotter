@@ -191,3 +191,20 @@ test('convolution preserves required state after samples leave the visible cache
     append(f, 1); append(f, 2); append(f, 3); append(f, 4);
     assert.deepEqual(f.channelSlice(2), [6, 9]);
 });
+
+test('paired visits read both raw and formula columns from the same retained frames', () => {
+    const f = frames([formula(2, 'CH01*2')], 5003);
+    for (let i = 0; i < 12000; i++) f.append([i % 101 === 0 ? NaN : i], new Uint8Array(0), '', i, i / 48);
+    const expected = [];
+    let gap = true;
+    for (let i = 23; i < 4999; i++) {
+        const x = f.getValue(0, i), y = f.getValue(1, i);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) { gap = true; continue; }
+        expected.push([x, y, f.timestampAt(i), gap, false]);
+        gap = false;
+    }
+    const actual = [];
+    f.forEachFinitePair(0, 1, 23, 4999, (...values) => actual.push(values));
+    assert.deepEqual(actual, expected);
+    f.dispose();
+});

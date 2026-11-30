@@ -93,6 +93,10 @@ class ComputedFrames {
         }
         return result;
     }
+    forEachFinitePair(xChannel, yChannel, start, end, emit) {
+        const chunks = channel => channel < this.rawChannelCount ? this.raw.values[channel] : this.columns.get(channel + 1);
+        this.raw.forEachFinitePairInColumns(chunks(xChannel), chunks(yChannel), start, end, emit);
+    }
     channelSlice(channel, start = 0, end = this.length) {
         const values = [];
         for (let i = Math.max(0, start); i < Math.min(end, this.length); i++) values.push(this.getValue(channel, i));

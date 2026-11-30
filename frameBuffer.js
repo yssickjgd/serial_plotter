@@ -283,6 +283,37 @@ class FrameBuffer {
         return result;
     }
 
+    /** Read two columns and their timestamps synchronously in chronological order. */
+    forEachFinitePair(xChannel, yChannel, start, end, emit) {
+        this.forEachFinitePairInColumns(this.values[xChannel], this.values[yChannel], start, end, emit);
+    }
+
+    /** Computed columns share the raw buffer's chunk layout and timestamps. */
+    forEachFinitePairInColumns(xs, ys, start, end, emit) {
+        if (this.rawMode || !xs || !ys) return;
+        const first = Math.max(0, Math.min(this.length, Math.floor(start)));
+        const last = Math.max(first, Math.min(this.length, Math.floor(end)));
+        const { chunkSize, storageCapacity } = this;
+        let gap = true;
+        for (let index = first; index < last;) {
+            const slot = (this.head + index) % storageCapacity;
+            const chunkIndex = Math.floor(slot / chunkSize), offset = slot % chunkSize;
+            const count = Math.min(last - index, chunkSize - offset, storageCapacity - slot);
+            const xValues = xs[chunkIndex], yValues = ys[chunkIndex];
+            if (xValues && yValues) {
+                const timestamps = this.frames[chunkIndex].timestamps;
+                for (let i = offset; i < offset + count; i++) {
+                    const x = xValues[i], y = yValues[i];
+                    if (Number.isFinite(x) && Number.isFinite(y)) {
+                        emit(x, y, timestamps[i], gap, false);
+                        gap = false;
+                    } else gap = true;
+                }
+            } else gap = true;
+            index += count;
+        }
+    }
+
     /** Pass copyBytes: false for synchronous readers that treat the bytes as read-only. */
     frameAt(index, { copyBytes = true } = {}) {
         if (index < 0 || index >= this.length) return null;

@@ -349,3 +349,26 @@ test('raw absolute byte offsets preserve UTF-16 alignment after eviction and res
     frames.appendRaw(Uint8Array.of(69));
     assert.equal(frames.rawByteOffsetAt(0), 0);
 });
+
+test('paired visits preserve sample order and gaps across chunks, ring wrap and missing channels', () => {
+    const frames = new FrameBuffer(3, 5003);
+    const samples = new Float32Array(12000), right = new Float32Array(12000);
+    for (let i = 0; i < samples.length; i++) {
+        samples[i] = i;
+        right[i] = i % 101 === 0 ? NaN : i % 103 === 0 ? Infinity : -i;
+    }
+    frames.appendAudio([samples, right], 9.5, 1000 / 48000, 0);
+    for (const channel of [0, 1, 2]) {
+        const start = 37, end = 4987, expected = [];
+        let gap = true;
+        for (let i = start; i < end; i++) {
+            const x = frames.getValue(0, i), y = frames.getValue(channel, i);
+            if (!Number.isFinite(x) || !Number.isFinite(y)) { gap = true; continue; }
+            expected.push([x, y, frames.timestampAt(i), gap, false]);
+            gap = false;
+        }
+        const actual = [];
+        frames.forEachFinitePair(0, channel, start, end, (...pair) => actual.push(pair));
+        assert.deepEqual(actual, expected);
+    }
+});

@@ -284,30 +284,54 @@
         percent(i) { return this.matched ? this.counts[i] * 100 / (this.matched + this.missed) : 0; }
     }
 
+    function readTrajectoryPairs(frames, pair, start, end, bounds, emit, nativeLimit) {
+        if (frames.forEachFinitePair && !frames.segments && !(frames.events instanceof Map)) {
+            if (validChannel(frames, pair.x) && validChannel(frames, pair.y))
+                frames.forEachFinitePair(pair.x, pair.y, start, end, emit);
+        } else readPairs(frames, pair, start, end, bounds, emit, false, nativeLimit);
+    }
+
+    // Two signed 13-bit pixel coordinates form a cell. Two cells form an exact
+    // integer edge key. Off-screen coordinates beyond that range keep string keys.
+    const trajectoryCellSide = 8192, trajectoryCellCount = trajectoryCellSide ** 2;
+    function trajectoryCell(x, y) {
+        const half = trajectoryCellSide / 2;
+        if (x >= -half && x < half && y >= -half && y < half)
+            return (x + half) * trajectoryCellSide + y + half;
+        return x + ',' + y;
+    }
+    function trajectoryEdge(a, b) {
+        if (typeof a === 'number' && typeof b === 'number')
+            return a < b ? a * trajectoryCellCount + b : b * trajectoryCellCount + a;
+        const x = String(a), y = String(b);
+        return x < y ? x + '|' + y : y + '|' + x;
+    }
+
     // Simplify in two-dimensional display space. Time buckets can connect opposite
     // sides of a fast closed orbit with a chord that the source never traversed.
     function trajectory(frames, pair, start, end, bounds, budget, viewport, aspect = .6, nativeLimit = Infinity) {
         let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
         let small = [], segment = 0, seq = 0;
-        readPairs(frames, pair, start, end, bounds, (x, y, time, gap, recovered) => {
+        readTrajectoryPairs(frames, pair, start, end, bounds, (x, y, time, gap, recovered) => {
             if (gap) segment++;
             if (small && small.length === budget) small = null;
             if (small) small.push({ x, y, time, recovered, segment, seq });
             seq++;
             xMin = Math.min(xMin, x); xMax = Math.max(xMax, x);
             yMin = Math.min(yMin, y); yMax = Math.max(yMax, y);
-        }, false, nativeLimit);
+        }, nativeLimit);
         const limits = [xMin, xMax, yMin, yMax];
         if (small) return { pair, points: small, samples: small, limits };
-        const xr = finite(viewport?.[0]) ? viewport.slice(0, 2) : extent(xMin, xMax);
-        const yr = finite(viewport?.[2]) ? viewport.slice(2, 4) : extent(yMin, yMax);
+        const [xLo, xHi] = finite(viewport?.[0]) ? viewport.slice(0, 2) : extent(xMin, xMax);
+        const [yLo, yHi] = finite(viewport?.[2]) ? viewport.slice(2, 4) : extent(yMin, yMax);
         const points = [], seen = new Set(), samples = [], occupied = new Set(), block = [], pixels = Math.max(64, budget / 3);
+        const blockSize = 96, keep = new Uint8Array(blockSize), stack = [];
         let prior = null, lastDrawn = null;
         function add(p) {
             // A repeated edge already has visible geometry. The next new edge must
             // start at its own origin, even after several complete overlapping turns.
             if (prior && prior.segment === p.segment && prior.seq !== p.seq) {
-                const a = prior.key, b = p.key, edge = a < b ? a + '|' + b : b + '|' + a;
+                const edge = trajectoryEdge(prior.key, p.key);
                 if (!seen.has(edge)) {
                     if (lastDrawn !== prior) { prior.move = true; points.push(prior); }
                     points.push(p); lastDrawn = p;
@@ -321,8 +345,9 @@
         function flush() {
             const n = block.length;
             if (!n) return;
-            const keep = new Uint8Array(n), stack = [0, n - 1];
+            keep.fill(0, 0, n);
             keep[0] = keep[n - 1] = 1;
+            stack.push(0, n - 1);
             // Split at actual vertices with more than half a pixel of deviation.
             // Short blocks bound work on noisy signals and bound temporary storage.
             while (stack.length) {
@@ -341,21 +366,24 @@
             block.length = 0;
         }
         seq = 0; segment = 0;
-        readPairs(frames, pair, start, end, bounds, (x, y, time, gap, recovered) => {
+        readTrajectoryPairs(frames, pair, start, end, bounds, (x, y, time, gap, recovered) => {
             if (gap || block.length && block.at(-1).recovered !== recovered) flush();
             if (gap) segment++;
-            const sx = clamp(fraction(x, ...xr) * pixels, -1e8, 1e8);
-            const sy = clamp(fraction(y, ...yr) * pixels * aspect, -1e8, 1e8);
-            const sample = { x, y, time, recovered, segment, seq: seq++, sx, sy, key: Math.round(sx) + ',' + Math.round(sy) };
-            const marker = sample.key + (recovered ? 'r' : '');
-            if (sx >= -3 && sx <= pixels + 3 && sy >= -3 && sy <= pixels * aspect + 3 && !occupied.has(marker)) {
-                occupied.add(marker); samples.push(sample);
+            const sx = clamp(fraction(x, xLo, xHi) * pixels, -1e8, 1e8);
+            const sy = clamp(fraction(y, yLo, yHi) * pixels * aspect, -1e8, 1e8);
+            const key = trajectoryCell(Math.round(sx), Math.round(sy));
+            const sample = { x, y, time, recovered, segment, seq: seq++, sx, sy, key };
+            if (sx >= -3 && sx <= pixels + 3 && sy >= -3 && sy <= pixels * aspect + 3) {
+                const marker = typeof key === 'number' ? key * 2 + Number(recovered) : key + (recovered ? 'r' : '');
+                if (!occupied.has(marker)) { occupied.add(marker); samples.push(sample); }
             }
             block.push(sample);
-            if (block.length === 96) flush();
-        }, false, nativeLimit);
+            if (block.length === blockSize) flush();
+        }, nativeLimit);
         flush();
         if (prior && lastDrawn !== prior) { prior.move = true; points.push(prior); }
+        for (const group of [points, samples]) for (const p of group)
+            if (typeof p.key === 'number') p.key = Math.round(p.sx) + ',' + Math.round(p.sy);
         return { pair, points, samples, limits };
     }
     function extent(lo, hi) {
@@ -901,6 +929,7 @@
             }
             return [...(x ?? bounds), ...(zoom?.y ?? y)];
         }
+        buildTrajectory(...args) { return trajectory(...args); }
         renderNow(synchronousSpectrum = false, freezeWavelet = false) {
             if (this.disposed) return;
             this.cancelRender();
@@ -933,7 +962,7 @@
                     const viewport = [...(xZoom ?? [s.xAuto ? null : s.xMin, s.xMax]),
                         ...(yZoom ?? [s.yAuto ? null : s.yMin, s.yMax])];
                     this.traces = s.pairs.filter(p => p.visible).map(p =>
-                        trajectory(frames, p, start, end, sameNativePacket(frames, p)
+                        this.buildTrajectory(frames, p, start, end, sameNativePacket(frames, p)
                             ? { last: this.historyOrdinal == null ? Infinity : bounds.last } : bounds,
                         Math.max(128, width * 3), viewport, height / width, this.windowPoints));
                 }
