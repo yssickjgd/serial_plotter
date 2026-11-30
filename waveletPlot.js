@@ -72,7 +72,7 @@
     // Amplitude and phase are obtained from the same transform. Share only in-flight
     // work for the same source and window; each view owns its viewport and presentation.
     const pendingByPool = new WeakMap();
-    function acquireTransform(pool, source, key, makeTask, needMagnitudes, phaseSummary) {
+    function acquireTransform(pool, source, key, makeTask, needMagnitudes, phaseSummary, backend) {
         let sources = pendingByPool.get(pool);
         if (!sources) pendingByPool.set(pool, sources = new WeakMap());
         let jobs = sources.get(source);
@@ -81,7 +81,11 @@
         if (!job) {
             const abort = typeof AbortController === 'function' ? new AbortController() : null;
             const task = makeTask();
-            const promise = pool.runTask(task, { signal: abort?.signal });
+            const options = { signal: abort?.signal };
+            const promise = backend ? backend.run(task, options).then(result => {
+                if (options.signal?.aborted) throw options.signal.reason;
+                return result ?? pool.runTask(task, options);
+            }) : pool.runTask(task, options);
             job = { promise, abort, task, users: 0 };
             jobs.set(key, job);
             const forget = () => { if (jobs.get(key) === job) jobs.delete(key); };
@@ -98,10 +102,11 @@
     }
 
     class WaveletWindow {
-        constructor(pool, redraw, onResolutionInfo) {
+        constructor(pool, redraw, onResolutionInfo, backend = S.workspaceWaveletBackend) {
             this.pool = pool;
             this.redraw = redraw;
             this.onResolutionInfo = onResolutionInfo;
+            this.backend = backend;
             this.liveStream = ++nextLiveStream;
         }
         setResolutionInfo(count, rate) {
@@ -128,6 +133,7 @@
         }
         clear() {
             this.cancel();
+            this.backend?.releaseStream?.(this.liveStream);
             this.liveStream = ++nextLiveStream;
             this.snapshot = null;
             this.fullSnapshot = null;
@@ -306,6 +312,8 @@
             if (this.request || this.errorKey === key) return;
             const gridOptions = { rate, basis, first, last, visibleLength: count, minimumHop, timeColumns, timeStride, frequencyRows, frequencyScale };
             const grid = waveletResolutionGrid(gridOptions);
+            const backend = this.backend?.available && liveBlocks && !frequencyRows && frequencyScale === 'log' &&
+                inputEnd === end && grid.hop === 2 ** Math.ceil(Math.log2(Math.max(1, count / 768))) ? this.backend : null;
             this.requestedWindow = { ...position, rate, t0, lastTime, frequencyRange: grid.rows ? [grid.minHz, grid.nyquist] : null };
             if (grid.bytes > maxWaveletGridBytes) {
                 this.error = '当前网格需要 ' + Math.ceil(grid.bytes / 1048576) +
@@ -363,7 +371,7 @@
             };
             if (this.pool) {
                 try {
-                    const shared = acquireTransform(this.pool, events ?? frames, key, makeTask, needMagnitudes, phaseSummary);
+                    const shared = acquireTransform(this.pool, events ?? frames, key, makeTask, needMagnitudes, phaseSummary, backend);
                     request.release = shared.release;
                     request.task = shared.task;
                     shared.promise.then(complete, fail);

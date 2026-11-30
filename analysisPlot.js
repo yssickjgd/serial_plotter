@@ -575,7 +575,11 @@
         }
         invalidateData(analyse = true) {
             if (this.wavelet && analyse) this.waveletAnalysisDirty = true;
-            if (!this.visible || this.disposed || this.pending != null) return;
+            if (!this.visible || this.disposed) return;
+            if (analyse && this.wavelet?.snapshot?.result.engine === 'v2' && this.wavelet.backend?.available &&
+                !this.wavelet.request && !this.isPaused && this.historyOrdinal == null && !this.zoom?.x)
+                this.scheduleWaveletAnalysis();
+            if (this.pending != null) return;
             const render = () => {
                 this.pending = null;
                 if (!this.wavelet) { this.renderNow(); return; }

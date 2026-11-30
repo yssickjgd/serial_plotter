@@ -702,7 +702,7 @@
             };
         }
         return { createWaveletProcessor, waveletContextSamples, maxWaveletWindowPoints: maxWindowPoints,
-            waveletResolutionGrid, waveletColumnSample, waveletMaxFrequencyRows, waveletTimeStrides,
+            waveletResolutionGrid, waveletColumnSample, waveletMaxFrequencyRows, waveletTimeStrides, waveletHighBandStart: highBandStart,
             maxWaveletGridBytes, maxWaveletTemporaryFftSize,
             waveletSupportsPhase: basis => bases[basis]?.complex === true };
     }
