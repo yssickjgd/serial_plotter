@@ -1,0 +1,45 @@
+:root {
+    color-scheme: dark;
+    font: 14px/1.45 "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: #d8e5ef;
+    background: #101a23;
+    --line: #304455;
+    --contrast: #89dfd7;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { max-width: 1460px; margin: 0 auto; padding: 22px clamp(12px, 3vw, 42px); }
+header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+h1 { margin: 0; letter-spacing: -.035em; font-size: clamp(21px, 4vw, 31px); }
+h1 span, #backend { color: var(--contrast); }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 18px 0 12px; }
+button, select, .file {
+    min-height: 35px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 4px;
+    color: inherit; background: #172631; font: inherit; cursor: pointer;
+}
+button:hover, .file:hover { border-color: var(--contrast); }
+.controls label:not(.file) { display: flex; align-items: center; gap: 6px; }
+.file { position: relative; }
+.file input { position: absolute; width: 100%; height: 100%; opacity: 0; inset: 0; cursor: pointer; }
+:focus-visible, .file:focus-within { outline: 2px solid var(--contrast); outline-offset: 2px; }
+#status { width: 100%; min-height: 1.45em; margin: 2px 0 0; color: #a7b9c8; }
+#scope { position: relative; min-height: 550px; height: min(74vh, 820px); border: 1px solid var(--line); background: #091016; overflow: hidden; }
+#graphics, .panels { position: absolute; inset: 0; width: 100%; height: 100%; }
+.panels { display: grid; grid-template: minmax(160px, 1fr) minmax(210px, 1.4fr) / 1fr 1fr; gap: 1px; }
+.panel { display: grid; grid-template: 29px 1fr / 1fr auto; min-width: 0; }
+.panel:last-child { grid-column: 1 / -1; }
+.panel h2, .panel output { margin: 0; background: #172631; padding: 4px 8px; white-space: nowrap; }
+.panel h2 { font-size: 13px; }
+.panel output, #cursor { font: 12px/1.65 Consolas, monospace; color: #b2ccd9; }
+.plot { grid-column: 1 / -1; cursor: crosshair; touch-action: none; border-bottom: 1px solid var(--line); min-width: 0; }
+#cross { position: absolute; height: 100%; width: 1px; top: 0; background: #b2ccd99c; pointer-events: none; }
+#cursor { position: absolute; right: 10px; bottom: 10px; z-index: 1; background: #172631; border: 1px solid var(--line); padding: 5px 8px; pointer-events: none; }
+body.benchmark { margin: 0; padding: 0; width: 850px; }
+.benchmark header, .benchmark .controls, .benchmark .panel:not(:last-child) { display: none; }
+.benchmark #scope { min-height: 0; height: 410px; border: none; }
+.benchmark .panels { display: block; }
+.benchmark .panel:last-child { height: 100%; }
+@media (max-width: 620px) {
+    #scope { height: 690px; }
+    .panels { grid-template: 1fr 1fr 1.4fr / 1fr; }
+}

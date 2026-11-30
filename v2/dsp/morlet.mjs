@@ -1,0 +1,169 @@
+import { fftSizeFor, ComplexFFT, RealFFT } from './fft.mjs';
+
+const support = 1.8, minimumCycles = 2.2, cutoff = 1e-12;
+const correction = -Math.expm1(-36);
+const weight = ratio => Math.exp(-18 * (ratio - 1) ** 2) * -Math.expm1(-36 * ratio) / correction;
+
+function cutoffRatio(rising) {
+    let low = rising ? 0 : 1, high = rising ? 1 : 6;
+    for (let i = 0; i < 54; i++) {
+        const mid = (low + high) / 2;
+        if ((weight(mid) < cutoff) === rising) low = mid;
+        else high = mid;
+    }
+    return rising ? low : high;
+}
+const startRatio = cutoffRatio(true), endRatio = cutoffRatio(false);
+export const morletContext = count => Math.ceil(count / minimumCycles);
+
+function prepareBank(size, frequencies, rate) {
+    return Array.from(frequencies, frequency => {
+        const center = frequency * size / rate;
+        let first = Math.max(1, Math.floor(center * startRatio) - 1);
+        let last = Math.min(size / 2, Math.ceil(center * endRatio) + 1);
+        while (first <= last && weight(first / center) < cutoff) first++;
+        while (last >= first && weight(last / center) < cutoff) last--;
+        return { first, last, center };
+    });
+}
+
+function runsOf(values, cuts) {
+    const cutsAt = new Set(cuts);
+    const runs = [];
+    let start = 0;
+    for (let end = 0; end <= values.length; end++) {
+        const finite = end < values.length && Number.isFinite(values[end]);
+        if (finite && !cutsAt.has(end)) continue;
+        if (end - start >= 2) runs.push({ start, end });
+        start = end + Number(!finite);
+    }
+    return runs;
+}
+
+/** Each positive band is folded before its inverse transform. This keeps the
+ * exact requested sample centers and uses a short IFFT when the grid is coarse. */
+export class MorletTransform {
+    banks = new Map();
+    bankBytes = 0;
+    maxBankBytes = 96 * 1024 * 1024;
+
+    bank(size, hop, rate, frequencies) {
+        const key = [size, hop, rate, frequencies.length, frequencies[0], frequencies.at(-1)].join('/');
+        if (this.banks.has(key)) {
+            const cached = this.banks.get(key);
+            this.banks.delete(key);
+            this.banks.set(key, cached);
+            return cached;
+        }
+        const filters = prepareBank(size, frequencies, rate);
+        const weightBytes = filters.reduce((total, band) => total + Math.max(0, band.last - band.first + 1) * 8, 0);
+        const workspaceBytes = size * 26 + size / hop * 32 + 16;
+        const cacheLeft = Math.min(weightBytes, Math.max(0, this.maxBankBytes - workspaceBytes));
+        const bytes = workspaceBytes + cacheLeft;
+        while (this.banks.size && (this.bankBytes + bytes > this.maxBankBytes || this.banks.size >= 3)) {
+            const oldest = this.banks.keys().next().value;
+            this.bankBytes -= this.banks.get(oldest).bytes;
+            this.banks.delete(oldest);
+        }
+        const folded = size / hop;
+        const bank = { bytes, padded: new Float64Array(size), forward: new RealFFT(size),
+            inverse: folded > 1 ? new ComplexFFT(folded) : null,
+            real: new Float64Array(folded), imag: new Float64Array(folded), filters, cacheLeft };
+        if (bytes <= this.maxBankBytes) {
+            this.banks.set(key, bank);
+            this.bankBytes += bytes;
+        }
+        return bank;
+    }
+
+    calculate({ values, rate, visibleStart = 0, visibleLength = values.length - visibleStart,
+        cuts = [], edgeExtension = 'mirror', removeDc = false } = {}) {
+        if (!(rate > 0 && Number.isFinite(rate)) || !Number.isSafeInteger(visibleStart) ||
+            !Number.isSafeInteger(visibleLength) || visibleStart < 0 || visibleLength < 0 ||
+            visibleStart + visibleLength > values.length || !['mirror', 'zero', 'hold'].includes(edgeExtension))
+            throw new RangeError('Invalid wavelet window');
+        const nyquist = rate / 2, low = minimumCycles * support * rate / visibleLength;
+        const high = nyquist - rate / visibleLength, octaves = Math.log2(high / low);
+        const rows = visibleLength >= 16 && octaves > 0 ? Math.min(96,
+            Math.max(2, Math.ceil(octaves * (7 + Math.log2(visibleLength) / 2))), fftSizeFor(visibleLength) / 2 + 1) : 0;
+        const hop = fftSizeFor(Math.max(1, visibleLength / 768));
+        const columns = Math.ceil(visibleLength / hop), cells = rows * columns;
+        const frequencies = Float64Array.from({ length: rows }, (_, i) => i === rows - 1 ? high : low * 2 ** (i / (rows - 1) * octaves));
+        const magnitude = new Float64Array(cells).fill(NaN), phase = new Float64Array(cells).fill(NaN);
+        const reference = new Uint8Array(cells), runs = [];
+        const result = { columns, hop, frequencies, magnitude, phase, reference, runs, peak: 0 };
+        if (!rows) return result;
+        const columnAt = index => Math.max(0, Math.min(columns, Math.ceil((index - visibleStart) / hop)));
+        const padding = Math.ceil(support * rate / low);
+        let dcReference = 0, dcDelta = 0, dcCount = 0;
+        if (removeDc) for (let i = visibleStart; i < visibleStart + visibleLength; i++) {
+            if (!Number.isFinite(values[i])) continue;
+            if (!dcCount) dcReference = values[i];
+            dcDelta += (values[i] - dcReference - dcDelta) / ++dcCount;
+        }
+        for (const { start, end } of runsOf(values, cuts)) {
+            const from = columnAt(start), until = columnAt(end);
+            if (from >= until) continue;
+            runs.push({ start: Math.max(0, start - visibleStart), end: Math.min(visibleLength, end - visibleStart), from, until });
+            const length = end - start;
+            const left = Math.min(length - 1, Math.max(0, padding - (visibleStart + from * hop - start)));
+            const right = Math.min(length - 1, Math.max(0, padding - (end - 1 - visibleStart - (until - 1) * hop)));
+            const alignment = ((start - visibleStart - left) % hop + hop) % hop;
+            const offset = alignment + left, stop = offset + length;
+            const size = fftSizeFor(Math.max(hop, 2 * (stop + right)));
+            const bank = this.bank(size, hop, rate, frequencies);
+            const { padded, forward, inverse, real, imag, filters } = bank;
+            padded.fill(0);
+            padded.set(values.subarray(start, end), offset);
+            if (removeDc) for (let i = offset; i < stop; i++) padded[i] = padded[i] - dcReference - dcDelta;
+            if (edgeExtension === 'mirror') {
+                for (let i = 1; i <= left; i++) padded[offset - i] = padded[offset + i];
+                for (let i = 1; i <= right; i++) padded[stop - 1 + i] = padded[stop - 1 - i];
+            } else if (edgeExtension === 'hold') {
+                padded.fill(padded[offset], offset - left, offset);
+                padded.fill(padded[stop - 1], stop, stop + right);
+            }
+            const input = forward.forward(padded.subarray(0,stop+right)), mask = real.length - 1;
+            const base = (offset + visibleStart - start) / hop;
+            for (let row = 0; row < rows; row++) {
+                const radius = Math.ceil(support * rate / frequencies[row]);
+                const firstColumn = Math.max(from, columnAt(start - left + radius));
+                const lastColumn = Math.min(until, columnAt(end + right - radius));
+                if (firstColumn >= lastColumn) continue;
+                real.fill(0); imag.fill(0);
+                const band = filters[row], { first, last, center } = band;
+                const bytes = (last - first + 1) * 8;
+                if (!band.weights && bytes >= 0 && bytes <= bank.cacheLeft) {
+                    band.weights = Float64Array.from({ length: last - first + 1 }, (_, i) =>
+                        weight((first + i) / center) * (first + i === size / 2 ? 1 : 2));
+                    bank.cacheLeft -= bytes;
+                }
+                const weights = band.weights;
+                if (weights) {
+                    for (let bin = first; bin <= last; bin++) {
+                        const to = bin & mask, gain = weights[bin-first];
+                        real[to] += input.real[bin] * gain; imag[to] += input.imag[bin] * gain;
+                    }
+                } else {
+                    for (let bin = first; bin <= last; bin++) {
+                        const to = bin & mask, gain = weight(bin / center) * (bin === size / 2 ? 1 : 2);
+                        real[to] += input.real[bin] * gain; imag[to] += input.imag[bin] * gain;
+                    }
+                }
+                inverse?.transform(real, imag, true);
+                for (let col = firstColumn; col < lastColumn; col++) {
+                    const cell = row * columns + col, sample = visibleStart + col * hop, index = base + col;
+                    const re = real[index], im = imag[index], square = re*re+im*im;
+                    const value = (square >= 2.2250738585072014e-308 && square < Infinity
+                        ? Math.sqrt(square) : Math.hypot(re,im)) / size;
+                    if (!Number.isFinite(value)) continue;
+                    magnitude[cell] = value;
+                    if (value > 0) phase[cell] = Math.atan2(imag[index], real[index]);
+                    reference[cell] = Number(sample - radius < start || sample + radius >= end);
+                    result.peak = Math.max(result.peak, value);
+                }
+            }
+        }
+        return result;
+    }
+}

@@ -76,13 +76,19 @@ export class SampleStore {
         return ++this.#version;
     }
 
+    get first() {
+        const block = this.#blocks[this.#head];
+        return block ? block.first + block.trim : this.end;
+    }
+    get end() { return this.#end ?? 0; }
+    get version() { return this.#version; }
+
     /** Snapshot planes are read-only views for consumers in the acquisition owner. */
     snapshot(from = 0, until = Math.max(from, this.#end ?? 0)) {
         if (!Number.isSafeInteger(from) || !Number.isSafeInteger(until) || from < 0 || until < from)
             throw new RangeError('Invalid sample snapshot range');
-        const oldest = this.#blocks[this.#head];
-        const newest = this.#end ?? 0;
-        const first = Math.min(newest, Math.max(from, oldest ? oldest.first + oldest.trim : newest));
+        const newest = this.end;
+        const first = Math.min(newest, Math.max(from, this.first));
         const end = Math.max(first, Math.min(until, newest));
         const blocks = [];
         let sampleCount = 0, low = this.#head, high = this.#blocks.length;
