@@ -1,15 +1,20 @@
 /** Connection overview rows and the shared configuration dialog. */
 class SerialSourceView {
-    constructor(root, { dialog, onConnect, onBind, onRemove, onEngine, onSelect, onDialogChange = () => {} }) {
+    constructor(root, { dialog, onConnect, onBind, onRemove, onEngine, onSelect,
+        onDialogChange = () => {}, onNavigationChange = () => {} }) {
         this.root = root;
         const document = root.ownerDocument, get = id => document.getElementById(id);
-        Object.assign(this, { dialog, onConnect, onBind, onRemove, onEngine, onSelect, onDialogChange });
+        Object.assign(this, { dialog, onConnect, onBind, onRemove, onEngine, onSelect, onDialogChange, onNavigationChange });
         this.rows = new Map();
         this.formDrafts = new Map();
         this.manager = get('serial-manager-panel');
         this.sourceNav = get('serial-source-nav');
         this.sourceDetails = get('engine-communication').querySelector('.engine-pane-body');
         this.sourceWorkspace = get('serial-manager-workspace');
+        this.sourceSidebar = get('serial-source-sidebar');
+        this.sourceResizer = get('serial-source-resizer');
+        this.sourceResizer.setAttribute('aria-valuemin', String(SerialPlotter.Limits.minSourceSidebarWidth));
+        this.sourceResizer.setAttribute('aria-valuemax', String(SerialPlotter.Limits.maxSourceSidebarWidth));
         this.compact = document.defaultView?.matchMedia?.('(max-width: 600px)');
         this.path = get('serial-config-path');
         this.engineView = get('data-engine');
@@ -33,6 +38,17 @@ class SerialSourceView {
             baudRate: get('serial-baud'), dataBits: get('serial-data'), stopBits: get('serial-stop'), parity: get('serial-parity'),
             host: get('net-host'), port: get('net-port'), localPort: get('net-local') };
         this.handlers = [
+            [this.sourceResizer, 'pointerdown', event => this.beginSidebarResize(event)],
+            [this.sourceResizer, 'pointermove', event => this.moveSidebarResize(event)],
+            [this.sourceResizer, 'pointerup', event => this.finishSidebarResize(event, true)],
+            [this.sourceResizer, 'pointercancel', event => this.finishSidebarResize(event)],
+            [this.sourceResizer, 'lostpointercapture', event => this.finishSidebarResize(event)],
+            [this.sourceResizer, 'keydown', event => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(event.key)) return;
+                event.preventDefault();
+                this.commitSidebarWidth(event.key === 'Home' ? SerialPlotter.Limits.defaultSourceSidebarWidth :
+                    this.sidebarWidth + (event.key === 'ArrowLeft' ? -10 : 10));
+            }],
             [this.fields.mode, 'change', () => this.syncDialog()],
             [this.compact, 'change', () => {
                 if (!this.dialog.open || this.protocolPage) return;
@@ -58,11 +74,98 @@ class SerialSourceView {
     }
 
     static describe({ mode, baudRate, dataBits, parity, stopBits, host, port, localPort }) {
+        if (mode === 'microphone') return '设备麦克风';
         if (mode === 'tcp-server') return 'TCP 服务端 · 监听 ' + port;
         if (mode === 'tcp-client') return 'TCP 客户端 · ' + host + ':' + port;
         if (mode === 'udp') return 'UDP · ' + host + ':' + port + ' · 本地 ' + (localPort || port);
         const baud = Number(baudRate).toLocaleString('en-US');
         return '串口 · ' + baud + ' baud · ' + dataBits + ({ none: 'N', even: 'E', odd: 'O' }[parity]) + stopBits;
+    }
+
+    navigationSettings() {
+        return { order: [...this.sourceNav.children].map(row => row.dataset.sourceId), sidebarWidth: this.sidebarWidth };
+    }
+
+    restoreNavigation({ order, sidebarWidth }) {
+        this.finishSidebarResize();
+        this.finishSourceDrag();
+        this.renderNavigationOrder(order);
+        this.sidebarWidth = sidebarWidth;
+        this.previewSidebarWidth(sidebarWidth);
+    }
+
+    renderNavigationOrder(order) {
+        const document = this.root.ownerDocument;
+        const focused = this.sourceNav.contains(document.activeElement) ? document.activeElement : null;
+        const scrollTop = this.sourceNav.scrollTop;
+        const ids = new Set([...order, ...this.rows.keys()]);
+        for (const id of ids) if (this.rows.has(id)) this.sourceNav.append(this.rows.get(id).navRow);
+        this.sourceNav.scrollTop = scrollTop;
+        focused?.focus({ preventScroll: true });
+    }
+
+    moveSource(id, target, after) {
+        const { order } = this.navigationSettings();
+        if (id === target || !order.includes(id) || !order.includes(target)) return;
+        order.splice(order.indexOf(id), 1);
+        order.splice(order.indexOf(target) + Number(after), 0, id);
+        if (order.every((value, index) => value === this.sourceNav.children[index].dataset.sourceId)) return;
+        this.renderNavigationOrder(order);
+        this.onNavigationChange('order');
+    }
+
+    clearSourceDrop() {
+        this.sourceDrop?.row.classList.remove('drop-before', 'drop-after');
+        this.sourceDrop = null;
+    }
+
+    finishSourceDrag() {
+        this.clearSourceDrop();
+        this.draggedSource = null;
+    }
+
+    previewSidebarWidth(width) {
+        this.sourceWorkspace.style.setProperty('--source-sidebar-width', width + 'px');
+        this.sourceResizer.setAttribute('aria-valuenow', String(width));
+    }
+
+    limitSidebarWidth(width) {
+        const { minSourceSidebarWidth: min, maxSourceSidebarWidth: max } = SerialPlotter.Limits;
+        return Math.max(min, Math.min(max, Math.round(width)));
+    }
+
+    commitSidebarWidth(width) {
+        const next = this.limitSidebarWidth(width), previous = this.sidebarWidth;
+        this.sidebarWidth = next;
+        this.previewSidebarWidth(next);
+        if (next !== previous) this.onNavigationChange();
+    }
+
+    beginSidebarResize(event) {
+        if (event.button !== 0 || this.sidebarResize) return;
+        event.preventDefault();
+        const width = this.sourceSidebar.getBoundingClientRect().width;
+        this.sidebarResize = { pointer: event.pointerId, x: event.clientX, width, next: this.sidebarWidth };
+        this.sourceResizer.setPointerCapture(event.pointerId);
+        this.sourceResizer.classList.add('is-resizing');
+    }
+
+    moveSidebarResize(event) {
+        const drag = this.sidebarResize;
+        if (!drag || drag.pointer !== event.pointerId) return;
+        const width = drag.width + event.clientX - drag.x;
+        drag.next = this.limitSidebarWidth(Math.min(width, this.sourceWorkspace.clientWidth * .45));
+        this.previewSidebarWidth(drag.next);
+    }
+
+    finishSidebarResize(event, commit = false) {
+        const drag = this.sidebarResize;
+        if (!drag || event && drag.pointer !== event.pointerId) return;
+        this.sidebarResize = null;
+        this.sourceResizer.classList.remove('is-resizing');
+        if (this.sourceResizer.hasPointerCapture(drag.pointer)) this.sourceResizer.releasePointerCapture(drag.pointer);
+        if (commit) this.commitSidebarWidth(drag.next);
+        else this.previewSidebarWidth(this.sidebarWidth);
     }
 
     showList() {
@@ -259,13 +362,26 @@ class SerialSourceView {
         const row = this.rows.get(this.selectedId), modePending = mode !== source.settings.mode;
         row.bind.disabled = !SerialPlotter.WidgetConfig.isSerialConnectionMode(source.settings.mode) || locked || source.controlsLocked || modePending;
         row.connect.disabled = source.pending || source.controlsLocked || modePending;
+        row.navConnect.disabled = row.connect.disabled;
         this.serialParameters.hidden = !serial;
-        this.networkParameters.hidden = serial;
+        const microphone = mode === 'microphone', document = this.root.ownerDocument;
+        this.networkParameters.hidden = serial || microphone;
+        document.getElementById('microphone-parameters').hidden = !microphone;
+        document.getElementById('microphone-device').disabled = locked || source.controlsLocked;
+        document.getElementById('serial-config-status').hidden = microphone;
+        document.getElementById('serial-mode-help').hidden = microphone;
+        document.getElementById('serial-port-help').hidden = !serial;
+        const format = document.getElementById('microphone-format'), info = microphone && source.adapter.info;
+        format.hidden = !info;
+        const hz = rate => rate ? rate.toLocaleString() + ' Hz' : '浏览器未提供';
+        const formatText = info ? [info.label, '协商 ' + hz(info.trackRate), '实际 ' + hz(info.sampleRate),
+            info.channels + ' 声道', 'Float32 PCM'].filter(Boolean).join(' · ') : '';
+        if (format.textContent !== formatText) format.textContent = formatText;
         this.hostWrap.hidden = server;
         this.localPortWrap.hidden = mode !== 'udp';
         this.portLabel.textContent = server ? '监听端口' : '远端端口';
-        const editableTransport = serial ? ['mode', 'baudRate', 'dataBits', 'stopBits', 'parity'] : ['mode', 'port'];
-        if (!serial && !server) editableTransport.push('host');
+        const editableTransport = serial ? ['mode', 'baudRate', 'dataBits', 'stopBits', 'parity'] : microphone ? ['mode'] : ['mode', 'port'];
+        if (!serial && !server && !microphone) editableTransport.push('host');
         if (mode === 'udp') editableTransport.push('localPort');
         for (const [key, field] of Object.entries(this.fields)) {
             const editable = key === 'name' ||
@@ -304,6 +420,8 @@ class SerialSourceView {
     }
 
     close(restoreFocus = true) {
+        this.finishSidebarResize();
+        this.finishSourceDrag();
         if (!this.manager.hidden) this.rememberList();
         const wasOpen = this.dialog.open;
         if (wasOpen) {
@@ -334,9 +452,10 @@ class SerialSourceView {
         const section = document.createElement('section');
         section.className = 'serial-source-row'; section.dataset.sourceId = id;
         const navRow = document.createElement('div');
-        navRow.className = 'serial-source-nav-row';
+        navRow.className = 'serial-source-nav-row'; navRow.dataset.sourceId = id;
         const choice = document.createElement('button');
-        choice.type = 'button'; choice.className = 'serial-source-choice';
+        choice.type = 'button'; choice.className = 'serial-source-choice'; choice.draggable = true;
+        choice.title = '拖动调整来源顺序，也可按 Alt + ↑ / ↓';
         choice.setAttribute('aria-controls', prefix + '-details'); section.id = prefix + '-details';
         const choiceName = document.createElement('strong'), choiceState = document.createElement('small');
         choice.append(choiceName, choiceState); navRow.append(choice); this.sourceNav.append(navRow);
@@ -349,6 +468,41 @@ class SerialSourceView {
             }
             this.handleTab(tab);
             if (this.compact?.matches) this.selectTab(tab)?.focus({ preventScroll: true });
+        });
+        choice.addEventListener('keydown', event => {
+            if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+            event.preventDefault();
+            const { order } = this.navigationSettings(), after = event.key === 'ArrowDown';
+            this.moveSource(id, order[order.indexOf(id) + (after ? 1 : -1)], after);
+        });
+        choice.addEventListener('dragstart', event => {
+            this.finishSourceDrag();
+            this.draggedSource = id;
+            if (event.dataTransfer) {
+                event.dataTransfer.setData('application/x-serial-plotter-source', id);
+                event.dataTransfer.effectAllowed = 'move';
+            }
+        });
+        choice.addEventListener('dragend', () => this.finishSourceDrag());
+        navRow.addEventListener('dragover', event => {
+            if (!this.draggedSource || this.draggedSource === id) { this.clearSourceDrop(); return; }
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            const { top, height } = navRow.getBoundingClientRect(), after = event.clientY >= top + height / 2;
+            if (this.sourceDrop?.row === navRow && this.sourceDrop.after === after) return;
+            this.clearSourceDrop();
+            this.sourceDrop = { row: navRow, after };
+            navRow.classList.add(after ? 'drop-after' : 'drop-before');
+        });
+        navRow.addEventListener('dragleave', event => {
+            if (this.sourceDrop?.row === navRow && !navRow.contains(event.relatedTarget)) this.clearSourceDrop();
+        });
+        navRow.addEventListener('drop', event => {
+            if (this.sourceDrop?.row !== navRow) return;
+            event.preventDefault();
+            const idToMove = this.draggedSource, { after } = this.sourceDrop;
+            this.finishSourceDrag();
+            this.moveSource(idToMove, id, after);
         });
         const heading = document.createElement('div');
         heading.className = 'serial-source-heading';
@@ -366,8 +520,10 @@ class SerialSourceView {
         };
         const bind = button('bind', '绑定端口', this.onBind);
         const connect = button('connect', '连接', this.onConnect, 'primary');
-        const remove = id === 'primary' ? null : button('remove', '删除', this.onRemove, 'secondary', navRow);
-        if (remove) remove.classList.add('serial-source-remove');
+        const navActions = document.createElement('div');
+        navActions.className = 'serial-source-nav-actions'; navRow.append(navActions);
+        const navConnect = button('nav-connect', '连接', this.onConnect, 'primary', navActions);
+        const remove = id === 'primary' ? null : button('remove', '删除', this.onRemove, 'secondary', navActions);
         const navError = document.createElement('p');
         navError.className = 'hint-text is-error serial-source-nav-error'; navError.setAttribute('role', 'status');
         navRow.append(navError);
@@ -376,7 +532,7 @@ class SerialSourceView {
         binding.setAttribute('role', 'status');
         status.id = prefix + '-status'; status.className = 'hint-text serial-source-status';
         section.append(heading, binding, buttons, status); this.root.append(section); this.root.hidden = false;
-        this.rows.set(id, { source, section, navRow, navError, choice, choiceName, choiceState, name, summary, bind, binding, connect, remove, status });
+        this.rows.set(id, { source, section, navRow, navError, choice, choiceName, choiceState, name, summary, bind, binding, connect, navConnect, remove, status });
         this.selectSource(this.selectedId ?? id);
         this.refresh(source);
         return connect;
@@ -387,10 +543,15 @@ class SerialSourceView {
         if (!row) return;
         const { connected, pending, capture, error, settings } = source;
         row.connect.textContent = connected ? '断开连接' : '连接';
+        const action = connected ? '断开' : '连接';
+        if (row.navConnect.textContent !== action) row.navConnect.textContent = action;
+        const actionLabel = action + '「' + settings.name + '」';
+        if (row.navConnect.getAttribute('aria-label') !== actionLabel) row.navConnect.setAttribute('aria-label', actionLabel);
         const serial = SerialPlotter.WidgetConfig.isSerialConnectionMode(settings.mode);
         row.bind.hidden = row.binding.hidden = !serial;
         row.bind.disabled = !serial || connected || pending || source.controlsLocked;
         row.connect.disabled = pending || source.controlsLocked;
+        row.navConnect.disabled = row.connect.disabled;
         if (row.remove) row.remove.disabled = connected || pending || source.controlsLocked;
         row.bind.textContent = source.hasBinding ? '重新绑定' : '绑定端口';
         const bindingMessage = source.bindingMessage || (source.needsConfirmation ? '同型号端口需要重新确认绑定'
@@ -402,18 +563,21 @@ class SerialSourceView {
         }
         row.navError.hidden = !error;
         if (row.navError.textContent !== (error || '')) row.navError.textContent = error || '';
-        const backend = settings.mode === 'serial' ? '浏览器 Web Serial' :
+        const microphone = settings.mode === 'microphone';
+        const backend = microphone ? '' : settings.mode === 'serial' ? '浏览器 Web Serial' :
             settings.mode === 'bridge-serial' && source.bridgePath ? 'Bridge · ' + source.bridgePath : 'Bridge';
         const summary = SerialSourceView.describe(settings) + (backend ? ' · ' + backend : '') + (settings.timeOffsetMs ?
             ' · 偏移 ' + (settings.timeOffsetMs > 0 ? '+' : '') + settings.timeOffsetMs + ' ms' : '');
         if (row.summary.textContent !== summary) row.summary.textContent = summary;
         const state = pending ? '处理中…' : connected ? '已连接' : '已断开';
-        const choiceState = (serial ? '串口' : settings.mode === 'udp' ? 'UDP' : 'TCP') + ' · ' + state + (backend ? ' · ' + backend : '');
+        const choiceState = (microphone ? '麦克风' : serial ? '串口' : settings.mode === 'udp' ? 'UDP' : 'TCP') + ' · ' + state + (backend ? ' · ' + backend : '');
         if (row.choiceState.textContent !== choiceState) row.choiceState.textContent = choiceState;
         const output = capture.dataEngine?.mode === 'Self_Defined_Frame' ? capture.dataEngine.recordsSource : capture.numericSource;
         const parsed = capture.dataEngine?.mode === 'Raw_Data' ? '' : ' · 解析 ' + output.parser.frameCount.toLocaleString() +
             ' 帧 / 错误 ' + output.parser.failCount.toLocaleString();
-        const current = state + ' · RX ' + capture.stats.rxBytes.toLocaleString() + ' B · TX ' + capture.stats.txBytes.toLocaleString() +
+        const current = microphone ? state + ' · 已采集 ' + output.parser.frameCount.toLocaleString() +
+            ' 样本帧 · 保留 ' + output.frames.length.toLocaleString() + ' 样本帧' + (error ? ' · ' + error : '') :
+            state + ' · RX ' + capture.stats.rxBytes.toLocaleString() + ' B · TX ' + capture.stats.txBytes.toLocaleString() +
             ' B · 保留 ' + capture.baseSource.frames.length.toLocaleString() + ' 条记录' + parsed + (error ? ' · ' + error : '');
         if (row.status.textContent !== current) row.status.textContent = current;
         if (settings.id === this.selectedId) {
@@ -433,7 +597,7 @@ class SerialSourceView {
         this.root.hidden = this.rows.size === 0;
         if (this.selectedId === id) {
             this.selectedId = null;
-            if (this.rows.size) this.selectSource(this.rows.keys().next().value);
+            if (this.rows.size) this.selectSource(this.sourceNav.children[0].dataset.sourceId);
             else this.loadForm();
             this.handleTab(tab);
         }

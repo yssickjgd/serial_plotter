@@ -485,19 +485,27 @@
             this.height = Math.max(1, Math.round(this.svg.clientHeight || rect.height || 260));
             this.invalidateData();
         }
-        setSettings(settings, windowPoints = this.windowPoints) {
+        setSettings(settings, windowPoints = this.windowPoints, { preserveViewport = false } = {}) {
             const next = config.normalize(this.type, settings);
             if (this.wavelet) {
                 const old = this.settings;
                 if (old.channel !== next.channel || old.basis !== next.basis || windowPoints !== this.windowPoints) {
-                    this.wavelet.clear(); this.zoom = null; this.waveletTimeBounds = null; this.yZoomBase = null;
-                    this.waveletFollowFrom = null;
+                    this.wavelet.clear();
+                    if (!preserveViewport) {
+                        this.zoom = null; this.waveletTimeBounds = null; this.yZoomBase = null;
+                        this.waveletFollowFrom = null;
+                    }
                 } else if (old.frequencyScale !== next.frequencyScale || old.yAuto !== next.yAuto ||
                     old.yMin !== next.yMin || old.yMax !== next.yMax) {
                     if (this.zoom) this.zoom.y = null;
                     this.yZoomBase = null;
                 }
                 if (old.removeDc !== next.removeDc || old.edgeExtension !== next.edgeExtension) {
+                    this.wavelet.clear();
+                    this.waveletDrawSnapshot = null;
+                }
+                if (old.viewMode !== next.viewMode && next.viewMode === 'phase' &&
+                    (this.wavelet.snapshot?.exactTask || this.wavelet.request?.task?.liveBlocks)) {
                     this.wavelet.clear();
                     this.waveletDrawSnapshot = null;
                 }
@@ -531,10 +539,10 @@
                     const factor = next.phaseUnit === 'degrees' ? 180 / Math.PI : Math.PI / 180;
                     if (this.zoom.y) this.zoom.y = this.zoom.y.map(value => value * factor);
                     if (this.yZoomBase) this.yZoomBase = this.yZoomBase.map(value => value * factor);
-                } else { this.zoom = null; this.xZoomBase = null; this.yZoomBase = null; }
+                } else if (!preserveViewport) { this.zoom = null; this.xZoomBase = null; this.yZoomBase = null; }
                 this.settings = next; this.histogram = null; this.dataKey = null;
                 this.resetSpectrum();
-                if (samePhaseView && this.zoom?.x) this.spectrumAxisSize = axisSize;
+                if ((samePhaseView || preserveViewport) && this.zoom?.x) this.spectrumAxisSize = axisSize;
                 this.cancelRender();
             }
             this.windowPoints = windowPoints; this.invalidateData();
@@ -556,7 +564,7 @@
         setVisible(visible) {
             this.visible = visible;
             if (visible) this.invalidateData();
-            else { this.cancelRender(); this.cancelSpectrumRequest(); this.wavelet?.cancel(); }
+            else { this.cancelRender(); this.cancelWaveletAnalysis(); this.cancelSpectrumRequest(); this.wavelet?.cancel(); }
         }
         cancelRender() {
             if (this.pending == null) return;
@@ -565,11 +573,38 @@
             else clearTimeout(this.pending);
             this.pending = null;
         }
-        invalidateData() {
+        invalidateData(analyse = true) {
+            if (this.wavelet && analyse) this.waveletAnalysisDirty = true;
             if (!this.visible || this.disposed || this.pending != null) return;
-            const render = () => { this.pending = null; this.renderNow(); };
+            const render = () => {
+                this.pending = null;
+                if (!this.wavelet) { this.renderNow(); return; }
+                if (!this.drag) this.renderNow(false, true);
+                if (this.overlayDirty) this.drawOverlay();
+                this.scheduleWaveletAnalysis();
+            };
             this.pending = this.win.requestAnimationFrame ? this.win.requestAnimationFrame(render) :
                 root.requestAnimationFrame ? root.requestAnimationFrame(render) : setTimeout(render, 16);
+        }
+        cancelWaveletAnalysis() {
+            clearTimeout(this.waveletAnalysisTimer);
+            this.waveletAnalysisTimer = null;
+        }
+        scheduleWaveletAnalysis() {
+            if (!this.waveletAnalysisDirty || this.waveletAnalysisTimer != null || this.drag) return;
+            this.waveletAnalysisTimer = setTimeout(() => {
+                this.waveletAnalysisTimer = null;
+                if (this.disposed || !this.visible || this.drag) return;
+                this.waveletAnalysisDirty = false;
+                const end = this.analysisEndIndex() + 1;
+                this.updateWavelet(Math.max(0, end - this.windowPoints), end);
+                this.invalidateData(false);
+            }, 0);
+        }
+        updateWavelet(start, end) {
+            this.wavelet.update(this.frames, start, end, this.getSpectrumClock, this.settings, this.zoom?.x,
+                this.isPaused || this.historyOrdinal != null, { followFrom: this.waveletFollowFrom,
+                    windowPoints: this.windowPoints, historical: this.historyOrdinal != null, croppedY: !!this.zoom?.y });
         }
         oldestOrdinal() {
             const ordinal = this.frames.frameOrdinalAt?.(0);
@@ -880,9 +915,7 @@
                 this.updateSpectra(start, end, bounds, rate, synchronousSpectrum);
                 this.frequencyRate = this.spectrumKey ? this.spectrumRate : rate;
             }
-            if (cwt && !freezeWavelet) cwt.update(frames, start, end, this.getSpectrumClock, s, this.zoom?.x,
-                this.isPaused || this.historyOrdinal != null, { followFrom: this.waveletFollowFrom,
-                    windowPoints: this.windowPoints, historical: this.historyOrdinal != null, croppedY: !!this.zoom?.y });
+            if (cwt && !freezeWavelet) this.updateWavelet(start, end);
             // Replacing a running job does not change an already displayed heatmap.
             const waveletStatus = cwt && !wavelet.hasWaveletCoefficients(cwt.snapshot?.result)
                 ? cwt.request ? 'pending' : cwt.message : '';
@@ -1336,7 +1369,7 @@
                     const fullScroll = navigationMode === 'history' && snapshot?.result.resident?.active &&
                         Math.abs((x[1]-x[0])*snapshot.rate-(fullCount-1)) < 1e-3;
                     // Let the current transform finish so the scroll can use warm Workers.
-                    if (fullScroll) this.wavelet.discardPending();
+                    if (fullScroll || this.wavelet.pool?.available) this.wavelet.discardPending();
                     else this.wavelet.cancel();
                 }
                 else if (this.zoom?.x) { this.wavelet.resumeFullWindow(); this.waveletDrawSnapshot = null; }
@@ -1353,9 +1386,11 @@
         }
         move(e) {
             this.pointer = this.viewport.point(e);
-            this.drawOverlay();
+            if (this.wavelet) { this.overlayDirty = true; this.invalidateData(false); }
+            else this.drawOverlay();
         }
         drawOverlay() {
+            this.overlayDirty = false;
             const p = this.pointer;
             if (!this.overlay) return;
             this.overlay.replaceChildren();
@@ -1534,7 +1569,8 @@
             catch { /* A browser that rejected context creation has nothing to unconfigure. */ }
             this.waveletGpuCanvas = null;
             this.waveletLayer = null; this.waveletRamp = null;
-            this.disposed = true; this.cancelRender(); this.cancelSpectrumRequest(); this.observer?.disconnect();
+            this.disposed = true; this.cancelRender(); this.cancelWaveletAnalysis();
+            this.cancelSpectrumRequest(); this.observer?.disconnect();
             this.cleanups.splice(0).forEach(f => f()); this.traces = null; this.histogram = null; this.hitPoints = null; this.spectra = null;
         }
     }

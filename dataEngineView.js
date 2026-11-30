@@ -147,8 +147,15 @@
             this.el('engine-sync-rate').value = this.draft.synchronization.sampleRate;
             this.el('rebuild-history').checked = this.rebuildHistoryDraft();
             this.renderProtocols(); this.syncVisibility(); this.renderMappings(); this.binding = false;
-            this.el('engine-applied-mode').textContent = this.engine.mode;
-            this.status(this.engine.config.draft ? '草稿待应用' : '当前规则已应用');
+            this.syncInputKind();
+        }
+        syncInputKind() {
+            const audio = Boolean(this.engine.audioInput);
+            this.el('engine-audio-hint').hidden = !audio;
+            this.el('engine-byte-parsing').hidden = audio;
+            this.el('engine-raw-idle-settings').hidden = audio;
+            this.el('engine-applied-mode').textContent = audio ? '麦克风 · PCM' : this.engine.mode;
+            this.status(!audio && this.engine.config.draft ? '草稿待应用' : '当前规则已应用');
         }
         renderTimeouts() {
             for (const [key, id] of Object.entries(this.timeoutIds)) this.el(id).value = this.draft[key][this.draft.mode];

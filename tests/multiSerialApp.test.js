@@ -10,6 +10,91 @@ function addSerial(f, fields = {}) {
     saveSerialConfig(f);
 }
 
+function channelNumbers(view) {
+    return Array.from(view.channels, channel => channel.number);
+}
+
+test('a microphone shows the negotiated channels instead of the inherited 25-channel catalog', async t => {
+    const f = bootApplication({ version: 3, global: { channelsCount: '25' },
+        dataEngine: { mode: 'Data_Array' }, widgets: [] });
+    t.after(() => f.app.dispose());
+    addSerial(f);
+    f.selectConnection('serial-2', 'engine-communication');
+    f.change('conn-type', 'microphone');
+    const source = f.app.serialSources.get('serial-2');
+    const view = f.app.engineView.channels;
+    assert.deepEqual(channelNumbers(view), [1]);
+    let channelCount = 2;
+    source.adapter.connect = async function(_device, configure) {
+        const info = { label: 'Test microphone', trackRate: 48000, sampleRate: 48000, channels: channelCount };
+        await configure(info);
+        this.info = info;
+        this.statusCallback(true);
+    };
+    f.click('serial-2-connect');
+    await f.tick(1);
+    assert.equal(source.connected, true);
+    assert.deepEqual(channelNumbers(view), [1, 2]);
+    assert.equal(f.app.widgets.getChannelRegistry(source.capture).rawCount, 25);
+
+    f.click('serial-manager-close');
+    const widget = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'serial-2' } });
+    const rows = f.get('channel-config-list').children.filter(row => row.dataset.channelNumber);
+    assert.deepEqual(rows.map(row => Number(row.dataset.channelNumber)), [1, 2]);
+    assert.equal(widget.settings.connectionSource, 'serial-2');
+
+    const restored = bootApplication(f.app.getConfig());
+    t.after(() => restored.app.dispose());
+    restored.selectConnection('serial-2', 'engine-channels');
+    assert.deepEqual(channelNumbers(restored.app.engineView.channels), [1, 2]);
+
+    f.selectConnection('serial-2', 'engine-communication');
+    f.click('serial-2-connect'); await f.tick(1);
+    channelCount = 1;
+    f.click('serial-2-connect'); await f.tick(1);
+    assert.equal(source.connected, true);
+    assert.deepEqual(channelNumbers(view), [1]);
+});
+
+test('custom protocol channels keep their sparse numbers and omit inactive mappings from global auto-map', async t => {
+    const setup = bootApplication({ version: 3, global: { channelsCount: '25' },
+        dataEngine: { mode: 'Data_Array' }, widgets: [] });
+    t.after(() => setup.app.dispose());
+    addSerial(setup);
+    const config = setup.app.getConfig(), source = config.serialSources.entries[0];
+    const protocol = id => ({ id, endian: 'little', framing: { header: [170], fixedLength: 4 },
+        command: { offset: 1, type: 'uint8' }, payloadOffset: 2,
+        messages: [{ id: 'data', name: 'Temperature', command: 1, fields: [{ name: 'temperature', type: 'int16' }] }] });
+    source.channelCount = 28;
+    source.channelNames = Array.from({ length: 26 }, (_, index) => index === 25 ? 'Mapped' : setup.S.formatChannelId(index));
+    Object.assign(source.engine, { mode: 'Self_Defined_Frame', protocols: [protocol('active'), protocol('inactive')],
+        protocolId: 'active',
+        mappings: [25, 27, 24].map((channel, i) => ({
+            protocolId: i === 2 ? 'inactive' : 'active', messageId: 'data', path: 'temperature', channel
+        })) });
+    const f = bootApplication(config);
+    t.after(() => f.app.dispose());
+    assert.ok(f.app.serialSources.has('serial-2'), f.alerts.join('\n'));
+    f.selectConnection('serial-2', 'engine-channels');
+    const view = f.app.engineView.channels;
+    assert.deepEqual(channelNumbers(view), [26, 28]);
+    assert.equal(view.channels[0].name, 'Mapped');
+    assert.match(view.list.children[0].textContent, /CH00026/);
+    f.click('serial-manager-close');
+    f.click('workspace-channel-auto-map');
+    const mapped = f.app.workspaceChannels.mappings.filter(entry => entry.sourceId === 'serial-2');
+    assert.deepEqual(Array.from(mapped, entry => entry.number), [26, 28]);
+    const saved = f.app.getConfig().serialSources.entries[0];
+    assert.deepEqual(Array.from(saved.engine.mappings, entry => entry.channel), [25, 27, 24]);
+
+    f.selectConnection('serial-2', 'engine-parsing');
+    f.change('engine-protocol', 'inactive');
+    const applying = f.app.engineView.apply();
+    for (let i = 0; i < 10; i++) await f.tick(20);
+    assert.equal(await applying, true);
+    assert.deepEqual(channelNumbers(view), [25]);
+});
+
 test('single-source fixed-rate waves can choose samples and restore the selection without changing the source clock', t => {
     const setup = bootApplication(); t.after(() => setup.app.dispose());
     const legacy = setup.app.getConfig();
@@ -285,9 +370,10 @@ test('global channel mapping packs two transports and exposes the same synchroni
     assert.equal(workspace.dataEngine.globals.channelDefinitions[0].number, 3);
     assert.equal(wave.view.getChannelMeta()[2].visible, true);
     f.change('max-points', '1000');
-    controller.setPlotWindowPoints('5000');
-    assert.equal(workspace.capacity, 5000);
-    assert.equal(secondary.capacity, 5000);
+    controller.setPlotWindowSeconds('5');
+    assert.equal(workspace.capacity, 1000);
+    assert.equal(secondary.capacity, 1000);
+    assert.equal(wave.view.plotWindowPoints, 1000);
     controller.setChannelVisible(0, true); controller.setChannelVisible(1, true);
     await controller.updateChannelDefinition({ ...workspace.dataEngine.globals.channelDefinitions[0], expression: 'CH1 - CH2' }, {}, workspace);
     f.app.service.receive(Uint8Array.of(23), { timestamp: 1000 });
@@ -394,7 +480,7 @@ test('zoomed live workspace follows both native traces while the synchronous gri
     const { view } = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
     widgets.setChannelVisible(0, true);
     widgets.setChannelVisible(1, true);
-    widgets.setPlotWindowPoints(64);
+    widgets.setPlotWindowSeconds(0.064);
     const events = (start, count) => Array.from({ length: count }, (_, i) => ({
         time: 1000 + start + i, values: [[0, start + i], [1, -(start + i)]], origin: {}
     }));

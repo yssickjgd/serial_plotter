@@ -8,6 +8,7 @@
     const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
     const finite = Number.isFinite;
     const phaseFloor = 1e-4;
+    let nextLiveStream = 0;
 
     function firstIndex(length, matches, first = 0) {
         let end = length;
@@ -89,7 +90,7 @@
         if (needMagnitudes) job.task.needMagnitudes = true;
         if (phaseSummary) job.task.phaseSummary = true;
         job.users++;
-        return { promise: job.promise, release() {
+        return { promise: job.promise, task: job.task, release() {
             if (--job.users || jobs.get(key) !== job) return;
             jobs.delete(key);
             job.abort?.abort();
@@ -101,6 +102,7 @@
             this.pool = pool;
             this.redraw = redraw;
             this.onResolutionInfo = onResolutionInfo;
+            this.liveStream = ++nextLiveStream;
         }
         setResolutionInfo(count, rate) {
             if (this.resolutionInfo?.count === count && this.resolutionInfo?.rate === rate) return;
@@ -126,6 +128,7 @@
         }
         clear() {
             this.cancel();
+            this.liveStream = ++nextLiveStream;
             this.snapshot = null;
             this.fullSnapshot = null;
             this.sourceEvents = null;
@@ -150,7 +153,16 @@
             const covers = s => s && (allowPrevious || !this.error && s.resolutionKey === this.resolutionKey) &&
                 (!range || s.coverage[0] <= range[0] + 1e-9 && s.coverage[1] >= range[1] - 1e-9);
             if (!range) return !this.snapshot?.selection && covers(this.snapshot) ? this.snapshot : null;
-            return covers(this.snapshot) ? this.snapshot : covers(this.fullSnapshot) ? this.fullSnapshot : null;
+            if (covers(this.snapshot)) return this.snapshot;
+            if (covers(this.fullSnapshot)) return this.fullSnapshot;
+            if (!allowPrevious) return null;
+            const overlaps = s => s && s.coverage[0] < range[1] && s.coverage[1] > range[0];
+            return overlaps(this.snapshot) ? this.snapshot : overlaps(this.fullSnapshot) ? this.fullSnapshot : null;
+        }
+        async snapshotForExport(snapshot) {
+            if (!snapshot.exactTask) return snapshot;
+            const result = await this.pool.runTask({ ...snapshot.exactTask, liveBlocks: undefined });
+            return { ...snapshot, result };
         }
         update(frames, start, end, clock, settings, zoom, paused,
             { historical, followFrom, croppedY, windowPoints = end - start } = {}) {
@@ -196,7 +208,7 @@
                 if (input) end = clamp(Math.ceil(input.indexAt(selection[1])) + 1, input.from + 1, input.until);
                 else end = Math.min(frames.length, firstIndex(frames.length, i => frameTime(i) >= selection[1]) + 1);
             }
-            let { rate, time, from = 0, until = frames.length } = input ?? clock(end - 1);
+            let { rate, time, from = 0, until = frames.length, pcm = false } = input ?? clock(end - 1);
             if (!(rate > 0)) rate = liveRate;
             if (!input) until = Math.min(until, frames.length);
             if (!input && frames.segments?.length) {
@@ -265,8 +277,16 @@
             const stableHistory = (selection && !finite(followFrom) || historical) && !frames.rebuilding &&
                 finite(frames.generation) && (events || frames.raw || frames.segments);
             const revision = stableHistory ? [frames.generation, frames.revision, frames.storageRevision] : frames.version;
+            const liveBlocks = pcm && this.pool?.available && !paused && !selection && !historical &&
+                settings.viewMode === 'magnitude' && basis === 'morlet' && !removeDc &&
+                !frames.rebuilding && channel < frames.rawChannelCount && count >= 65536 && !timeColumns && !timeStride &&
+                frequencyRows <= 128 && {
+                    key: [this.liveStream, frames.generation, channel, edgeExtension].join('/'),
+                    first: ordinal + inputStart
+                };
             const key = [revision, ordinal + start, ordinal + end, ordinal + inputStart, ordinal + inputEnd,
-                channel, basis, edgeExtension, removeDc, rate, t0, first, last, minimumHop, this.resolutionKey].join('|');
+                channel, basis, edgeExtension, removeDc, rate, t0, first, last, minimumHop,
+                this.resolutionKey, Boolean(liveBlocks)].join('|');
             const viewIndex = selection ? start + clamp(Math.round((selection[1] - t0) * rate), 0, count - 1) : end - 1;
             const viewNativeTime = input?.timestampAt(viewIndex);
             const viewOrdinal = input ? null : frames.frameOrdinalAt?.(viewIndex) ?? ordinal + viewIndex;
@@ -302,14 +322,15 @@
                     values: frames.copyChannel?.(channel, inputStart, inputEnd) ??
                         Float64Array.from({ length: inputEnd - inputStart }, (_, i) => frames.getValue(channel, inputStart + i)) };
                 return { kind: 'wavelet', ...samples, ...gridOptions, edgeExtension, removeDc, visibleStart: start - inputStart,
+                    ...(liveBlocks && { liveBlocks }),
                     residentColors: !this.cpuDisplayOnly, needMagnitudes, phaseSummary,
                     previousPhasePeak: phaseSummary ? this.snapshot?.result.peak : undefined };
             };
             const snapshot = { key, rate, t0, lastTime, resolutionKey: this.resolutionKey, ...position,
                 coverage: [t0 + first / rate, t0 + last / rate] };
-            const publish = result => {
+            const publish = (result, task) => {
                 const previous = this.snapshot;
-                this.snapshot = { ...snapshot, result };
+                this.snapshot = { ...snapshot, result, ...(result.incremental?.rows && { exactTask: task }) };
                 if (!zoom) this.fullSnapshot = this.snapshot;
                 else if (this.fullSnapshot && this.fullSnapshot.result.columns * this.fullSnapshot.result.fullRows * 8 > 32 * 1024 * 1024)
                     this.fullSnapshot = null;
@@ -331,7 +352,7 @@
             const complete = result => {
                 if (this.request !== request) return;
                 this.request = null;
-                if (!request.discard) publish(result);
+                if (!request.discard) publish(result, request.task);
                 this.redraw();
             };
             const fail = error => {
@@ -344,6 +365,7 @@
                 try {
                     const shared = acquireTransform(this.pool, events ?? frames, key, makeTask, needMagnitudes, phaseSummary);
                     request.release = shared.release;
+                    request.task = shared.task;
                     shared.promise.then(complete, fail);
                 } catch (error) { fail(error); }
                 return;

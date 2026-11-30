@@ -855,7 +855,7 @@ test('capacity changes clamp every wave window and text widgets show decoding fa
     const f = boot(t, config([wave('w1'), wave('w2'), bytes('b1', { captureMode: 'text', textEncoding: 'ascii' })]));
     f.change('max-points', '50');
     for (const widget of f.app.widgets.widgets.values()) if (widget.type === 'wave') {
-        assert.equal(widget.view.plotWindowPoints, 50); assert.equal(f.app.getConfig().global.plotWindowPoints, '50');
+        assert.equal(widget.view.plotWindowPoints, 50); assert.equal(f.app.getConfig().global.plotWindowSeconds, '5');
     }
     f.app.serialAdapter.onDataCallback(Uint8Array.of(65, 255)); f.app.service.endStream();
     await f.tick(); await f.tick();

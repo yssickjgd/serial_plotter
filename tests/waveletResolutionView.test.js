@@ -268,6 +268,36 @@ test('changing slider settings on a zoomed plot preserves the viewport and expor
     assert.match(view.exportSvg(), /data-wavelet-heatmap/);
 });
 
+test('wavelet zoom paints the cached coefficients without submitting analysis from the animation frame', async t => {
+    const { bootArrayApplication } = require('./helpers/widgetAppHarness');
+    const f = bootArrayApplication(); t.after(() => f.app.dispose());
+    const { view, source } = f.app.widgets.create({ type: 'wavelet', settings: { freezeXOnZoom: true } });
+    source.sampleRate.rate = 1000;
+    for (let i = 0; i < 256; i++) source.frames.append([Math.sin(i / 10)], undefined, '', i + 1, i);
+    view.renderNow();
+    for (let i = 0; i < 4; i++) await f.tick();
+    const previous = view.waveletDrawSnapshot;
+    assert.ok(previous);
+    const update = t.mock.method(view.wavelet, 'update');
+    const range = view.range.slice(0, 2);
+    view.setZoom([range[0] + .05, range[1] - .02]);
+    const paint = f.rafs.get(view.pending);
+    assert.ok(paint);
+    paint(0);
+    assert.equal(update.mock.callCount(), 0);
+    assert.equal(view.waveletDrawSnapshot, previous);
+    assert.ok(view.range[1] < range[1]);
+    const { left, right, top, bottom } = view.area;
+    const start = { x: left + 5, y: top + 5, inside: true };
+    const end = { x: right - 5, y: bottom - 5, inside: true };
+    t.mock.method(view.viewport, 'point', () => end);
+    view.down({}, start);
+    view.move({});
+    f.rafs.get(view.pending)(0);
+    assert.equal(update.mock.callCount(), 0);
+    assert.ok(view.overlay.querySelector('rect'), 'selection is painted while coefficients remain pending');
+});
+
 test('editing the wavelet extension invalidates pending work and labels the resulting reference regions', async t => {
     const { bootArrayApplication } = require('./helpers/widgetAppHarness');
     const f = bootArrayApplication(); t.after(() => f.app.dispose());

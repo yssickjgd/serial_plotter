@@ -11,6 +11,107 @@ function processor(count, options) {
     return createWaveletProcessor({ values, rate: 1000, basis: 'morse', ...options });
 }
 
+test('a five-second 48 kHz window computes wavelet columns throughout its retained input', () => {
+    const count = 240000;
+    const job = processor(count, { rate: 48000, frequencyRows: 6 });
+    job.step(Infinity);
+    const result = job.result();
+    assert.equal(result.runs[0].end, count);
+    assert.equal(result.frequencies.length, 6);
+    const last = waveletColumnSample(result, result.columns - 1);
+    assert.ok(last > 239000 && last < count);
+    assert.ok(Number.isFinite(result.magnitude.at(-1)));
+});
+
+test('a long folded Morlet window uses a half-length forward FFT and batches filter weights', () => {
+    const runs = [];
+    let exponentials = 0;
+    const math = Object.create(Math);
+    math.exp = value => { exponentials++; return Math.exp(value); };
+    const create = new Function('Math', 'fftInPlace', 'nextPow2', 'return ' + createWaveletSource())(
+        math, (real, imag, ...args) => {
+            runs.push(real.length);
+            fftInPlace(real, imag, ...args);
+        }, nextPow2);
+    const count = 240000;
+    const values = Float64Array.from({ length: count }, (_, i) => Math.sin(i / 5) + Math.cos(i / 171));
+    const job = create({ values, rate: 48000, basis: 'morlet', frequencyRows: 24 });
+    exponentials = 0;
+    job.step(Infinity);
+    const { magnitude, columns, frequencies } = job.result();
+    assert.equal(Math.max(...runs), 524288);
+    assert.ok(exponentials < 200000, 'large filters must avoid evaluating one exponential per bin');
+    assert.ok(Number.isFinite(magnitude.at(-1)));
+    assert.equal(magnitude.length, columns * frequencies.length);
+});
+
+test('folded real FFT coefficients match dense complex FFT coefficients at the same centers', () => {
+    const count = 65537, stride = 128, first = 32768, last = 33792;
+    const values = Float64Array.from({ length: count }, (_, i) => 12 + Math.sin(i / 7) + .5 * Math.cos(i / 11));
+    const options = { values, rate: 48000, first, last, basis: 'morlet', frequencyRows: 6,
+        edgeExtension: 'zero', removeDc: true };
+    const folded = createWaveletProcessor({ ...options, timeStride: stride });
+    const dense = createWaveletProcessor({ ...options, timeColumns: count });
+    folded.step(Infinity);
+    dense.step(Infinity);
+    const actual = folded.result(), expected = dense.result();
+    assert.deepEqual(actual.frequencies, expected.frequencies);
+    for (let row = 0; row < actual.frequencies.length; row++) {
+        for (let col = 0; col < actual.columns; col++) {
+            const i = row * actual.columns + col, j = row * expected.columns + col * stride;
+            const magnitude = expected.magnitude[j];
+            assert.equal(actual.reference[i], expected.reference[j]);
+            assert.ok(Math.abs(actual.magnitude[i] - magnitude) < expected.peak * 1e-8);
+            if (magnitude > expected.peak * 1e-4) {
+                const diff = actual.phase[i] - expected.phase[j];
+                assert.ok(Math.abs(Math.atan2(Math.sin(diff), Math.cos(diff))) < 1e-6);
+            }
+        }
+    }
+});
+
+test('live Morlet reuses only fully observed blocks and agrees with the full-window reference', () => {
+    const input = Float64Array.from({ length: 304096 }, (_, i) =>
+        .7 * Math.sin(i * .08) + .3 * Math.cos(i * .52) + .1 * Math.sin(i * 1.17));
+    const calculate = options => {
+        const processor = createWaveletProcessor(options);
+        processor.step(Infinity);
+        return processor.result();
+    };
+    const settings = { rate: 48000, visibleLength: 240000, visibleStart: 60000,
+        basis: 'morlet', frequencyRows: 18 };
+    const windowAt = offset => ({ ...settings, values: input.subarray(offset, offset + 300000) });
+    calculate({ ...windowAt(0), liveBlocks: { key: 'test-live-blocks', first: 0 } });
+    const options = windowAt(1024);
+    const current = calculate({ ...options, liveBlocks: { key: 'test-live-blocks', first: 1024 } });
+    const expected = calculate(options);
+    assert.ok(current.incremental?.reused > 0);
+    assert.ok(current.incremental.calculated > 0);
+    assert.deepEqual(current.reference, expected.reference);
+    assert.deepEqual(current.runs, expected.runs);
+    for (let index = 0; index < current.magnitude.length; index++) {
+        const magnitude = expected.magnitude[index];
+        assert.equal(Number.isFinite(current.magnitude[index]), Number.isFinite(magnitude));
+        if (!Number.isFinite(magnitude)) continue;
+        assert.ok(Math.abs(current.magnitude[index] - magnitude) < 1e-8);
+        if (magnitude > 1e-4) {
+            const d = current.phase[index] - expected.phase[index];
+            assert.ok(Math.abs(Math.atan2(Math.sin(d), Math.cos(d))) < 1e-4);
+        }
+    }
+    const gap = calculate({ ...options, cuts: [150000], liveBlocks: { key: 'test-live-blocks', first: 1024 } });
+    assert.equal(gap.incremental, undefined);
+    assert.deepEqual(gap.magnitude, calculate({ ...options, cuts: [150000] }).magnitude);
+    const missingValues = options.values.slice();
+    missingValues.fill(NaN, 160000, 162000);
+    const missingOptions = { ...options, values: missingValues };
+    const broken = calculate({ ...missingOptions, liveBlocks: { key: 'test-live-blocks', first: 1024 } });
+    const exactBroken = calculate(missingOptions);
+    assert.equal(broken.incremental, undefined);
+    assert.deepEqual(broken.magnitude, exactBroken.magnitude);
+    assert.deepEqual(broken.reference, exactBroken.reference);
+});
+
 test('pruned inverse FFTs retain the dense transform coefficients at every requested center', () => {
     const factory = new Function('fftInPlace', 'nextPow2', 'return ' + createWaveletSource());
     const dense = factory((re, im, plan, stages, repeat) => {
@@ -38,6 +139,29 @@ test('pruned inverse FFTs retain the dense transform coefficients at every reque
         }
     }
     assert.ok(projected > 0 && repeated > 0, 'exercise output pruning and sparse-input stages');
+});
+
+test('long audio windows prune manual columns with a temporary plan when the plan cache is too small', () => {
+    const factory = new Function('fftInPlace', 'nextPow2', 'globalThis', 'return ' + createWaveletSource());
+    const environment = { navigator: { hardwareConcurrency: 24 } };
+    let sparseStages = 0;
+    const pruned = factory((re, im, plan, stages, repeat) => {
+        if (re.length === 262144 && plan && stages) sparseStages++;
+        fftInPlace(re, im, plan, stages, repeat);
+    }, nextPow2, environment);
+    const dense = factory((re, im, plan, stages, repeat) => {
+        if (plan?.reordered) for (let i = 0; i < re.length; i += repeat) {
+            re.fill(0, i + 1, i + repeat); im.fill(0, i + 1, i + repeat);
+        }
+        fftInPlace(re, im, plan);
+    }, nextPow2, environment);
+    const options = { values: Float64Array.from({ length: 60000 }, (_, i) => Math.sin(i / 3) + Math.sin(i / 137)),
+        rate: 48000, basis: 'morlet', frequencyRows: 6, timeColumns: 256 };
+    const expected = dense(options), actual = pruned(options);
+    expected.step(Infinity); actual.step(Infinity);
+    assert.ok(sparseStages > 0);
+    for (const field of ['positions', 'magnitude', 'phase', 'reference'])
+        assert.deepEqual(actual.result()[field], expected.result()[field]);
 });
 
 test('row partitions preserve the complete filter grid, edge support and block statistics', () => {

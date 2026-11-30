@@ -90,8 +90,53 @@ class WidgetController {
 
     globalsFor(capture = this.service) {
         return capture === this.service ? this.globals : { ...capture.dataEngine.globals,
-            maxPoints: this.globals.maxPoints, plotWindowPoints: this.globals.plotWindowPoints,
+            maxPoints: this.globals.maxPoints,
             textEncoding: this.globals.textEncoding, textBoundary: this.globals.textBoundary };
+    }
+
+    samplingWindow(widget) {
+        const { referenceSampleRate, microphoneSampleRate, minPoints, maxPlotWindowPoints } = SerialPlotter.Limits;
+        const { capture, source, settings } = widget, engine = capture.dataEngine;
+        const response = widget.type === 'wave' && settings.plotContent === 'response';
+        const timing = this.getWorkspaceCapture()?.timebases?.[settings.connectionSource ?? 'primary'];
+        const rate = response ? Number(settings.plotResponseSampleRate) :
+            settings.connectionSource === 'workspace' ? capture.sampleRate :
+                source === engine?.pcmSource ? source.sampleRate.rate || microphoneSampleRate :
+                    source === engine?.syncSource ? source.sampleRate.rate :
+                        timing?.mode === 'fixed' ? timing.sampleRate : source.sampleRate?.rate;
+        const label = response ? '系统响应采样率' : settings.connectionSource === 'workspace' || source === engine?.syncSource
+            ? '同步采样率' : source === engine?.pcmSource ? '麦克风采样率' : timing?.mode === 'fixed' ? '设定帧率' : '估算帧率';
+        const calculationRate = rate > 0 ? rate : referenceSampleRate;
+        const requested = Math.max(minPoints, Math.round(Number(this.globals.plotWindowSeconds) * calculationRate));
+        const capacity = Number(this.globals.maxPoints);
+        const limit = response ? Math.min(capacity, maxPlotWindowPoints) : capacity;
+        const points = Math.min(requested, limit);
+        const text = (rate > 0 ? label : response ? '未设置响应采样率，暂按' : '待估算，暂按') + ' ' + calculationRate.toLocaleString() + ' Hz · ' +
+            points.toLocaleString() + ' 点' + (requested > limit ? ' · ' +
+                (limit < capacity ? '响应频谱计算上限' : '缓冲上限') +
+                '约 ' + Number((limit / calculationRate).toPrecision(4)) + ' s' : '');
+        return { rate, points, text };
+    }
+
+    refreshSamplingWindow(widget) {
+        const response = widget.type === 'wave' && widget.settings.plotContent === 'response';
+        if (!this._supportsWorkspace(widget.type) || response || widget.capture.paused) return;
+        const { rate, points, text } = this.samplingWindow(widget);
+        if (widget.type === 'wave') {
+            if (rate > 0) widget.view.setSampleRateHz(rate);
+            widget.view.setPlotWindowPoints(points, { preserveViewport: true });
+            if (this.active === widget) this._setWindowStatus(text);
+        } else {
+            if (widget.view.windowPoints !== points) widget.view.setSettings(widget.settings, points, { preserveViewport: true });
+            if (this.active === widget) SerialPlotter.AnalysisInspector.refreshSampling(
+                this.element('tab-analysis-display'), widget, points, text);
+        }
+    }
+
+    _setWindowStatus(text) {
+        const status = this.element('plot-window-status');
+        status.hidden = !text;
+        if (status.textContent !== text) status.textContent = text;
     }
 
     _acquire(capture, type, settings) {
@@ -188,10 +233,14 @@ class WidgetController {
         });
         else if (this._isAnalysis(type)) {
             refs['analysis-svg'].setAttribute('aria-label', definition.title);
-            widget.view = new SerialPlotter.AnalysisPlot(refs['analysis-svg'], type, source.frames, settings, Number(this.globals.plotWindowPoints), index => {
+            widget.view = new SerialPlotter.AnalysisPlot(refs['analysis-svg'], type, source.frames, settings, this.samplingWindow(widget).points, index => {
                 const timing = this.getWorkspaceCapture()?.timebases?.[widget.settings.connectionSource];
                 const timeline = this.getSourcePlotTimeline(widget.source), frames = widget.source.frames;
                 const ordinal = index >= 0 ? frames.frameOrdinalAt?.(index) : null;
+                if (widget.capture.dataEngine?.pcmSource === widget.source) {
+                    const rate = widget.source.sampleRate.rate;
+                    return { rate, time: ordinal != null && rate > 0 ? ordinal / rate : NaN, pcm: true };
+                }
                 const sectionIndex = timeline?.valid && ordinal != null ? timeline.sections.findLastIndex(entry => entry.from <= ordinal) : -1;
                 const section = sectionIndex >= 0 ? timeline.sections[sectionIndex] : null;
                 const estimate = widget.source.sampleRate?.rate ?? 0;
@@ -283,15 +332,17 @@ class WidgetController {
             alignment.textContent = settings.plotViewMode === 'time' ? capture.alignmentLabel ?? '全局通道 · 近似对齐' : '全局通道 · 同步采样频谱';
             alignment.title = alignment.textContent;
             const timing = this.getWorkspaceCapture()?.timebases?.[settings.connectionSource ?? 'primary'];
-            const timeline = !combined && !response ? this.getSourcePlotTimeline(widget.source) : null;
+            const audio = capture.dataEngine?.pcmSource === widget.source;
+            const timeline = !combined && !response && !audio ? this.getSourcePlotTimeline(widget.source) : null;
             view.timeProjection = timeline?.valid ? timeline : null;
-            view.receiveTimeAxis = !combined && !response && timing?.mode !== 'fixed';
-            view.fixedTimeRate = !response && !combined && timing?.mode === 'fixed' && widget.source !== capture.dataEngine?.syncSource
-                ? timing.sampleRate : 0;
+            view.receiveTimeAxis = !combined && !response && !audio && timing?.mode !== 'fixed';
+            view.fixedTimeRate = response || combined ? 0 : audio ? widget.source.sampleRate.rate :
+                timing?.mode === 'fixed' && widget.source !== capture.dataEngine?.syncSource ? timing.sampleRate : 0;
             if (!response && !combined) view.setSampleRateHz(view.fixedTimeRate || widget.source.sampleRate?.rate || 0);
             if (combined && !response) view.setSampleRateHz(capture.sampleRate);
+            const { points } = this.samplingWindow(widget);
             widget.responseFrames.configure(widget.source.kind === 'numeric' ? widget.source.frames : capture.numericSource.frames,
-                Number(settings.plotResponseTimePoints), Number(this.globals.plotWindowPoints));
+                Number(settings.plotResponseTimePoints), Math.min(points, SerialPlotter.Limits.maxPlotWindowPoints));
             const target = response ? widget.responseFrames : widget.source.frames;
             const switching = view.frames !== target;
             if (switching) {
@@ -313,11 +364,10 @@ class WidgetController {
             settings[channelKey] = view.getChannelMeta();
             view.maxPoints = response ? 65536 : Number(this.globals.maxPoints);
             // Plotter's window is the time viewport. Static spectra use responseFrames.gridSize separately.
-            view.setPlotWindowPoints(Number(response
-                ? settings.plotResponseTimePoints : this.globals.plotWindowPoints));
+            view.setPlotWindowPoints(response ? Number(settings.plotResponseTimePoints) : points);
             const db = this._magnitudeUnit(settings) === 'db';
             // A fixed-rate source defaults to seconds until the user chooses a unit.
-            const useSeconds = !response && (combined || ((view.fixedTimeRate || view.timeProjection) && !settings.plotTimeXUnitExplicit));
+            const useSeconds = !response && (combined || ((audio || view.fixedTimeRate || view.timeProjection) && !settings.plotTimeXUnitExplicit));
             view.setDisplayOptions({ displayMode: settings.plotViewMode, traceMode: settings.plotTraceMode,
                 timeXUnit: useSeconds ? 's' : settings.plotTimeXUnit,
                 timeFreezeXOnZoom: settings.plotTimeFreezeXOnZoom,
@@ -345,7 +395,7 @@ class WidgetController {
             view.resize();
         } else if (this._isAnalysis(widget.type)) {
             this._refreshWidgetVisibility(widget);
-            view.setSettings(settings, Number(this.globals.plotWindowPoints));
+            view.setSettings(settings, this.samplingWindow(widget).points);
             view.setPaused(capture.paused);
         } else if (widget.type === 'pose') {
             view.setFrames(widget.source.frames); view.setSettings(settings); view.setPaused(capture.paused); view.resize();
@@ -443,9 +493,11 @@ class WidgetController {
     channelMeta(widget = this.active, capture = widget?.capture ?? this.service) {
         const frames = capture.numericSource.frames, { channelColors } = this.channelGlobals(capture);
         const response = widget?.type === 'wave' && widget.settings.plotContent === 'response';
-        return this.getChannelRegistry(capture).getChannels().map(entry => ({ index: entry.number - 1, number: entry.number,
-            definition: entry.definition, color: this.channelColor(entry.number - 1, channelColors), name: entry.name,
-            signal: response ? ['constant', 'system'].includes(entry.type) : frames.isSignal(entry.number - 1) }));
+        return this.getChannelRegistry(capture).getChannels()
+            .filter(entry => entry.type !== 'raw' || capture.dataEngine?.isMappedRawChannel?.(entry.number - 1) !== false)
+            .map(entry => ({ index: entry.number - 1, number: entry.number,
+                definition: entry.definition, color: this.channelColor(entry.number - 1, channelColors), name: entry.name,
+                signal: response ? ['constant', 'system'].includes(entry.type) : frames.isSignal(entry.number - 1) }));
     }
 
     ensureRawChannels(count) {
@@ -710,7 +762,7 @@ class WidgetController {
     syncGlobals() {
         this.element('plot-window-points').value = this.active?.type === 'wave' &&
             this.active.settings.plotContent === 'response' && this.active.settings.plotViewMode === 'time'
-            ? this.active.settings.plotResponseTimePoints : this.globals.plotWindowPoints;
+            ? this.active.settings.plotResponseTimePoints : this.globals.plotWindowSeconds;
         // Numeric controls are an explicit-apply global draft; selecting widgets cannot overwrite it.
     }
 
@@ -813,13 +865,17 @@ class WidgetController {
         this.syncByteRecordRule();
         this.element('frame-text-settings').hidden = s.captureMode !== 'text';
         const independent = response && s.plotViewMode === 'time';
-        this.element('plot-window-points').max = String(SerialPlotter.Limits.maxPlotWindowPoints);
+        const input = this.element('plot-window-points');
+        input.min = independent ? '2' : '0';
+        input.max = independent ? String(SerialPlotter.Limits.maxPlotWindowPoints) : '';
+        input.step = independent ? '1' : 'any';
         const pointsLabel = this.element('plot-window-label');
-        pointsLabel.textContent = independent ? '时域采样点数（当前控件）' : '采样点数 ';
+        pointsLabel.textContent = independent ? '时域采样点数（当前控件）' : '采样窗口时长（s） ';
         if (!independent) {
             const scope = this.document.createElement('span'); scope.className = 'scope-badge'; scope.textContent = '全局共用';
             pointsLabel.append(scope);
         }
+        this._setWindowStatus(independent || widget.type !== 'wave' ? '' : this.samplingWindow(widget).text);
     }
 
     _commitTitle() {
@@ -856,7 +912,7 @@ class WidgetController {
             this.rebindEngineSources(this.active.capture);
         });
         bindSetting('plot-window-points', () => {
-            try { this.setPlotWindowPoints(this.element('plot-window-points').value); this._showError(''); }
+            try { this._applyWindowField(this.element('plot-window-points').value); this._showError(''); }
             catch (error) { this._showError(error.message); }
         });
         for (const kind of ['wave', 'byte']) this._listen(this.element(`channel-category-${kind}`), 'change', () => {
@@ -977,13 +1033,15 @@ class WidgetController {
     _renderChannels(widget) {
         if (this._isAnalysis(widget.type)) {
             const channels = this.channelMeta(widget).filter(entry => entry.signal);
+            const { points, text } = this.samplingWindow(widget);
             SerialPlotter.AnalysisInspector.render(this.document, widget, this.element('tab-analysis-display'),
                 this.element('tab-analysis-channels'), channels, next => {
                     if (this.active !== widget) return;
                     widget.settings = { ...widget.settings, ...next };
                     this.applySettings(widget);
                     this.onChange();
-                }, { windowPoints: Number(this.globals.plotWindowPoints), setWindowPoints: value => this.setPlotWindowPoints(value) });
+                }, { windowPoints: points, windowSeconds: this.globals.plotWindowSeconds, windowStatus: text,
+                    setWindowSeconds: value => this.setPlotWindowSeconds(value) });
             return;
         }
         if (widget.type === 'pose') { this.poseConfigView.render(widget); return; }
@@ -1143,31 +1201,24 @@ class WidgetController {
             else widget.view.appendExtra(record);
         }
     }
-    setPlotWindowPoints(value) {
+    _applyWindowField(value) {
         if (this.active?.type === 'wave' && this.active.settings.plotContent === 'response' && this.active.settings.plotViewMode === 'time') {
             SerialPlotter.parseIntInRange(value, 2, 65536, '系统响应时域采样点数');
             this.active.settings.plotResponseTimePoints = String(value);
             this.applySettings(this.active);
             this.activate(this.activeId); this.onChange(); return;
         }
-        const count = SerialPlotter.parseIntInRange(value, SerialPlotter.Limits.minPoints,
-            SerialPlotter.Limits.maxPlotWindowPoints, '波形监视台内采样点数');
-        const capacity = Math.max(count, Number(this.globals.maxPoints));
-        SerialPlotter.validateConfig({ plotWindowPoints: count, maxPoints: capacity });
-        if (capacity > Number(this.globals.maxPoints)) {
-            this.service.setCapacity(capacity);
-            for (const { capture } of this.getConnections()) capture.setCapacity(capacity);
-            this.getWorkspaceCapture()?.resize(capacity);
-            this.globals.maxPoints = String(capacity);
-            this.element('max-points').value = String(capacity);
-        }
-        this.globals.plotWindowPoints = String(count);
+        this.setPlotWindowSeconds(value);
+    }
+    setPlotWindowSeconds(value) {
+        const seconds = String(SerialPlotter.parsePlotWindowSeconds(value));
+        if (seconds === this.globals.plotWindowSeconds) return;
+        this.globals.plotWindowSeconds = seconds;
         for (const widget of this.widgets.values()) if (this._supportsWorkspace(widget.type)) this.applySettings(widget);
         this.activate(this.activeId);
         this.onChange();
     }
-    setCapacity(capacity) {
-        this.globals.plotWindowPoints = String(Math.min(Number(this.globals.plotWindowPoints), capacity));
+    setCapacity() {
         for (const widget of this.widgets.values()) if (this._supportsWorkspace(widget.type)) {
             this.applySettings(widget);
         }

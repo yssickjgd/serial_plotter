@@ -3,8 +3,9 @@
     const S = root.SerialPlotter ??= {};
     const { fftInPlace, nextPow2 } = typeof module !== 'undefined' ? require('./spectrum') : S;
     const { createAdditionalWaveletFamilies } = typeof module !== 'undefined' ? require('./waveletFamilies') : S;
+    const { maxPoints } = typeof module !== 'undefined' ? require('./projectLimits').PROJECT_LIMITS : S.Limits;
 
-    function createWaveletFactory(fft, pow2, additionalFamilies) {
+    function createWaveletFactory(fft, pow2, additionalFamilies, maxWindowPoints) {
         // Approximate effective support in cycles.
         const bases = {
             morlet: { support: 1.8, complex: true },
@@ -36,7 +37,8 @@
             return nyquist / low;
         }
         const minimumCycles = 2.2;
-        const maxWindowPoints = 65536;
+        const maxWaveletTemporaryFftSize = 262144;
+        const packedWaveletMinimumFftSize = 131072;
         const maxWaveletGridBytes = 384 * 1024 * 1024;
         const waveletContextSamples = count => Math.ceil(count / minimumCycles);
         // Share a 96 MiB cache allowance among the main context and the pool's possible workers.
@@ -44,11 +46,14 @@
         const cacheBudget = Math.floor(Math.min(16 * 1048576, 96 * 1048576 / contexts));
         const planBudget = Math.floor(cacheBudget / 2);
         const plans = new Map(), banks = new Map();
+        const liveBanks = new Map();
+        const liveTileColumns = 32;
+        const maxKernelTail = 1e-8;
         let planBytes = 0, weightBytes = 0;
 
-        function fftPlan(size) {
+        function fftPlan(size, temporary = false) {
             const bytes = size * 20 + 128;
-            if (bytes > planBudget) return null;
+            if (bytes > planBudget) return temporary ? buildFftPlan(size, bytes) : null;
             const cached = plans.get(size);
             if (cached) {
                 plans.delete(size); plans.set(size, cached);
@@ -70,6 +75,12 @@
                     bank.entries.delete(key); bank.bytes -= removed; weightBytes -= removed;
                 }
             }
+            const plan = buildFftPlan(size, bytes);
+            plans.set(size, plan); planBytes += bytes;
+            return plan;
+        }
+
+        function buildFftPlan(size, bytes) {
             const reverse = new Uint32Array(size), twiddles = new Float64Array(2 * size);
             for (let i = 1, j = 0; i < size; i++) {
                 let bit = size >> 1;
@@ -88,9 +99,121 @@
                     im = re * stepIm + im * stepRe; re = next;
                 }
             }
-            const plan = { reverse, twiddles, bytes };
-            plans.set(size, plan); planBytes += bytes;
-            return plan;
+            return { reverse, twiddles, bytes };
+        }
+
+        function positiveSpectrum(signal) {
+            // Pack the even and odd samples into a half-length complex FFT.
+            // Only the nonnegative bins of the original real signal are used.
+            const half = signal.length / 2, quarter = half / 2;
+            const real = new Float64Array(half + 1), imag = new Float64Array(half + 1);
+            for (let i = 0; i < half; i++) {
+                real[i] = signal[2 * i];
+                imag[i] = signal[2 * i + 1];
+            }
+            fft(real.subarray(0, half), imag.subarray(0, half), fftPlan(half));
+            real[half] = real[0] - imag[0];
+            real[0] += imag[0];
+            imag[0] = 0;
+            imag[quarter] = -imag[quarter];
+            const angleStep = Math.PI / half, stepCos = Math.cos(angleStep), stepSin = Math.sin(angleStep);
+            for (let first = 1; first < quarter; first += 64) {
+                let cos = Math.cos(first * angleStep), sin = Math.sin(first * angleStep);
+                const end = Math.min(first + 64, quarter);
+                for (let i = first; i < end; i++) {
+                    const other = half - i;
+                    const evenReal = .5 * real[i] + .5 * real[other];
+                    const evenImag = .5 * imag[i] - .5 * imag[other];
+                    const oddReal = .5 * imag[i] + .5 * imag[other];
+                    const oddImag = .5 * real[other] - .5 * real[i];
+                    const rotatedReal = cos * oddReal + sin * oddImag;
+                    const rotatedImag = cos * oddImag - sin * oddReal;
+                    real[i] = evenReal + rotatedReal;
+                    imag[i] = evenImag + rotatedImag;
+                    real[other] = evenReal - rotatedReal;
+                    imag[other] = rotatedImag - evenImag;
+                    const next = cos * stepCos - sin * stepSin;
+                    sin = sin * stepCos + cos * stepSin;
+                    cos = next;
+                }
+            }
+            return { signalRe: real, signalIm: imag };
+        }
+
+        function fillMorletWeights(weights, first, count, centerBin) {
+            // The logarithm of the Gaussian envelope is quadratic in the bin
+            // index. Its adjacent-bin ratio therefore changes geometrically.
+            const step = 1 / centerBin, ratioStep = Math.exp(-36 * step * step);
+            const correctionStep = Math.exp(-36 * step), norm = -Math.expm1(-36);
+            for (let start = 0; start < count; start += 64) {
+                const ratio = (first + start) / centerBin, delta = ratio - 1;
+                let envelope = Math.exp(-18 * delta * delta);
+                let adjacent = Math.exp(-18 * step * (2 * delta + step));
+                let correction = Math.exp(-36 * ratio);
+                const end = Math.min(start + 64, count);
+                // Refresh each recurrence from the closed form to bound accumulated error.
+                for (let i = start; i < end; i++) {
+                    weights[i] = envelope * (1 - correction) / norm;
+                    envelope *= adjacent;
+                    adjacent *= ratioStep;
+                    correction *= correctionStep;
+                }
+            }
+        }
+
+        function liveBank(key) {
+            const bank = liveBanks.get(key) ?? new Map();
+            liveBanks.delete(key);
+            liveBanks.set(key, bank);
+            while (liveBanks.size > 2) liveBanks.delete(liveBanks.keys().next().value);
+            return bank;
+        }
+
+        function buildLiveKernel(size, centerBin, radius) {
+            // Use the same discrete transfer function as the full-window FFT.
+            // Its real spectrum gives conjugate-symmetric time coefficients.
+            const responseGrid = new Float64Array(size);
+            const profile = bases.morlet;
+            const first = Math.max(1, Math.floor(centerBin * profile.lowRatio) - 1);
+            let last = Math.min(size / 2, Math.ceil(centerBin * profile.highRatio) + 1);
+            let start = first;
+            while (start <= last && response('morlet', start / centerBin) < cutoff) start++;
+            while (last >= start && response('morlet', last / centerBin) < cutoff) last--;
+            const count = last - start + 1;
+            const values = responseGrid.subarray(start, last + 1);
+            if (count >= 16384) fillMorletWeights(values, start, count, centerBin);
+            else for (let i = 0; i < count; i++) values[i] = response('morlet', (start + i) / centerBin);
+            for (let i = start; i <= last && i < size / 2; i++) responseGrid[i] *= 2;
+            const { signalRe, signalIm } = positiveSpectrum(responseGrid);
+            const half = size / 2;
+            // The L1 norm of all dropped taps bounds the complex error per
+            // cell, multiplied by the maximum absolute input sample.
+            let tail = Math.abs(signalRe[half]) / size;
+            for (let i = radius + 1; i < half; i++) {
+                tail += 2 * Math.hypot(signalRe[i], signalIm[i]) / size;
+                if (tail > maxKernelTail) return null;
+            }
+            const real = new Float64Array(2 * radius + 1), imag = new Float64Array(real.length);
+            for (let i = 0; i < real.length; i++) {
+                const lag = radius - i, index = Math.abs(lag);
+                real[i] = signalRe[index] / size;
+                imag[i] = -Math.sign(lag) * signalIm[index] / size;
+            }
+            return { real, imag, radius, tail, tiles: new Map() };
+        }
+
+        function liveTile(kernel, sample, hop, columns) {
+            const position = Math.floor(sample / hop), index = position % liveTileColumns;
+            const key = sample - index * hop;
+            let tile = kernel.tiles.get(key);
+            if (!tile) {
+                tile = { known: new Uint8Array(liveTileColumns),
+                    real: new Float64Array(liveTileColumns), imag: new Float64Array(liveTileColumns) };
+            } else kernel.tiles.delete(key);
+            kernel.tiles.set(key, tile);
+            const limit = 2 * Math.ceil(columns / liveTileColumns) + 4;
+            for (; kernel.tiles.size > limit;) kernel.tiles.delete(kernel.tiles.keys().next().value);
+            return { tile, index };
         }
 
         // All three responses cross the existing cutoff once on each side of their peak.
@@ -152,6 +275,8 @@
                     weights[2 * i] = pair[0];
                     weights[2 * i + 1] = pair[1];
                 }
+            } else if (basis === 'morlet' && count >= 16384) {
+                fillMorletWeights(weights, first, count, centerBin);
             } else {
                 for (let i = 0; i < count; i++) weights[i] = response(basis, (first + i) / centerBin);
             }
@@ -268,7 +393,7 @@
             return runs;
         }
 
-        function createWaveletProcessor({ values, rate, basis, cuts = [], removeDc = false, edgeExtension = 'mirror',
+        function createWaveletProcessor({ values, rate, basis, cuts = [], removeDc = false, edgeExtension = 'mirror', liveBlocks,
             visibleStart = 0, visibleLength = values.length, ...resolution }, range = {}) {
             const profile = bases[basis];
             if (!['mirror', 'zero', 'hold'].includes(edgeExtension)) throw new RangeError('小波时域延拓策略无效');
@@ -322,6 +447,14 @@
                 reference: new Uint8Array(rows * columns), peak: 0, minMagnitude: Infinity, blockWidth,
                 blockMin: blockWidth ? new Float64Array(rows * blocksPerRow).fill(Infinity) : null,
                 blockMax: blockWidth ? new Float64Array(rows * blocksPerRow).fill(-Infinity) : null };
+            let bank, warmRow = -1;
+            const live = liveBlocks && basis === 'morlet' && !removeDc && !positions && !cuts.length &&
+                !rowStart && rows === fullRows && rows <= 128 && foldHop >= 64 && columns <= 1024 &&
+                runs.length === 1 && runs[0].start === 0 && runs[0].end === values.length &&
+                Number.isSafeInteger(liveBlocks.first) && liveBlocks.first >= 0;
+            const kernelRadius = row => Math.ceil(10 * rate / frequencies[row]);
+            const eligible = row => frequencies[row] <= rate * .22 &&
+                kernelRadius(row) <= Math.min(4096, 8 * hop);
             // Estimate DC from the analysis window only. Keeping the mean relative to its
             // first finite sample preserves small variations on a large sensor offset.
             let dcReference = 0, meanDelta = 0;
@@ -348,7 +481,7 @@
                 const right = Math.min(length - 1, Math.max(0, radius - (end - 1 - lastSample)));
                 const alignment = ((start - firstCenter - left) % foldHop + foldHop) % foldHop;
                 const offset = alignment + left, size = pow2(Math.max(foldHop, 2 * (offset + length + right)));
-                const signalRe = new Float64Array(size), signalIm = new Float64Array(size);
+                let signalRe = new Float64Array(size), signalIm;
                 signalRe.set(values.subarray(start, end), offset);
                 if (removeDc) {
                     for (let i = offset; i < offset + length; i++) signalRe[i] = signalRe[i] - dcReference - meanDelta;
@@ -361,9 +494,28 @@
                     signalRe.fill(signalRe[offset], offset - left, offset);
                     signalRe.fill(signalRe[stop - 1], stop, stop + right);
                 }
-                fft(signalRe, signalIm, fftPlan(size));
+                const outSize = size / foldHop;
+                // A long irregular grid cannot fold, but its few selected centers
+                // still benefit from pruning. Reuse one bounded, uncached plan for this run.
+                const temporary = !forwardOnly && positions && foldHop === 1 && size <= maxWaveletTemporaryFftSize &&
+                    until - from <= size / 16;
+                let forwardPlan;
+                if (foldHop > 1 && size >= packedWaveletMinimumFftSize) {
+                    ({ signalRe, signalIm } = positiveSpectrum(signalRe));
+                } else {
+                    signalIm = new Float64Array(size);
+                    forwardPlan = fftPlan(size, temporary);
+                    fft(signalRe, signalIm, forwardPlan);
+                }
                 if (forwardOnly) return { ...run, offset, left, right, size, signalRe, signalIm };
-                const outSize = size / foldHop, inversePlan = fftPlan(outSize);
+                if (live && size >= packedWaveletMinimumFftSize) {
+                    bank = liveBank([liveBlocks.key, size, visibleLength, rate, rows, hop, grid.frequencyScale].join('/'));
+                    for (let i = rows - 1; i >= 0; i--) {
+                        if (eligible(i) && !bank.has(i)) { warmRow = i; break; }
+                    }
+                    output.incremental = { reused: 0, calculated: 0, rows: 0, maxKernelTail: 0 };
+                }
+                const inversePlan = outSize === size ? forwardPlan : fftPlan(outSize);
                 const centers = new Uint32Array(until - from);
                 for (let col = from; col < until; col++) centers[col - from] = (offset + centerAt(col) - start) / foldHop;
                 return { ...run, offset, left, right, size, signalRe, signalIm,
@@ -372,14 +524,102 @@
                     centers, stages: inversePlan ? inverseOutputStages(outSize, centers) : null,
                     rowRe: new Float64Array(outSize), rowIm: new Float64Array(outSize) };
             }
+            function fillLiveRow(run, kernel, from, until) {
+                const { start, end, left, right, rowRe, rowIm, centers } = run;
+                const { real, imag, radius } = kernel;
+                const stats = output.incremental;
+                stats.rows++;
+                stats.maxKernelTail = Math.max(stats.maxKernelTail, kernel.tail);
+                for (let col = from; col < until; col++) {
+                    const center = centerAt(col), target = centers[col - run.from];
+                    const begin = center - radius;
+                    const observed = begin >= start && center + radius < end;
+                    const cached = observed ? liveTile(kernel, liveBlocks.first + center, hop, fullColumns) : null;
+                    if (cached?.tile.known[cached.index]) {
+                        rowRe[target] = cached.tile.real[cached.index];
+                        rowIm[target] = cached.tile.imag[cached.index];
+                        stats.reused++;
+                        continue;
+                    }
+                    let re = 0, im = 0;
+                    if (observed) {
+                        for (let j = 0; j < real.length; j++) {
+                            const value = values[begin + j];
+                            re += value * real[j]; im += value * imag[j];
+                        }
+                        cached.tile.known[cached.index] = 1;
+                        cached.tile.real[cached.index] = re;
+                        cached.tile.imag[cached.index] = -im;
+                    } else {
+                        for (let j = 0; j < real.length; j++) {
+                            let source = begin + j;
+                            if (source < start || source >= end) {
+                                if (edgeExtension === 'zero' || source < start - left || source >= end + right) continue;
+                                source = edgeExtension === 'mirror'
+                                    ? source < start ? 2 * start - source : 2 * (end - 1) - source
+                                    : Math.max(start, Math.min(end - 1, source));
+                            }
+                            const value = values[source];
+                            re += value * real[j]; im += value * imag[j];
+                        }
+                    }
+                    rowRe[target] = re;
+                    rowIm[target] = -im;
+                    stats.calculated++;
+                }
+            }
+
             function computeRow(run) {
-                const { start, end, offset, left, right, size, signalRe, signalIm, rowRe, rowIm } = run;
-                const radius = radii[row], hz = frequencies[row], outSize = rowRe.length;
+                const { start, end, offset, left, right, size, rowRe, rowIm } = run;
+                const radius = radii[row], hz = frequencies[row];
                 const from = Math.max(run.from, columnAtOrAfter(start - left + radius));
                 const until = Math.min(run.until, columnAtOrAfter(end + right - radius));
                 if (from >= until) return 1;
                 const complex = profile.complex;
                 const centerBin = hz * size / rate;
+                if (row === warmRow) bank.set(row, buildLiveKernel(size, centerBin, kernelRadius(row)));
+                const kernel = bank?.get(row);
+                if (kernel) fillLiveRow(run, kernel, from, until);
+                else fillFourierRow(run, centerBin);
+                const width = blockWidth || columns, gain = kernel ? 1 : 1 / size;
+                const firstInterior = (offset + radius) / foldHop, lastInterior = (offset + end - start - 1 - radius) / foldHop;
+                for (let column = from; column < until;) {
+                    const block = Math.floor(column / width), limit = Math.min(until, (block + 1) * width);
+                    let low = Infinity, high = -Infinity;
+                    for (; column < limit; column++) {
+                        const i = run.centers[column - run.from], index = row * columns + column;
+                        const re = rowRe[i], im = -rowIm[i];
+                        // Squaring ordinary sensor values stays in the normal Float64
+                        // range. Use scaled hypot for extreme exponents to retain accuracy.
+                        let modulus = Math.abs(re);
+                        if (complex) {
+                            const square = re * re + im * im;
+                            modulus = square >= 2.2250738585072014e-308 && square < Infinity
+                                ? Math.sqrt(square) : Math.hypot(re, im);
+                        }
+                        const magnitude = modulus * gain;
+                        if (!Number.isFinite(magnitude)) continue;
+                        output.magnitude[index] = magnitude;
+                        if (!complex) output.sign[index] = Math.sign(re);
+                        output.reference[index] = Number(i < firstInterior || i > lastInterior);
+                        if (magnitude > high) high = magnitude;
+                        if (magnitude < low) low = magnitude;
+                        if (complex && magnitude > 0) output.phase[index] = Math.atan2(im, re);
+                    }
+                    if (high > output.peak) output.peak = high;
+                    if (low < output.minMagnitude) output.minMagnitude = low;
+                    if (blockWidth) {
+                        const index = row * blocksPerRow + block;
+                        if (low < output.blockMin[index]) output.blockMin[index] = low;
+                        if (high > output.blockMax[index]) output.blockMax[index] = high;
+                    }
+                }
+                return size;
+            }
+
+            function fillFourierRow(run, centerBin) {
+                const { size, signalRe, signalIm, rowRe, rowIm } = run;
+                const outSize = rowRe.length, complex = profile.complex;
                 const { first, last, weights } = filterWeights(run, basis, profile, centerBin);
                 const mask = outSize - 1, endBin = Math.min(last, size / 2 - 1);
                 // Sparse analytic filters can place their bins directly in FFT order,
@@ -439,40 +679,6 @@
                 // A positive-frequency prefix leaves only the first input in each
                 // initial bit-reversed group. Its early butterflies simply repeat it.
                 fft(rowRe, rowIm, reordered || run.inversePlan, run.stages, repeat);
-                const width = blockWidth || columns, gain = 1 / size;
-                const firstInterior = (offset + radius) / foldHop, lastInterior = (offset + end - start - 1 - radius) / foldHop;
-                for (let column = from; column < until;) {
-                    const block = Math.floor(column / width), limit = Math.min(until, (block + 1) * width);
-                    let low = Infinity, high = -Infinity;
-                    for (; column < limit; column++) {
-                        const i = run.centers[column - run.from], index = row * columns + column;
-                        const re = rowRe[i], im = -rowIm[i];
-                        // Squaring ordinary sensor values stays in the normal Float64
-                        // range. Use scaled hypot for extreme exponents to retain accuracy.
-                        let modulus = Math.abs(re);
-                        if (complex) {
-                            const square = re * re + im * im;
-                            modulus = square >= 2.2250738585072014e-308 && square < Infinity
-                                ? Math.sqrt(square) : Math.hypot(re, im);
-                        }
-                        const magnitude = modulus * gain;
-                        if (!Number.isFinite(magnitude)) continue;
-                        output.magnitude[index] = magnitude;
-                        if (!complex) output.sign[index] = Math.sign(re);
-                        output.reference[index] = Number(i < firstInterior || i > lastInterior);
-                        if (magnitude > high) high = magnitude;
-                        if (magnitude < low) low = magnitude;
-                        if (complex && magnitude > 0) output.phase[index] = Math.atan2(im, re);
-                    }
-                    if (high > output.peak) output.peak = high;
-                    if (low < output.minMagnitude) output.minMagnitude = low;
-                    if (blockWidth) {
-                        const index = row * blocksPerRow + block;
-                        if (low < output.blockMin[index]) output.blockMin[index] = low;
-                        if (high > output.blockMax[index]) output.blockMax[index] = high;
-                    }
-                }
-                return size;
             }
             return {
                 // The dense GPU inverse shares the CPU window, padding, input FFT
@@ -496,13 +702,14 @@
             };
         }
         return { createWaveletProcessor, waveletContextSamples, maxWaveletWindowPoints: maxWindowPoints,
-            waveletResolutionGrid, waveletColumnSample, waveletMaxFrequencyRows, waveletTimeStrides, maxWaveletGridBytes,
+            waveletResolutionGrid, waveletColumnSample, waveletMaxFrequencyRows, waveletTimeStrides,
+            maxWaveletGridBytes, maxWaveletTemporaryFftSize,
             waveletSupportsPhase: basis => bases[basis]?.complex === true };
     }
 
-    const api = { ...createWaveletFactory(fftInPlace, nextPow2, createAdditionalWaveletFamilies),
+    const api = { ...createWaveletFactory(fftInPlace, nextPow2, createAdditionalWaveletFamilies, maxPoints),
         createWaveletSource: () => '(' + createWaveletFactory.toString() + ')(fftInPlace, nextPow2, ' +
-            createAdditionalWaveletFamilies.toString() + ').createWaveletProcessor' };
+            createAdditionalWaveletFamilies.toString() + ', ' + maxPoints + ').createWaveletProcessor' };
     Object.assign(S, api);
     if (typeof module !== 'undefined') module.exports = api;
 })(globalThis);

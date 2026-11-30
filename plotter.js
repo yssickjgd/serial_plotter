@@ -717,15 +717,20 @@ class Plotter {
         this._markViewDirty();
     }
 
-    setPlotWindowPoints(size) {
-        if (!Number.isSafeInteger(size) || size < plotterLimits.minPoints ||
-            size > Math.min(this.maxPoints, plotterLimits.maxPlotWindowPoints))
-            throw new RangeError(`波形监视台内采样点数需为 ${plotterLimits.minPoints}–${Math.min(
-                this.maxPoints, plotterLimits.maxPlotWindowPoints)}`);
+    setPlotWindowPoints(size, { preserveViewport = false } = {}) {
+        if (!Number.isSafeInteger(size) || size < plotterLimits.minPoints || size > this.maxPoints)
+            throw new RangeError(`绘图窗口需为 ${plotterLimits.minPoints}–${this.maxPoints} 个采样点`);
         if (size === this.plotWindowPoints) return;
+        const time = this.vp.time, previousSize = this.plotWindowPoints;
+        this.plotWindowPoints = size;
+        if (preserveViewport && (!time.autoFollow || time.followLag || time.followTime || time.displayCount !== previousSize)) {
+            time.displayCount = Math.min(time.displayCount, size);
+            this._markViewDirty();
+            if (this.displayMode === 'time') this._updateScrollbar();
+            return;
+        }
         this._clearTimeZoomAnchor();
         this._timeCenterOrder = null;
-        this.plotWindowPoints = size;
         this.vp.time.displayCount = size;
         this.vp.time.scrollOffset = Math.max(0, this.frames.length - size);
         this.vp.time.autoFollow = true;

@@ -5,8 +5,13 @@ const PROJECT_LIMITS = Object.freeze({
     minPoints: 2,
     maxPoints: 3600000,
     maxPlotWindowPoints: 65536,
+    referenceSampleRate: 1000,
+    microphoneSampleRate: 48000,
     defaultMaxRawFrameBytes: 1024,
     maxCaptureMemoryMiB: 8192,
+    defaultSourceSidebarWidth: 260,
+    minSourceSidebarWidth: 220,
+    maxSourceSidebarWidth: 560,
     defaultChannelColors: Object.freeze(['#ff0000', '#00ff00', '#00ffff']),
     minPort: 1,
     maxPort: 65535

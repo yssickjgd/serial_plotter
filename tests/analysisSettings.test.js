@@ -80,8 +80,13 @@ test('wavelet resolution sliders preview without computing, follow the analysed 
     assert.equal(f.app.widgets.widgets.get(other.id).settings.frequencyRows, 0);
     assert.equal(f.app.widgets.widgets.get(other.id).settings.timeColumns, 0);
     assert.equal(normalize('wavelet', { timeStride: 3 }).timeStride, 3);
-    for (const invalid of [{ timeStride: 1.5 }, { timeStride: -1 }, { timeStride: 32769 }, { timeColumns: 65537 },
-        { timeColumns: -1 }, { timeColumns: 0.5 }, { frequencyRows: 1 }, { frequencyRows: 32770 }])
+    const { maxPoints } = f.S.Limits;
+    const longWindow = normalize('wavelet', { timeColumns: 240000, frequencyRows: 65537 });
+    assert.equal(longWindow.timeColumns, 240000);
+    assert.equal(longWindow.frequencyRows, 65537);
+    for (const invalid of [{ timeStride: 1.5 }, { timeStride: -1 }, { timeStride: f.S.waveletTimeStrides(maxPoints)[0] + 1 },
+        { timeColumns: maxPoints + 1 }, { timeColumns: -1 }, { timeColumns: 0.5 }, { frequencyRows: 1 },
+        { frequencyRows: f.S.waveletMaxFrequencyRows(maxPoints) + 1 }])
         assert.throws(() => normalize('wavelet', invalid));
 });
 

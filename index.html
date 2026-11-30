@@ -59,6 +59,7 @@
                                 <label for="sidebar-timebase-mode">时间基准</label>
                                 <select id="sidebar-timebase-mode">
                                     <option value="receive">电脑接收时间</option>
+                                    <option value="audio" hidden>麦克风样本序号</option>
                                     <option value="fixed">按设定帧率推算时间</option>
                                 </select>
                             </div>
@@ -463,10 +464,11 @@
                         <div class="control-group">
                             <div class="section-title">采样与响应</div>
                             <div class="input-group" id="plot-window-control">
-                                <label id="plot-window-label" for="plot-window-points">采样点数 <span class="scope-badge">全局共用</span></label>
-                                <input type="number" step="1" min="2" max="65536" id="plot-window-points" value="5000" />
+                                <label id="plot-window-label" for="plot-window-points">采样窗口时长（s） <span class="scope-badge">全局共用</span></label>
+                                <input type="number" step="any" id="plot-window-points" value="5" aria-describedby="plot-window-status" />
                             </div>
-                            <p id="plot-workspace-sampling-hint" class="hint-text" hidden>全局通道按同步采样频率确定窗口时长、运算波形和频谱。映射的原始曲线按各来源时基绘制。</p>
+                            <p id="plot-window-status" class="hint-text"></p>
+                            <p id="plot-workspace-sampling-hint" class="hint-text" hidden>全局通道按同步采样频率将窗口时长换算为点数。映射的原始曲线按各来源时基绘制。</p>
                             <p id="plot-recovered-markers-hint" class="hint-text" hidden>空心圆表示用欠采样恢复策略补出的点。</p>
                             <div id="wrap-response-options" class="sidebar-stack" hidden>
                                 <div class="input-group"><label for="plot-response-sample-rate">响应采样率（Hz，0 表示未设置）</label><input id="plot-response-sample-rate" type="number" min="0" step="any" value="1000" /></div>
@@ -820,7 +822,7 @@
         <div id="dialog-task-slot" class="task-progress-slot"></div>
         <div id="serial-manager-panel" class="serial-manager-panel">
             <div id="serial-manager-workspace" class="serial-manager-workspace">
-                <aside class="serial-source-sidebar">
+                <aside id="serial-source-sidebar" class="serial-source-sidebar">
                     <h3 class="sidebar-section-header config-pane-heading">通讯来源</h3>
                     <nav id="serial-source-nav" aria-label="通讯来源"></nav>
                     <div class="serial-source-footer">
@@ -828,6 +830,8 @@
                         <p id="serial-source-add-status" class="hint-text is-error" role="status" hidden></p>
                     </div>
                 </aside>
+                <div id="serial-source-resizer" class="serial-source-resizer" role="separator" tabindex="0"
+                    aria-label="调整通讯来源栏宽" aria-controls="serial-source-sidebar" aria-orientation="vertical"></div>
                 <div id="config-serial" class="serial-source-details">
         <div id="connection-engine-panel">
             <div id="connection-engine-content">
@@ -852,6 +856,7 @@
                                             <option value="tcp-client">Bridge-TCP 客户端</option>
                                             <option value="tcp-server">Bridge-TCP 服务端</option>
                                             <option value="udp">Bridge-UDP</option>
+                                            <option value="microphone">设备麦克风</option>
                                         </select>
                                     </div>
                                     <div id="serial-config-name-wrap" class="input-group">
@@ -861,6 +866,15 @@
                                 </div>
                                 <p id="serial-config-status" class="hint-text" role="status">正在检测 Bridge…</p>
                                 <p id="serial-config-locked" class="hint-text" hidden>断开该来源后可修改模式和连接参数。</p>
+                                <div id="microphone-parameters" class="sidebar-stack" hidden>
+                                    <div class="input-group">
+                                        <label for="microphone-device">麦克风设备</label>
+                                        <select id="microphone-device"><option value="">系统默认麦克风</option></select>
+                                    </div>
+                                    <button id="microphone-devices-refresh" class="btn btn-secondary" type="button">授权并刷新设备</button>
+                                    <p id="microphone-device-status" class="hint-text" role="status">可添加多个来源，并为每个来源选择不同的麦克风。</p>
+                                    <p id="microphone-format" class="hint-text" hidden></p>
+                                </div>
                                 <div id="serial-config-parameters">
                                     <div class="serial-config-fields">
                                         <div class="input-group">
@@ -918,6 +932,7 @@
                                         <label for="channel-timebase-mode">时间基准</label>
                                         <select id="channel-timebase-mode">
                                             <option value="receive">电脑接收时间</option>
+                                            <option value="audio" hidden>麦克风样本序号</option>
                                             <option value="fixed">按设定帧率推算时间</option>
                                         </select>
                                     </div>
@@ -963,12 +978,14 @@
                                     <p id="channel-alignment-status" class="hint-text is-error" role="status" hidden></p>
                                 </section>
                             </div>
-                            <p class="hint-text">完成端口绑定后自动连接该来源。</p>
+                            <p id="serial-port-help" class="hint-text">完成端口绑定后自动连接该来源。</p>
                         </div>
                     </div>
                     <div id="engine-parsing" class="tab-content active">
                         <h3 id="engine-parsing-heading" class="engine-pane-heading" tabindex="-1">帧解析</h3>
                         <div class="engine-pane-body">
+                            <p id="engine-audio-hint" class="hint-text" hidden>麦克风直接提供 Float32 PCM。声道按顺序进入 CH00001、CH00002 等通道，时域按样本序号计时，频谱按实际采样率换算 Hz。</p>
+                            <div id="engine-byte-parsing">
                             <div class="control-group"><div class="section-title">解析方式 <span class="scope-badge">全局共用</span></div><div class="input-group"><label for="engine-mode">数据引擎</label><select id="engine-mode"><option value="Raw_Data" selected>原生数据 · Raw_Data</option><option value="Data_Array">数组 · Data_Array</option><option value="Self_Defined_Frame">自定义帧 · Self_Defined_Frame</option></select></div><span class="hint-text">草稿未应用时，继续使用当前规则采集。规则作用于使用该来源的控件。</span></div>
                             <div class="control-group" id="engine-residual-timeout-settings"><div class="section-title">解析残帧超时 <span class="scope-badge">全局共用</span></div><div class="input-group"><label for="engine-idle-timeout">解析残帧超时（ms）</label><input id="engine-idle-timeout" type="number" min="0" max="2147483647" step="any" value="50" aria-describedby="engine-idle-hint" /></div><span id="engine-idle-hint" class="hint-text">完整帧立即解析，残帧超时后重新同步。0 关闭。两项计时都开启时，建议与「原始记录空闲间隔」设为相同值。</span></div>
                             <div id="engine-array-settings"><div id="shared-numeric-settings" class="numeric-frame-settings">
@@ -1044,12 +1061,13 @@
                                 <label class="chk-label"><input type="checkbox" id="rebuild-history" checked />解析规则或时间基准变更时重建</label>
                                 <span class="hint-text">未勾选时，解析规则变更从当前接收位置开始记录。切换时间基准时，已收帧保留原来的时间位置。</span>
                             </div>
+                            </div>
                         </div>
                     </div>
                     <div id="engine-raw-records" class="tab-content" hidden>
                         <h3 id="engine-raw-records-heading" class="engine-pane-heading" tabindex="-1">原始记录</h3>
                         <div class="engine-pane-body">
-                            <div class="control-group">
+                            <div class="control-group" id="engine-raw-idle-settings">
                                 <div class="section-title">原始记录空闲间隔 <span class="scope-badge">全局共用</span></div>
                                 <div class="input-group"><label for="engine-raw-idle-timeout">空闲间隔（ms） · <span id="engine-raw-mode">原生数据</span></label><input id="engine-raw-idle-timeout" type="number" min="0" max="2147483647" step="any" value="50" aria-describedby="engine-raw-idle-hint" /></div>
                                 <span id="engine-raw-idle-hint" class="hint-text">各模式分别保存，0 关闭计时。点击“应用设置”生效。数组和自定义帧模式下，两项计时都开启时建议与「解析残帧超时」设为相同值。此间隔较短时，原始记录可能在残帧超时前收尾。</span>
@@ -1148,6 +1166,7 @@
     <script src="historyWorkers.js"></script>
     <script src="textHistory.js"></script>
     <script src="serialEngine.js"></script>
+    <script src="microphoneEngine.js"></script>
     <script src="bridgeSerialEngine.js"></script>
     <script src="serialSourceView.js"></script>
     <script src="netEngine.js"></script>

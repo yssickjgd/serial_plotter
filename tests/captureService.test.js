@@ -12,6 +12,16 @@ function service(options = {}) {
 }
 const bytes = source => Array.from({ length: source.frames.length }, (_, i) => [...source.frames.rawBytesAt(i)]);
 
+test('a receive batch publishes one complete update per changed source after all frames are retained', t => {
+    const notices = [];
+    const s = service({ onChange: (source, options) => notices.push([source, source.frames.length, options]) });
+    t.after(() => s.dispose());
+    s.receive(Uint8Array.of(11, 12, 13, 14, 15));
+    assert.deepEqual(notices.filter(([source]) => source === s.numericSource)
+        .map(([, count, options]) => [count, options]), [[5, undefined]]);
+    assert.deepEqual(s.numericSource.frames.channelSlice(0), [11, 12, 13, 14, 15]);
+});
+
 test('a byte budget evicts oldest data across sources and keeps receiving with aligned raw samples', t => {
     const limit = 4 * 1048576, notices = [];
     const s = service({ capacity: 100000, memoryLimitBytes: limit, maxRawFrameBytes: 96,

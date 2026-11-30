@@ -150,6 +150,39 @@ class FrameBuffer {
         this.version++;
     }
 
+    /** Append planar PCM without allocating one sample object per audio frame. */
+    appendAudio(channels, timestamp, stepMs, order) {
+        if (channels.length > this.channelCount || !channels[0]?.length)
+            throw new RangeError('麦克风声道数与样本块不匹配');
+        this.setRawMode(false);
+        if (this.length && timestamp < this.timestampAt(this.length - 1)) this.timestampsMonotonic = false;
+        const count = channels[0].length;
+        const excess = Math.max(0, this.length + count - this.capacity);
+        const start = (this.head + this.length) % this.storageCapacity;
+        for (let i = Math.max(0, count - this.capacity); i < count;) {
+            const slot = (start + i) % this.storageCapacity;
+            const index = Math.floor(slot / this.chunkSize), offset = slot % this.chunkSize;
+            const size = Math.min(count - i, this.chunkSize - offset, this.storageCapacity - slot);
+            for (let c = 0; c < channels.length; c++) {
+                const chunks = this.values[c] ??= [];
+                const values = chunks[index] ??= new Float64Array(this.chunkSize).fill(NaN);
+                values.set(channels[c].subarray(i, i + size), offset);
+            }
+            for (let c = channels.length; c < this.values.length; c++)
+                this.values[c]?.[index]?.fill(NaN, offset, offset + size);
+            const chunk = this._frameChunk(index, 0);
+            for (let j = 0; j < size; j++) {
+                chunk.timestamps[offset + j] = timestamp + (i + j) * stepMs;
+                chunk.orders[offset + j] = order + i + j;
+            }
+            i += size;
+        }
+        this.head = (this.head + excess) % this.storageCapacity;
+        this.length = Math.min(this.capacity, this.length + count);
+        this.appendedFrames += count;
+        this.version++;
+    }
+
     /** Mode changes require an empty window; channelCount remains numeric-format metadata. */
     setRawMode(rawMode) {
         const next = rawMode === true;

@@ -118,6 +118,14 @@ class CaptureService {
         try { callback(...args); } catch { /* View callbacks cannot break acquisition. */ }
     }
 
+    notifySourceChange(source, options) {
+        if (!this.batchChanges) {
+            this._safeNotify(this.onChange, source, options);
+            return;
+        }
+        if (!options?.pendingRaw || !this.batchChanges.has(source)) this.batchChanges.set(source, options);
+    }
+
     _error(source, error) {
         error.reason ??= error.type ?? error.message ?? 'error';
         error.kind ??= 'error';
@@ -135,7 +143,7 @@ class CaptureService {
             this._error(source, { type, time, bytes, ...metadata, kind: 'error' });
         parser.onCallbackError = error => this._error(source, error);
         const changed = () => {
-            this._safeNotify(this.onChange, source);
+            this.notifySourceChange(source);
             if (!this.receiving) { this._prune(); this.memory?.check(); }
         };
         if (source.kind === 'numeric') parser.onFrameParsed = (values, time, bytes, timestamp, metadata) => {
@@ -152,6 +160,25 @@ class CaptureService {
             source.frames.appendRaw(bytes, time, metadata.order, timestamp, metadata);
             changed();
         };
+    }
+
+    receiveAudio(channels, timestamp, sampleRate) {
+        const source = this.dataEngine?.pcmSource, count = channels[0]?.length;
+        if (this.disposed || this.paused || !source || !count) return;
+        const frames = source.frames, bytes = count * channels.length * Float32Array.BYTES_PER_ELEMENT;
+        if (!this.memory.enforce(frames.estimateAppendMemory(count, 0, 0, channels.length))) {
+            this.memory.blockedReason = '预算无法容纳麦克风样本块，已安全暂停';
+            this.pause(true);
+            this._safeNotify(this.onMemoryPressure, { ...this.memoryUsage(), blocked: true });
+            return;
+        }
+        source.sampleRate.rate = sampleRate;
+        frames.rawSignalCount = channels.length;
+        frames.appendAudio(channels, timestamp, 1000 / sampleRate, this.nextOrder);
+        this.nextOrder += count;
+        this.stats.rxBytes += bytes;
+        source.parser.frameCount += count;
+        this._safeNotify(this.onChange, source);
     }
 
     receive(bytes, metadata = {}) {
@@ -183,6 +210,7 @@ class CaptureService {
         const stamp = this.history.append(bytes, { timestamp: metadata.timestamp ?? this.wallNow(),
             arrival: metadata.arrival ?? this.now(), order: this.nextOrder++ });
         this.receiving = true;
+        const changes = this.batchChanges = new Map();
         try {
             for (const source of this.sources) {
                 if (source.rebuilding || this.dataEngine && !this.dataEngine.shouldFeed(source)) continue;
@@ -190,7 +218,7 @@ class CaptureService {
                     source.parser.appendData(bytes, stamp);
                     source.sampleRate?.observe(source.parser.frameCount, stamp.arrival);
                     if (source.refs && source.kind === 'raw' && source.parser.boundary === 'idle' && source.parser.length)
-                        this._safeNotify(this.onChange, source, { pendingRaw: true });
+                        this.notifySourceChange(source, { pendingRaw: true });
                 }
                 catch (error) { this._error(source, error); }
             }
@@ -202,7 +230,11 @@ class CaptureService {
                     this._publishStats(entry);
                 }
             }
-        } finally { this.receiving = false; }
+        } finally {
+            this.receiving = false;
+            this.batchChanges = null;
+            for (const [source, options] of changes) this._safeNotify(this.onChange, source, options);
+        }
         this._prune();
     }
 

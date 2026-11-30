@@ -2,6 +2,89 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { bootApplication } = require('./helpers/widgetAppHarness');
 
+test('shared window seconds follow each source clock and can exceed 65536 retained samples', async t => {
+    const f = bootApplication({ version: 3, global: { maxPoints: '300000', plotWindowSeconds: '2.5' },
+        widgets: [], dataEngine: { mode: 'Data_Array' },
+        workspaceChannels: { timebases: { primary: { mode: 'fixed', sampleRate: 800 } } } });
+    t.after(() => f.app.dispose());
+    const fixed = f.app.widgets.create({ type: 'wave' });
+    assert.equal(fixed.view.plotWindowPoints, 2000);
+    f.click('serial-manager-open'); f.click('serial-source-add');
+    f.change('conn-type', 'microphone');
+    f.click('serial-manager-close');
+    const mic = f.app.serialSources.get('serial-2').capture;
+    mic.receiveAudio([new Float32Array(1024)], Date.now(), 48000);
+    const audio = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'serial-2' } });
+    assert.equal(audio.view.plotWindowPoints, 120000);
+    const wavelet = f.app.widgets.create({ type: 'wavelet', settings: { connectionSource: 'serial-2' } });
+    assert.equal(wavelet.view.windowPoints, 120000);
+    f.app.widgets.activate(audio.id);
+    assert.equal(f.get('plot-window-points').value, '2.5');
+    f.change('plot-window-points', '8');
+    assert.equal(audio.view.plotWindowPoints, 300000);
+    assert.equal(fixed.view.plotWindowPoints, 6400);
+    assert.equal(f.app.getConfig().global.plotWindowSeconds, '8');
+    assert.equal(f.app.getConfig().global.maxPoints, '300000');
+    assert.match(f.get('plot-window-status').textContent, /6\.25 s/);
+    const restored = bootApplication(f.app.getConfig());
+    t.after(() => restored.app.dispose());
+    assert.equal(restored.app.widgets.widgets.get(audio.id).view.plotWindowPoints, 300000);
+    assert.equal(restored.app.getConfig().global.plotWindowSeconds, '8');
+});
+
+test('a receive-clock waveform updates its window when parser observations establish a rate', async t => {
+    const f = bootApplication({ version: 3, global: { plotWindowSeconds: '3',
+        dataType: 'uint8', enableHeader: false, enableFooter: false }, widgets: [], dataEngine: { mode: 'Data_Array' } });
+    t.after(() => f.app.dispose());
+    const widget = f.app.widgets.create({ type: 'wave' });
+    assert.equal(widget.view.plotWindowPoints, 3000);
+    widget.view.vp.time.displayCount = 200;
+    for (let i = 0; i < 6; i++) {
+        f.app.service.receive(new Uint8Array(100));
+        await f.tick(500);
+    }
+    assert.equal(widget.source.sampleRate.rate, 200);
+    assert.equal(widget.view.plotWindowPoints, 600);
+    assert.equal(widget.view.vp.time.displayCount, 200);
+    assert.match(f.get('plot-window-status').textContent, /估算.*200/);
+});
+
+test('workspace wave and analysis windows use the synchronization grid rate', t => {
+    const f = bootApplication({ version: 3, global: { plotWindowSeconds: '2.5' },
+        widgets: [], dataEngine: { mode: 'Data_Array' }, workspaceChannels: { sampleRate: 1200 } });
+    t.after(() => f.app.dispose());
+    f.click('workspace-channel-auto-map');
+    const wave = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    const xy = f.app.widgets.create({ type: 'xy', settings: { connectionSource: 'workspace' } });
+    assert.equal(wave.view.plotWindowPoints, 3000);
+    assert.equal(xy.view.windowPoints, 3000);
+    f.change('xy-window', '4');
+    assert.equal(wave.view.plotWindowPoints, 4800);
+    assert.equal(xy.view.windowPoints, 4800);
+    assert.equal(f.app.getConfig().global.plotWindowSeconds, '4');
+});
+
+test('an individual protocol message times its window from its own successful frames', async t => {
+    const protocol = { id: 'window-clock', endian: 'little', framing: { header: [170], fixedLength: 4 },
+        command: { offset: 1, type: 'uint8' }, payloadOffset: 2,
+        messages: [
+            { id: 'slow', name: 'Slow', command: 1, fields: [{ name: 'temperature', type: 'int16' }] },
+            { id: 'fast', name: 'Fast', command: 2, fields: [{ name: 'reading', type: 'int16' }] }
+        ] };
+    const f = bootApplication({ version: 3, global: { plotWindowSeconds: '2' }, widgets: [],
+        dataEngine: { mode: 'Self_Defined_Frame', protocols: [protocol], protocolId: protocol.id,
+            mappings: [{ protocolId: protocol.id, messageId: 'slow', path: 'temperature', channel: 0 }] } });
+    t.after(() => f.app.dispose());
+    const wave = f.app.widgets.create({ type: 'wave', settings: { engineSource: 'message:slow' } });
+    assert.equal(wave.view.plotWindowPoints, 2000);
+    for (let batch = 0; batch < 6; batch++) {
+        f.app.service.receive(Uint8Array.of(170, 1, 0, 0, 170, 2, 0, 0, 170, 2, 0, 0));
+        await f.tick(500);
+    }
+    assert.equal(wave.source.sampleRate?.rate, 2);
+    assert.equal(wave.view.plotWindowPoints, 4);
+});
+
 test('time zoom freeze is per widget and visible only in sampled time mode', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const first = f.app.widgets.create({ type: 'wave' });
@@ -87,9 +170,9 @@ test('phase unit changes convert manual bounds and both live and inactive respon
 test('response time count stays independent through object switches capacity changes and reload', t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const wave = f.app.widgets.create({ type: 'wave' });
-    assert.equal(f.get('plot-window-points').value, '5000');
+    assert.equal(f.get('plot-window-points').value, '5');
     f.app.widgets.addChannel('constant');
-    f.change('plot-window-points', '128');
+    f.change('plot-window-points', '0.128');
     f.change('plot-content', 'response');
     assert.equal(f.get('plot-window-control').hidden, false);
     assert.equal(f.get('plot-window-points').value, '20');
@@ -99,7 +182,7 @@ test('response time count stays independent through object switches capacity cha
     f.change('plot-window-points', '64');
     f.change('plot-content', 'samples');
     assert.equal(wave.view.plotWindowPoints, 128);
-    assert.equal(f.get('plot-window-points').value, '128');
+    assert.equal(f.get('plot-window-points').value, '0.128');
     f.change('plot-content', 'response');
     f.change('max-points', '32');
     assert.equal(wave.responseFrames.length, 64);
@@ -108,7 +191,7 @@ test('response time count stays independent through object switches capacity cha
     assert.equal(Object.hasOwn(wave.settings, 'plotResponsePoints'), false);
     const restored = bootApplication(f.app.getConfig()); t.after(() => restored.app.dispose());
     const saved = restored.app.widgets.widgets.get(wave.id);
-    assert.equal(restored.app.getConfig().global.plotWindowPoints, '32');
+    assert.equal(restored.app.getConfig().global.plotWindowSeconds, '0.128');
     assert.equal(Object.hasOwn(saved.settings, 'plotWindowPoints'), false);
     assert.equal(saved.responseFrames.length, 64);
     assert.equal(saved.settings.plotResponseTimePoints, '64');
@@ -122,7 +205,7 @@ test('switching response spectral modes or changing their grid preserves the ind
     wave.view.vp.time.displayCount = 32;
     f.change('plot-view-mode', 'frequency');
     assert.equal(wave.view.vp.time.displayCount, 32);
-    f.change('plot-window-points', '64');
+    f.change('plot-window-points', '0.064');
     assert.equal(wave.responseFrames.gridSize, 64);
     assert.equal(wave.view.vp.time.displayCount, 32);
     f.change('plot-view-mode', 'time');
@@ -130,19 +213,19 @@ test('switching response spectral modes or changing their grid preserves the ind
     assert.equal(wave.view.vp.time.displayCount, 32);
 });
 
-test('sampled and response spectra share global count while response time remains per widget', t => {
+test('sampled and response spectra share duration while response time remains per widget', t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const first = f.app.widgets.create({ type: 'wave' });
     f.app.widgets.addChannel('constant');
     const second = f.app.widgets.create({ type: 'wave', settings: { plotContent: 'response', plotViewMode: 'frequency' } });
-    f.change('plot-window-points', '128');
+    f.change('plot-window-points', '0.128');
     assert.equal(first.view.plotWindowPoints, 128);
     assert.equal(second.view.plotWindowPoints, 20);
     assert.equal(second.responseFrames.gridSize, 128);
     assert.equal(second.responseFrames.count, 20);
     f.app.widgets.activate(first.id);
-    assert.equal(f.get('plot-window-points').value, '128');
-    f.change('plot-window-points', '64');
+    assert.equal(f.get('plot-window-points').value, '0.128');
+    f.change('plot-window-points', '0.064');
     assert.equal(second.responseFrames.gridSize, 64);
     const third = f.app.widgets.create({ type: 'wave' });
     assert.equal(third.view.plotWindowPoints, 64);
@@ -150,7 +233,7 @@ test('sampled and response spectra share global count while response time remain
     for (const widget of [first, third]) assert.equal(widget.view.plotWindowPoints, 32);
     assert.equal(second.responseFrames.gridSize, 32);
     const config = f.app.getConfig();
-    assert.equal(config.global.plotWindowPoints, '32');
+    assert.equal(config.global.plotWindowSeconds, '0.064');
     assert.ok(config.widgets.every(widget => !Object.hasOwn(widget.settings, 'plotWindowPoints')));
     const restored = bootApplication(config); t.after(() => restored.app.dispose());
     for (const widget of restored.app.widgets.widgets.values())
@@ -158,14 +241,14 @@ test('sampled and response spectra share global count while response time remain
     restored.app.widgets.activate(second.id);
     restored.change('plot-view-mode', 'time');
     restored.change('plot-window-points', '256');
-    assert.equal(restored.app.getConfig().global.plotWindowPoints, '32');
+    assert.equal(restored.app.getConfig().global.plotWindowSeconds, '0.064');
     assert.equal(restored.app.widgets.widgets.get(second.id).responseFrames.count, 256);
     restored.change('plot-view-mode', 'phase');
-    assert.equal(restored.get('plot-window-points').value, '32');
+    assert.equal(restored.get('plot-window-points').value, '0.064');
     assert.equal(restored.app.widgets.widgets.get(second.id).responseFrames.frequencyForChannel(1).fftSize, 32);
 });
 
-test('raising the shared plot count expands all source capacities and survives switching and reload', t => {
+test('raising the shared duration retains explicit capacity and takes effect when capacity grows', t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     f.change('max-points', '1000');
     const first = f.app.widgets.create({ type: 'wave' });
@@ -175,29 +258,32 @@ test('raising the shared plot count expands all source capacities and survives s
     f.app.service.endStream();
     const retained = raw.source.frames.length;
     assert.equal(f.app.service.capacity, 1000);
-    assert.equal(f.get('plot-window-points').max, '65536');
-    f.change('plot-window-points', '5000');
+    assert.equal(f.get('plot-window-points').max, '');
+    f.change('plot-window-points', '5.5');
+    assert.equal(first.view.plotWindowPoints, 1000);
+    assert.equal(f.app.service.capacity, 1000);
+    f.change('max-points', '6000');
     const config = f.app.getConfig();
-    assert.equal(config.global.maxPoints, '5000');
-    assert.equal(config.global.plotWindowPoints, '5000');
-    assert.equal(f.get('max-points').value, '5000');
-    assert.equal(f.app.service.capacity, 5000);
-    for (const source of f.app.service.sources) assert.equal(source.frames.capacity, 5000);
-    assert.equal(f.app.service.txFrames.capacity, 5000);
+    assert.equal(config.global.maxPoints, '6000');
+    assert.equal(config.global.plotWindowSeconds, '5.5');
+    assert.equal(f.get('max-points').value, '6000');
+    assert.equal(f.app.service.capacity, 6000);
+    for (const source of f.app.service.sources) assert.equal(source.frames.capacity, 6000);
+    assert.equal(f.app.service.txFrames.capacity, 6000);
     assert.equal(raw.source.frames.length, retained);
-    assert.equal(first.view.plotWindowPoints, 5000);
-    assert.equal(response.responseFrames.gridSize, 5000);
+    assert.equal(first.view.plotWindowPoints, 5500);
+    assert.equal(response.responseFrames.gridSize, 5500);
     assert.equal(response.responseFrames.count, 20);
     f.app.widgets.activate(first.id);
-    assert.equal(f.get('plot-window-points').value, '5000');
+    assert.equal(f.get('plot-window-points').value, '5.5');
     const restored = bootApplication(config); t.after(() => restored.app.dispose());
     restored.app.widgets.activate(first.id);
-    assert.equal(restored.get('plot-window-points').value, '5000');
-    assert.equal(restored.get('max-points').value, '5000');
-    assert.equal(restored.app.service.capacity, 5000);
-    f.change('plot-window-points', '128');
-    assert.equal(f.app.service.capacity, 5000);
-    assert.equal(f.get('max-points').value, '5000');
+    assert.equal(restored.get('plot-window-points').value, '5.5');
+    assert.equal(restored.get('max-points').value, '6000');
+    assert.equal(restored.app.service.capacity, 6000);
+    f.change('plot-window-points', '0.128');
+    assert.equal(f.app.service.capacity, 6000);
+    assert.equal(f.get('max-points').value, '6000');
 });
 
 test('independent response time counts and invalid shared counts never expand capture storage', t => {
@@ -208,12 +294,12 @@ test('independent response time counts and invalid shared counts never expand ca
     assert.equal(response.settings.plotResponseTimePoints, '5000');
     assert.equal(f.app.service.capacity, 1000);
     assert.equal(f.get('max-points').value, '1000');
-    assert.equal(f.app.getConfig().global.plotWindowPoints, '1000');
+    assert.equal(f.app.getConfig().global.plotWindowSeconds, '5');
     f.change('plot-view-mode', 'phase');
-    for (const invalid of ['65537', '5000.5', 'not a count', '1']) {
-        assert.throws(() => f.app.widgets.setPlotWindowPoints(invalid), /整数/);
+    for (const invalid of ['Infinity', '-1', 'not a duration', '0']) {
+        assert.throws(() => f.app.widgets.setPlotWindowSeconds(invalid), /时长/);
         assert.equal(f.app.service.capacity, 1000);
-        assert.equal(f.app.getConfig().global.plotWindowPoints, '1000');
+        assert.equal(f.app.getConfig().global.plotWindowSeconds, '5');
         assert.equal(f.get('max-points').value, '1000');
     }
 });

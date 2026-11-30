@@ -17,6 +17,13 @@ function parsePort(value) {
     return parseIntInRange(value, validationLimits.minPort, validationLimits.maxPort, '端口');
 }
 
+function parsePlotWindowSeconds(value) {
+    const seconds = Number(value);
+    if (!['number', 'string'].includes(typeof value) || !Number.isFinite(seconds) || seconds <= 0)
+        throw new RangeError('采样窗口时长须为大于 0 的有限数值（秒）');
+    return seconds;
+}
+
 function validHex(value) {
     try { return validationByteUtils.hexToBytes(value || '').length > 0; }
     catch (_) { return false; }
@@ -60,7 +67,7 @@ function validateConfig(config) {
     if (config.monitorDisplay !== undefined)
         validationMonitorDisplay.normalizeDisplayOptions(config.monitorDisplay);
     const options = {
-        connType: [['serial', 'bridge-serial', 'tcp-client', 'tcp-server', 'udp'], '连接模式'],
+        connType: [['serial', 'bridge-serial', 'tcp-client', 'tcp-server', 'udp', 'microphone'], '连接模式'],
         captureMode: [['number', 'engine', 'hex', 'text'], '采集格式'],
         textEncoding: [['utf-8', 'ascii', 'gbk', 'gb18030', 'big5', 'utf-16le',
             'utf-16be', 'shift_jis', 'windows-1252'], '文本字符集'],
@@ -103,6 +110,7 @@ function validateConfig(config) {
         if (config.maxPoints !== undefined && count > Number(config.maxPoints))
             throw new RangeError('波形监视台内采样点数不能大于最大采样点数');
     }
+    if (config.plotWindowSeconds !== undefined) parsePlotWindowSeconds(config.plotWindowSeconds);
     if (config.plotResponsePoints !== undefined)
         parseIntInRange(config.plotResponsePoints, 2, 65536, '系统响应采样点数');
     if (config.plotResponseSampleRate !== undefined && (String(config.plotResponseSampleRate).trim() === '' ||
@@ -157,7 +165,7 @@ function validateConfig(config) {
 }
 
 if (typeof module !== 'undefined') module.exports = {
-    parseIntInRange, parsePort, validateConfig, yRangeError, normalizeYConfig
+    parseIntInRange, parsePort, parsePlotWindowSeconds, validateConfig, yRangeError, normalizeYConfig
 };
 globalThis.SerialPlotter ??= {};
-Object.assign(globalThis.SerialPlotter, { parseIntInRange, parsePort, validateConfig, yRangeError, normalizeYConfig });
+Object.assign(globalThis.SerialPlotter, { parseIntInRange, parsePort, parsePlotWindowSeconds, validateConfig, yRangeError, normalizeYConfig });

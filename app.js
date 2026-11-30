@@ -216,7 +216,7 @@ async function startSerialPlotterApplication() {
         resolveFrame(origin) {
             const capture = origin.sourceId === 'primary' ? service : connectionSources.get(origin.sourceId)?.capture;
             if (!capture || capture.epoch !== origin.epoch) return null;
-            const engine = capture.dataEngine, source = engine.mode === 'Self_Defined_Frame' ? engine.recordsSource : engine.arraySource;
+            const engine = capture.dataEngine, source = engine.mode === 'Self_Defined_Frame' ? engine.recordsSource : engine.pcmSource ?? engine.arraySource;
             if (!source || source.generation !== origin.generation) return null;
             const frames = source.frames, index = frames.indexAtOrAfterOrder(origin.order);
             return index >= 0 && frames.orderAt(index) === origin.order ? frames.frameAt(index, { copyBytes: false }) : null;
@@ -393,6 +393,7 @@ async function startSerialPlotterApplication() {
     });
     let bridgeStatusTimer = null, bridgeStatusRevision = 0;
     const { isSerialConnectionMode } = S.WidgetConfig;
+    const microphoneHub = new S.MicrophoneHub();
     try { bridgeToken = window.sessionStorage?.getItem(bridgeTokenKey) ?? ''; } catch { /* Storage may be unavailable for file pages. */ }
     const primaryFields = { mode: 'connType', name: 'serialName', baudRate: 'serialBaud', dataBits: 'serialData',
         stopBits: 'serialStop', parity: 'serialParity', host: 'netHost', port: 'netPort', localPort: 'netLocalPort' };
@@ -400,10 +401,13 @@ async function startSerialPlotterApplication() {
         const settings = Object.fromEntries(Object.entries(primaryFields).map(([key, globalKey]) => [key, globals[globalKey]]));
         // Older configurations could keep a separate local port in TCP server mode.
         if (settings.mode === 'tcp-server' && settings.localPort) settings.port = settings.localPort;
-        return { id: 'primary', ...settings };
+        return { id: 'primary', ...settings, ...(settings.mode === 'microphone' && {
+            microphoneDeviceId: globals.microphoneDeviceId, microphoneChannels: Number(globals.microphoneChannels)
+        }) };
     }
     const primarySource = { adapter: createTransport(globals.connType, true), capture: service,
         connected: false, pending: false, error: '', bindingMessage: '', settings: primaryConnectionSettings() };
+    dataEngine.setAudioInput(globals.connType === 'microphone', primarySource.settings.microphoneChannels);
     let connectionBusy = false;
     function primaryConnectionName() { return primarySource.settings.name; }
     function connectionChoices() {
@@ -442,9 +446,13 @@ async function startSerialPlotterApplication() {
     function showTimebaseFields(panel, source = panel.source()) {
         const { timebase, sampling } = panel;
         const mode = timebase?.mode.value ?? workspaceChannels.timebases[source?.settings.id]?.mode;
-        if (timebase) timebase.fixed.hidden = mode !== 'fixed';
+        const audio = source?.settings.mode === 'microphone';
+        if (timebase) {
+            timebase.mode.disabled = audio;
+            timebase.fixed.hidden = audio || mode !== 'fixed';
+        }
         if (sampling) {
-            sampling.fixed.hidden = mode !== 'fixed';
+            sampling.fixed.hidden = audio || mode !== 'fixed';
             sampling.delay.disabled = sampling.batches.disabled = sampling.confirmation.disabled = !sampling.resync.checked;
         }
     }
@@ -483,7 +491,7 @@ async function startSerialPlotterApplication() {
         if (timebase && changed.timebase) {
             timebase.offset.disabled = !source || source === primarySource;
             timebase.offset.value = String(source?.settings.timeOffsetMs ?? 0);
-            timebase.mode.value = timing.mode;
+            timebase.mode.value = source?.settings.mode === 'microphone' ? 'audio' : timing.mode;
             timebase.rate.value = String(timing.sampleRate);
         }
         if (sampling && changed.sampling) {
@@ -516,7 +524,8 @@ async function startSerialPlotterApplication() {
         const id = source.settings.id, saved = workspaceChannels.timebases[id];
         const previous = S.normalizeSourceTimebase(saved);
         const { timebase, sampling } = panel;
-        const mode = timebase?.mode.value ?? previous.mode, fixed = mode === 'fixed';
+        const audio = source.settings.mode === 'microphone';
+        const mode = audio ? previous.mode : timebase?.mode.value ?? previous.mode, fixed = !audio && mode === 'fixed';
         const resyncEnabled = fixed && sampling ? sampling.resync.checked : previous.resyncEnabled;
         const resyncActive = fixed && resyncEnabled && sampling;
         const timing = S.normalizeSourceTimebase({ ...previous, mode, resyncEnabled,
@@ -575,9 +584,10 @@ async function startSerialPlotterApplication() {
             }
             updateSourcePlotTimelines(source.capture, previous, timing);
             for (const widget of widgets.widgets.values()) {
-                if (widget.type === 'wave' && widget.capture === source.capture) widgets.applySettings(widget);
+                if (widget.capture === source.capture && ['wave', 'xy', 'histogram', 'wavelet'].includes(widget.type))
+                    widgets.applySettings(widget);
             }
-            if (widgets.active?.type === 'wave' && widgets.active.capture === source.capture) widgets.activate(widgets.active.id);
+            if (widgets.active?.capture === source.capture) widgets.activate(widgets.active.id);
             const dialogDraft = dialogAlignment.drafts.get(id);
             if (dialogDraft) {
                 if (panel.timebase) for (const input of Object.values(dialogAlignment.timebase)) delete dialogDraft[input.id];
@@ -622,17 +632,19 @@ async function startSerialPlotterApplication() {
             renderAlignmentTimebase(panel);
         });
     }
-    function refreshAlignmentSources() {
+    function refreshAlignmentSources(renderPanels = true) {
+        const { order } = connectionView.navigationSettings();
+        const sources = order.map(id => id === 'primary' ? primarySource : connectionSources.get(id));
         for (const { picker } of sidebarPanels) {
             const saved = picker.value;
-            picker.replaceChildren(...allConnections().map(({ settings }) => {
+            picker.replaceChildren(...sources.map(({ settings }) => {
                 const option = document.createElement('option');
                 option.value = settings.id; option.textContent = settings.name;
                 return option;
             }));
             picker.value = connectionSources.has(saved) ? saved : 'primary';
         }
-        for (const panel of alignmentPanels) renderAlignmentTimebase(panel);
+        if (renderPanels) for (const panel of alignmentPanels) renderAlignmentTimebase(panel);
     }
     function refreshConnectionChoices() {
         renderSendConnections(); renderWorkspaceChannels(); renderEngineScope(); refreshAlignmentSources();
@@ -646,10 +658,15 @@ async function startSerialPlotterApplication() {
     }
     const connectionView = new S.SerialSourceView(el('serial-source-list'), {
         dialog: el('serial-config-dialog'),
+        onNavigationChange(change) {
+            if (change === 'order') refreshAlignmentSources(false);
+            saveSoon();
+        },
         onDialogChange(open) {
             watchBridgeStatus(open);
             if (!open) closeBridgeBinding();
             if (open && engineView && connectionView.selectedSource) engineView.setEngine(connectionView.selectedSource.capture.dataEngine);
+            if (open && connectionView.selectedSource?.settings.mode === 'microphone') void refreshMicrophones(false);
             const slot = open ? el('dialog-task-slot') : workspaceTaskSlot;
             if (taskProgress.parentElement !== slot) slot.append(taskProgress);
             syncTaskProgressVisibility();
@@ -686,12 +703,17 @@ async function startSerialPlotterApplication() {
             closeBridgeBinding();
             renderAlignmentTimebase(dialogAlignment, source);
             if (connectionView.dialog.open) engineView?.setEngine(source.capture.dataEngine);
+            if (source.settings.mode === 'microphone') void refreshMicrophones(false);
         }
     });
     function saveConnectionSettings(source, settings) {
         const previous = source.settings;
         if (source === primarySource) {
             for (const [key, globalKey] of Object.entries(primaryFields)) globals[globalKey] = String(settings[key]);
+            if (settings.mode === 'microphone') {
+                globals.microphoneDeviceId = settings.microphoneDeviceId;
+                globals.microphoneChannels = String(settings.microphoneChannels);
+            }
             if (settings.mode === 'tcp-server') globals.netLocalPort = '';
             replaceConnectionSettings(source, primaryConnectionSettings());
         } else {
@@ -701,6 +723,53 @@ async function startSerialPlotterApplication() {
         if (previous.name !== source.settings.name) refreshConnectionChoices();
         syncConnection();
     }
+    let microphoneListRevision = 0;
+    async function refreshMicrophones(authorize) {
+        const source = connectionView.selectedSource;
+        if (!source || source.settings.mode !== 'microphone') return;
+        const revision = ++microphoneListRevision, select = el('microphone-device');
+        const hint = '可添加多个来源，并为每个来源选择不同的麦克风。';
+        const show = devices => {
+            const selected = source.settings.microphoneDeviceId;
+            const add = (value, name) => {
+                const option = document.createElement('option'); option.value = value; option.textContent = name;
+                select.append(option);
+            };
+            select.replaceChildren();
+            add('', '系统默认麦克风');
+            for (const [index, device] of devices.entries()) add(device.deviceId, device.label || '麦克风 ' + (index + 1));
+            if (selected && !devices.some(device => device.deviceId === selected))
+                add(selected, source.adapter.info?.label || '已保存的麦克风（尚未列出）');
+            select.value = selected;
+        };
+        show([]);
+        const button = el('microphone-devices-refresh');
+        button.disabled = true;
+        status('microphone-device-status', hint);
+        try {
+            const devices = await microphoneHub.devices(authorize);
+            if (revision !== microphoneListRevision || connectionView.selectedSource !== source || source.settings.mode !== 'microphone') return;
+            show(devices);
+            if (!devices.length) status('microphone-device-status', '授权后可查看可用设备，也可直接连接系统默认麦克风。');
+        } catch (error) {
+            if (revision === microphoneListRevision && connectionView.selectedSource === source)
+                status('microphone-device-status', error.message);
+        } finally {
+            if (revision === microphoneListRevision) button.disabled = false;
+        }
+    }
+    listen(el('microphone-devices-refresh'), 'click', () => { void refreshMicrophones(true); });
+    listen(microphoneHub.mediaDevices, 'devicechange', () => {
+        if (connectionView.dialog.open) void refreshMicrophones(false);
+    });
+    listen(el('microphone-device'), 'change', () => {
+        const source = connectionView.selectedSource;
+        if (!source || source.settings.mode !== 'microphone' || source.connected || source.pending) return;
+        saveConnectionSettings(source, { ...source.settings, microphoneDeviceId: el('microphone-device').value });
+        source.adapter.info = null;
+        connectionView.syncDialog();
+        saveSoon();
+    });
     function normalizeSourceConnection(source, settings) {
         const normalize = source === primarySource ? S.WidgetConfig.normalizeConnectionSettings : S.WidgetConfig.normalizeConnectionSource;
         return normalize(settings);
@@ -720,13 +789,18 @@ async function startSerialPlotterApplication() {
         closeBridgeBinding();
         const mode = select.value, settings = { ...source.settings, mode };
         const { netHost, netPort, netLocalPort } = S.WidgetConfig.GLOBAL_DEFAULTS;
-        if (!isSerialConnectionMode(mode)) {
+        if (mode === 'microphone' && source === primarySource) {
+            settings.microphoneDeviceId = globals.microphoneDeviceId;
+            settings.microphoneChannels = Number(globals.microphoneChannels);
+        }
+        if (mode !== 'microphone' && !isSerialConnectionMode(mode)) {
             settings.port = connectionPortOrDefault(settings.port, netPort);
             if (mode !== 'tcp-server') settings.host = settings.host?.trim() || netHost;
             if (mode === 'udp') settings.localPort = connectionPortOrDefault(settings.localPort, netLocalPort);
         }
         try {
             saveConnectionSettings(source, normalizeSourceConnection(source, settings));
+            if (mode === 'microphone') void refreshMicrophones(false);
             saveSoon();
         } catch (error) {
             select.value = source.settings.mode;
@@ -760,7 +834,7 @@ async function startSerialPlotterApplication() {
             if (invalidLimit) throw new Error(limitError);
             const rebuild = engineView.rebuildHistoryDraft();
             const metadata = engineView.channels.prepareMetadata();
-            const parsingChanged = Boolean(engine.config.draft);
+            const parsingChanged = !engine.audioInput && Boolean(engine.config.draft);
             if (validateOnly) {
                 if (parsingChanged) engineView.validate();
                 engineView.status('草稿校验通过；点击「应用设置」生效');
@@ -802,6 +876,7 @@ async function startSerialPlotterApplication() {
         for (const { capture } of connectionSources.values()) if (capture.memory.limitBytes !== limit) capture.setMemoryLimit(limit);
     }
     function createTransport(mode, isPrimary = false) {
+        if (mode === 'microphone') return new S.MicrophoneEngine(microphoneHub);
         if (mode === 'bridge-serial') return new S.BridgeSerialEngine();
         if (mode === 'serial') return isPrimary ? serialAdapter : new S.SerialEngine();
         return isPrimary ? netAdapter : new S.NetEngine();
@@ -826,7 +901,8 @@ async function startSerialPlotterApplication() {
         });
         const source = { settings, adapter, capture, connected: false, pending: false, error: '', bindingMessage: '' };
         connectionSources.set(settings.id, source);
-        new S.DataEngine(capture, settings.engine, local, { onProgress: showProgress });
+        const engine = new S.DataEngine(capture, settings.engine, local, { onProgress: showProgress });
+        engine.setAudioInput(settings.mode === 'microphone', settings.microphoneChannels);
         capture.pause(service.paused);
         watchTransport(source, adapter);
         connectionView.add(source);
@@ -875,13 +951,14 @@ async function startSerialPlotterApplication() {
             for (const { settings, capture } of allConnections()) {
                 const engine = capture.dataEngine, local = engine.globals;
                 if (engine.mode === 'Raw_Data') continue;
-                for (const entry of widgets.getChannelRegistry(capture).getChannels()) if (entry.type === 'raw')
+                for (const entry of widgets.getChannelRegistry(capture).getChannels()) if (entry.type === 'raw' &&
+                    engine.isMappedRawChannel(entry.number - 1))
                     mappings.push({ sourceId: settings.id, channelId: entry.id, number: entry.number, name: entry.name,
                         color: widgets.channelColor(entry.number - 1, local.channelColors) });
                 if (!workspaceChannels.mappings.length) legacy.push({ id: settings.id,
                     definitions: local.channelDefinitions, names: local.channelNames, colors: local.channelColors });
             }
-            if (!mappings.length) throw new Error('请先为至少一路来源应用数组或自定义帧解析');
+            if (!mappings.length) throw new Error('请先配置至少一路数值来源，例如设备麦克风、数组或自定义帧');
             applyWorkspaceMappings(mappings, legacy);
             el('workspace-channel-status').classList.remove('is-error');
             status('workspace-channel-status', '已映射 ' + mappings.length + ' 路原始通道');
@@ -917,11 +994,17 @@ async function startSerialPlotterApplication() {
             (source === primarySource || connectionSources.get(source.settings.id) === source);
         adapter.setCaptureVisible?.(!visibilityCutoff);
         if (visibilityStarted && !visibilityCutoff) adapter.setCaptureGrace?.(Math.max(0, Math.ceil(visibilityGraceMs - visibilityElapsed())));
-        adapter.onData((bytes, stamp) => {
+        const canReceive = () => {
             if (!current() || visibilityCutoff) return;
             // A transport callback can run before an overdue visibility timer after a freeze.
-            if (visibilityStarted && visibilityElapsed() >= visibilityGraceMs) { syncCaptureVisibility(); return; }
-            source.capture.receive(bytes, stamp);
+            if (visibilityStarted && visibilityElapsed() >= visibilityGraceMs) { syncCaptureVisibility(); return false; }
+            return true;
+        };
+        adapter.onData?.((bytes, stamp) => {
+            if (canReceive()) source.capture.receive(bytes, stamp);
+        });
+        adapter.onAudio?.((channels, timestamp, rate) => {
+            if (canReceive()) source.capture.receiveAudio(channels, timestamp, rate);
         });
         adapter.onStatusChange((connected, error, info) => {
             if (!current()) return;
@@ -940,14 +1023,15 @@ async function startSerialPlotterApplication() {
         });
     }
     function releaseTransport(adapter) {
-        adapter.onData(null); adapter.onStatusChange(null);
+        adapter.onData?.(null); adapter.onAudio?.(null); adapter.onStatusChange(null);
         void (adapter.dispose ? adapter.dispose() : adapter.disconnect());
     }
     function replaceConnectionSettings(source, settings) {
         const previous = source.settings, adapter = source.adapter;
         const serial = isSerialConnectionMode(settings.mode);
+        const microphoneChanged = (settings.mode === 'microphone') !== (previous.mode === 'microphone');
         source.settings = settings;
-        if (settings.mode !== previous.mode && (serial || isSerialConnectionMode(previous.mode))) {
+        if (settings.mode !== previous.mode && (serial || isSerialConnectionMode(previous.mode) || microphoneChanged)) {
             const wasConnected = source.connected;
             if (wasConnected) endConnectionStream(source);
             if (bridgeBindingSource === source) closeBridgeBinding();
@@ -959,9 +1043,21 @@ async function startSerialPlotterApplication() {
                 void adapter.disconnect().catch(report).finally(() => releaseTransport(adapter));
             else releaseTransport(adapter);
         } else {
-            const keys = serial ? ['baudRate', 'dataBits', 'stopBits', 'parity']
+            const keys = settings.mode === 'microphone' ? ['microphoneDeviceId'] : serial ? ['baudRate', 'dataBits', 'stopBits', 'parity']
                 : ['mode', 'host', 'port', 'localPort'];
             if (source.connected && keys.some(key => previous[key] !== settings[key])) void adapter.disconnect();
+        }
+        if (microphoneChanged) {
+            const engine = source.capture.dataEngine;
+            engine.setAudioInput(settings.mode === 'microphone', settings.microphoneChannels);
+            if (engineView?.engine === engine) {
+                engineView.syncInputKind();
+                engineView.channels.refresh();
+            }
+            widgets?.rebindEngineSources(source.capture);
+            if (workspaceChannels.mappings.some(entry => entry.sourceId === settings.id)) scheduleWorkspaceReplay();
+            renderAlignmentTimebase(dialogAlignment, source);
+            for (const panel of sidebarPanels) if (panel.source() === source) renderAlignmentTimebase(panel);
         }
     }
     async function authorizedPorts() {
@@ -1238,6 +1334,26 @@ async function startSerialPlotterApplication() {
                         if (isCurrentConnection(source, revision) && source.connected) endConnectionStream(source);
                         return;
                     }
+                    if (settings.mode === 'microphone') {
+                        await adapter.connect(settings.microphoneDeviceId, async info => {
+                            if (!isCurrentConnection(source, revision)) throw new DOMException('来源已变化', 'AbortError');
+                            const engine = source.capture.dataEngine;
+                            const expanded = widgets.prepareRawChannelExpansion(info.channels, source.capture);
+                            if (expanded) {
+                                widgets.commitChannelRemap(expanded);
+                                await engine.updateChannelDefinitions(engine.globals.channelDefinitions, {
+                                    rebuild: false, numberMap: expanded.numberMap
+                                });
+                            }
+                            engine.setAudioInput(true, info.channels);
+                            engine.pcmSource.sampleRate.rate = info.sampleRate;
+                            saveConnectionSettings(source, { ...source.settings, microphoneChannels: info.channels });
+                            widgets.rebindEngineSources(source.capture);
+                            if (engineView.engine === engine) engineView.channels.refresh();
+                            saveSoon();
+                        });
+                        return;
+                    }
                     if (!isSerialConnectionMode(settings.mode)) {
                         const options = networkOptions(settings), key = await getBridgeKey();
                         if (isCurrentConnection(source, revision)) await adapter.connect(options, key);
@@ -1309,6 +1425,7 @@ async function startSerialPlotterApplication() {
         bridgeBindings.clear();
         for (const binding of config.bridgeBindings ?? []) bridgeBindings.set(binding.id, binding);
         for (const source of allConnections()) source.bindingMessage = '';
+        connectionView.restoreNavigation(config);
         applyCaptureQuotas();
     }
     listen(el('serial-source-add'), 'click', () => {
@@ -1726,7 +1843,9 @@ async function startSerialPlotterApplication() {
             }
             return writeExport(widgetExportView, options, [], () => {
                 if (disposed) throw new Error('当前工作区已关闭');
-            }, onProgress => S.WaveletPlot.waveletCsv(snapshot, onProgress), snapshot.result.magnitude.length * 64);
+            }, async function* (onProgress) {
+                yield* S.WaveletPlot.waveletCsv(await view.wavelet.snapshotForExport(snapshot), onProgress);
+            }, snapshot.result.magnitude.length * 64);
         }
         const { widget, source, channels, channelIndices, fieldPaths } = selected, { frames } = source;
         const wire = format === 'binary' || format === 'hex-text';
@@ -1807,8 +1926,9 @@ async function startSerialPlotterApplication() {
             if (key === 'captureMemoryMiB') preflightWorkspaceEngines(validated);
             Object.assign(globals, validated.global);
             if (key === 'maxPoints') {
-                service.setCapacity(Number(globals.maxPoints)); workspaceChannels.resize(Number(globals.maxPoints)); widgets.setCapacity(Number(globals.maxPoints));
+                service.setCapacity(Number(globals.maxPoints)); workspaceChannels.resize(Number(globals.maxPoints));
                 for (const { capture } of connectionSources.values()) capture.setCapacity(Number(globals.maxPoints));
+                widgets.setCapacity();
             } else applyCaptureQuotas();
             updateMemoryStatus();
             tools.invalidate(); saveSoon(); status('cfg-save-status', '');
@@ -1830,11 +1950,11 @@ async function startSerialPlotterApplication() {
     let commandView = null, sendTab = 'regular';
     function renderSendConnections() {
         const select = el('send-connection-source');
-        const items = allConnections().map(source => ({
+        const items = allConnections().filter(source => source.settings.mode !== 'microphone').map(source => ({
             id: source.settings.id, name: source.settings.name, connected: source.connected
         }));
-        if (!items.some(item => item.id === sendConnectionId)) sendConnectionId = 'primary';
-        el('send-connection-target').hidden = items.length === 1;
+        if (!items.some(item => item.id === sendConnectionId)) sendConnectionId = items[0]?.id ?? 'primary';
+        el('send-connection-target').hidden = items.length < 2;
         select.replaceChildren(...items.map(({ id, name, connected }) => {
             const option = document.createElement('option'); option.value = id;
             option.textContent = name + (connected ? '' : '（未连接）'); return option;
@@ -1844,7 +1964,7 @@ async function startSerialPlotterApplication() {
     function getSendEngine() {
         if (disposed) return null;
         const target = sendConnectionId === 'primary' ? primarySource : connectionSources.get(sendConnectionId);
-        return target?.connected ? target.adapter : null;
+        return target?.connected && target.settings.mode !== 'microphone' ? target.adapter : null;
     }
     function captureForTransport(transport = primarySource.adapter) {
         if (transport === primarySource.adapter || transport === serialAdapter || transport === netAdapter) return service;
@@ -2086,8 +2206,7 @@ async function startSerialPlotterApplication() {
                         ? `实际 WebGL 渲染器：${gpu.rendererName || '浏览器未提供设备名称'}。\n已请求高性能显卡，实际选择由浏览器和系统决定。`
                         : '波形曲线使用 Canvas 2D；显卡不可用时自动回退。';
                 }
-                const rate = widget.view.fixedTimeRate || widget.source.sampleRate?.rate;
-                if (widget.type === 'wave' && !service.paused && rate > 0 && !widget.view.frames.responseMode) widget.view.setSampleRateHz(rate);
+                widgets.refreshSamplingWindow(widget);
             } else {
                 const capture = widget.capture;
                 const local = capture === service ? { rxRate, txRate } : connectionSources.get(widget.settings.connectionSource)?.rates ?? { rxRate: 0, txRate: 0 };
@@ -2112,6 +2231,7 @@ async function startSerialPlotterApplication() {
         return { version: 3, global: { ...globals, channelNames: [...globals.channelNames], channelRecords: widgets.getChannelRegistry().toJSON() }, widgets: widgets.serialize(),
             workspace: workspace.serialize(), nextNumber: widgets.nextNumber, uiLayout: { ...uiLayout },
             dataEngine: dataEngine.serialize(), workspaceChannels: workspaceChannels.settings, serialSources: { nextNumber: nextConnectionSourceNumber, bindings: portBindings.snapshot(),
+                ...connectionView.navigationSettings(),
                 bridgeBindings: [...bridgeBindings.values()],
                 entries: [...connectionSources.values()].map(({ settings, capture }) => {
                     const engine = capture.dataEngine;

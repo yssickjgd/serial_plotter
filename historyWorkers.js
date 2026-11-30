@@ -559,13 +559,12 @@ class HistoryWorkerPool {
     }
 
     _tryParallelWavelet(task, signal) {
-        if (!this.available || this.parallelWavelet) return;
+        if (!this.available || this.parallelWavelet || task.liveBlocks) return;
         const active = this.workers.reduce((total, slot) => total + Number(Boolean(slot.job)), 0);
         const free = (this.workerLimit ?? this.maxWorkers) - active - this.queue.length;
         if (free < 2) return;
-        const { waveletResolutionGrid, waveletContextSamples, maxWaveletGridBytes, maxWaveletWindowPoints } = typeof module !== 'undefined'
-            ? require('./wavelet') : globalThis.SerialPlotter;
-        if (task.values.length > 2 * maxWaveletWindowPoints) return;
+        const { waveletResolutionGrid, waveletContextSamples, maxWaveletGridBytes, maxWaveletTemporaryFftSize } =
+            typeof module !== 'undefined' ? require('./wavelet') : globalThis.SerialPlotter;
         const { visibleLength = task.values.length } = task;
         let grid;
         try { grid = waveletResolutionGrid({ ...task, visibleLength }); }
@@ -574,24 +573,28 @@ class HistoryWorkerPool {
         // Irregular column spacing requires a full inverse FFT per row, even for a modest output grid.
         const inverseStride = Number.isInteger(grid.hop) && grid.fullColumns > 1 ? grid.hop & -grid.hop : 1;
         const inverseSamples = rows * task.values.length / inverseStride;
-        if (rows < 64 || !columns || bytes > maxWaveletGridBytes ||
+        if (rows < 2 || !columns || bytes > maxWaveletGridBytes ||
+            rows < 64 && inverseSamples < 262144 ||
             (rows * columns < 262144 && inverseSamples < 262144 && rows * task.values.length < 2097152)) return;
         const denseGrid = bytes > 128 * 1048576;
         // A full-column transform also produces magnitude and phase for every cell.
         // Count that work when allocating lanes for grids that fit the memory budget.
         const largeInverse = (rows >= 256 && inverseSamples >= 1500000) ||
             (rows >= 128 && inverseSamples + rows * columns >= 1800000);
-        let lanes = Math.min(free, 4);
-        if (denseGrid || largeInverse) {
+        let lanes = Math.min(free, 4, rows);
+        const longWindow = task.values.length > maxWaveletTemporaryFftSize / 4;
+        if (denseGrid || largeInverse || longWindow) {
             const { nextPow2 } = typeof module !== 'undefined' ? require('./spectrum') : globalThis.SerialPlotter;
             // Bound one worker's FFT workspace using the longest possible extended run and fold alignment.
             const padding = Math.min(task.values.length - 1, waveletContextSamples(visibleLength) + 1);
             const fftSize = nextPow2(2 * (task.values.length + 2 * padding + inverseStride - 1));
-            const scratch = 2 * Float64Array.BYTES_PER_ELEMENT * (fftSize + fftSize / inverseStride);
+            const temporaryPlanBytes = grid.positions && inverseStride === 1 && fftSize <= maxWaveletTemporaryFftSize &&
+                columns <= fftSize / 16 ? 20 * fftSize + 128 : 0;
+            const scratch = 2 * Float64Array.BYTES_PER_ELEMENT * (fftSize + fftSize / inverseStride) + temporaryPlanBytes;
             // Keep capacity for incoming work when expanding the parallel transform.
-            const expanded = Math.min(denseGrid ? 8 : 6, Math.max(2, free - 1),
+            const expanded = Math.min(denseGrid ? 8 : 6, Math.max(2, free - 1), rows,
                 Math.floor(waveletExpandedFftScratchBytes / scratch));
-            lanes = denseGrid ? expanded : Math.max(lanes, expanded);
+            lanes = denseGrid || longWindow ? expanded : Math.max(lanes, expanded);
             if (lanes < 2) return;
         }
         // Only the current batches duplicate coefficient storage.
@@ -823,7 +826,9 @@ class HistoryWorkerPool {
                 }
                 const limit = this.workerLimit ?? this.maxWorkers;
                 if (this.workers.filter(worker => worker.job).length >= limit) break;
-                let slot = this.workers.find(worker => !worker.job);
+                const stream = this.queue[0].task.liveBlocks?.key;
+                let slot = (stream && this.workers.find(worker => !worker.job && worker.waveletStream === stream)) ||
+                    this.workers.find(worker => !worker.job);
                 if (!slot && this.workers.length < limit) {
                     try { slot = this._createWorker(); }
                     catch { this._failWorkers(); continue; }
@@ -833,6 +838,7 @@ class HistoryWorkerPool {
                 slot.idleTimer = null;
                 const job = this.queue.shift();
                 slot.job = job;
+                if (stream) slot.waveletStream = stream;
                 try {
                     const kind = job.task.kind, samples = ['fft', 'time-scan', 'csv-export', 'wavelet'].includes(kind);
                     const protocol = kind === 'protocol-decode', search = kind === 'monitor-search', hex = kind === 'hex-export';

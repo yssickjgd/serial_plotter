@@ -1,0 +1,102 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { FrameBuffer } = require('../frameBuffer');
+const { CaptureService } = require('../captureService');
+const { DataEngine } = require('../dataEngine');
+const { normalizeConnectionSettings } = require('../widgetConfig');
+
+test('audio samples retain indexed timestamps and channel values across ring wrap', () => {
+    const frames = new FrameBuffer(3, 10);
+    const a = Float32Array.from({ length: 7 }, (_, i) => i);
+    const b = Float32Array.from({ length: 7 }, (_, i) => i + 7);
+    frames.appendAudio([a, a], 1000, 0.125, 1);
+    frames.appendAudio([b, b], 1000.875, 0.125, 8);
+    assert.equal(frames.length, 10);
+    assert.equal(frames.frameOrdinalAt(0), 4);
+    assert.deepEqual([...frames.copyChannel(0)], [4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert.equal(frames.timestampAt(9), 1001.625);
+    assert.equal(frames.orderAt(9), 14);
+    assert.ok(Number.isNaN(frames.getValue(2, 9)));
+    assert.equal(frames.rawBytesAt(9).length, 0);
+});
+
+test('microphone capture bypasses byte parsing, pauses and keeps the original parser configuration', async () => {
+    const capture = new CaptureService({ capacity: 100 });
+    try {
+        const engine = new DataEngine(capture, { mode: 'Raw_Data' }, { channelsCount: '2' });
+        engine.setAudioInput(true);
+        assert.equal(engine.mode, 'PCM_Audio');
+        assert.equal(engine.serialize().mode, 'Raw_Data');
+        const source = capture.acquireSource({ captureMode: 'number' });
+        assert.equal(source, engine.pcmSource);
+        capture.receiveAudio([Float32Array.of(0.25, 0.5)], 4000, 48000);
+        assert.equal(source.sampleRate.rate, 48000);
+        assert.equal(source.frames.getValue(0, 1), 0.5);
+        assert.equal(source.frames.timestampAt(1), 4000 + 1000 / 48000);
+        assert.ok(!source.frames.isSignal(1));
+        assert.equal(capture.history.endByte, 0);
+        capture.pause(true);
+        capture.receiveAudio([Float32Array.of(1)], 5000, 48000);
+        assert.equal(source.frames.length, 2);
+        capture.clear();
+        assert.equal(source.frames.length, 0);
+        assert.equal(source.sampleRate.rate, 48000);
+        engine.setAudioInput(false);
+        assert.equal(engine.mode, 'Raw_Data');
+        assert.notEqual(engine.output(), source);
+    } finally { capture.dispose(); }
+});
+
+test('microphone device choice is normalized independently of unused network parameters', () => {
+    const settings = normalizeConnectionSettings({ mode: 'microphone', microphoneDeviceId: 'opaque-id',
+        microphoneChannels: '2', port: '', name: 'Microphone' });
+    assert.equal(settings.microphoneDeviceId, 'opaque-id');
+    assert.equal(settings.microphoneChannels, 2);
+    assert.throws(() => normalizeConnectionSettings({ mode: 'microphone', microphoneChannels: '0' }));
+});
+
+test('selected microphone endpoints share a clock and release their tracks independently', async () => {
+    const { MicrophoneHub, MicrophoneEngine } = require('../microphoneEngine');
+    const requests = [], tracks = [], processors = [];
+    let graphs = 0, closed = 0;
+    const hub = new MicrophoneHub({
+        mediaDevices: {
+            async getUserMedia({ audio }) {
+                requests.push(audio);
+                const track = { label: audio.deviceId.exact, stopped: false,
+                    getSettings: () => ({ sampleRate: 16000, channelCount: 1, sampleSize: 16 }),
+                    stop() { this.stopped = true; }, addEventListener() {} };
+                tracks.push(track);
+                return { getAudioTracks: () => [track], getTracks: () => [track] };
+            }
+        },
+        createContext() {
+            graphs++;
+            return { sampleRate: 48000, currentTime: 0, destination: {},
+                resume: async () => {}, close: async () => { closed++; },
+                audioWorklet: { addModule: async () => {} },
+                createMediaStreamSource: () => ({ connect() {}, disconnect() {} }) };
+        },
+        createWorklet() {
+            const node = { port: { close() {} }, connect() {}, disconnect() {} };
+            processors.push(node); return node;
+        },
+        wallNow: () => 1000
+    });
+    const first = new MicrophoneEngine(hub), second = new MicrophoneEngine(hub);
+    const received = [];
+    first.onAudio((channels, timestamp, rate) => received.push([channels[0][0], timestamp, rate]));
+    const info = await Promise.all([first.connect('first'), second.connect('second')]);
+    assert.deepEqual(requests.map(item => item.deviceId.exact), ['first', 'second']);
+    assert.equal(graphs, 1);
+    assert.deepEqual(info.map(item => [item.trackRate, item.sampleRate, item.channels]), [[16000, 48000, 1], [16000, 48000, 1]]);
+    processors[0].port.onmessage({ data: { firstFrame: 480, channels: [Float32Array.of(0.25)] } });
+    assert.deepEqual(received, [[0.25, 1010, 48000]]);
+    await first.disconnect();
+    assert.equal(tracks[0].stopped, true);
+    assert.equal(tracks[1].stopped, false);
+    assert.equal(closed, 0);
+    await second.disconnect();
+    assert.equal(tracks[1].stopped, true);
+    assert.equal(closed, 1);
+});

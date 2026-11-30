@@ -11,6 +11,72 @@ function communications(t, { wide = false } = {}) {
     return { ...f, viewport };
 }
 
+test('source sidebar drag order and width are restored without changing source identities or selection', t => {
+    const f = communications(t, { wide: true });
+    f.click('serial-source-add'); f.click('serial-source-add');
+    const pickerIds = ['sidebar-alignment-source', 'sidebar-sampling-source'];
+    f.change(pickerIds[0], 'serial-2');
+    f.change(pickerIds[1], 'serial-3');
+    const nav = f.get('serial-source-nav'), [primary, second, third] = nav.children;
+    const selected = third.querySelector('.serial-source-choice');
+    selected.focus();
+    const transfer = { setData() {} };
+    selected.dispatchEvent({ type: 'dragstart', dataTransfer: transfer });
+    primary.dispatchEvent({ type: 'dragover', clientY: 3, dataTransfer: transfer });
+    primary.dispatchEvent({ type: 'drop', dataTransfer: transfer });
+    const ids = list => list.children.map(row => row.dataset.sourceId);
+    assert.deepEqual(ids(nav), ['serial-3', 'primary', 'serial-2']);
+    for (const id of pickerIds)
+        assert.deepEqual(f.get(id).options.map(option => option.value), ids(nav));
+    assert.equal(f.get(pickerIds[0]).value, 'serial-2');
+    assert.equal(f.get(pickerIds[1]).value, 'serial-3');
+    assert.equal(f.document.activeElement, selected);
+    assert.equal(f.app.engineView.engine, f.app.serialSources.get('serial-3').capture.dataEngine);
+
+    const resizer = f.get('serial-source-resizer');
+    f.get('serial-manager-workspace').clientWidth = 1200;
+    f.get('serial-source-sidebar').getBoundingClientRect = () => ({ width: 260 });
+    resizer.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientX: 260 });
+    resizer.dispatchEvent({ type: 'pointermove', pointerId: 1, clientX: 340 });
+    resizer.dispatchEvent({ type: 'pointerup', pointerId: 1 });
+    assert.equal(f.app.getConfig().serialSources.sidebarWidth, 340);
+    resizer.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 2, clientX: 340 });
+    resizer.dispatchEvent({ type: 'pointermove', pointerId: 2, clientX: 400 });
+    resizer.dispatchEvent({ type: 'pointercancel', pointerId: 2 });
+    assert.equal(f.app.getConfig().serialSources.sidebarWidth, 340);
+    assert.equal(resizer.getAttribute('aria-valuenow'), '340');
+
+    const restored = bootApplication(f.app.getConfig());
+    t.after(() => restored.app.dispose());
+    assert.deepEqual(ids(restored.get('serial-source-nav')), ['serial-3', 'primary', 'serial-2']);
+    for (const id of pickerIds)
+        assert.deepEqual(restored.get(id).options.map(option => option.value), ids(nav));
+    assert.equal(restored.get('serial-source-resizer').getAttribute('aria-valuenow'), '340');
+});
+
+test('sidebar connect button toggles one source and stays in sync with its connection details', async t => {
+    const f = communications(t, { wide: true });
+    f.click('serial-source-add'); f.change('conn-type', 'microphone');
+    const source = f.app.serialSources.get('serial-2');
+    source.adapter.connect = async function(_device, configure) {
+        const info = { label: 'Test microphone', trackRate: 48000, sampleRate: 48000, channels: 1 };
+        await configure(info);
+        this.statusCallback(true);
+    };
+    source.adapter.disconnect = async function() { this.statusCallback?.(false); };
+    f.selectConnection('primary');
+    const button = f.get('serial-2-nav-connect');
+    assert.equal(button.textContent, '连接');
+    assert.equal(button.parentElement.children[1], f.get('serial-2-remove'));
+    f.click('serial-2-nav-connect'); await f.tick(1);
+    assert.equal(button.textContent, '断开');
+    assert.equal(f.get('serial-2-connect').textContent, '断开连接');
+    assert.equal(f.app.engineView.engine, f.app.dataEngine);
+    f.click('serial-2-nav-connect'); await f.tick(1);
+    assert.equal(source.connected, false);
+    assert.equal(button.textContent, '连接');
+});
+
 test('the desktop overview applies changes to the selected source and restores the focused panel as a tab', async t => {
     const f = communications(t, { wide: true });
     const panels = ['engine-communication', 'engine-parsing', 'engine-raw-records', 'engine-channels'];
@@ -277,10 +343,10 @@ test('main-view waveform and buffer fields apply on Enter or pointerleave withou
     t.after(() => f.app.dispose());
     f.app.widgets.create({ type: 'wave' });
     const points = f.get('plot-window-points');
-    points.value = '2000';
+    points.value = '2';
     points.dispatchEvent({ type: 'input' });
     points.dispatchEvent({ type: 'keydown', key: 'Enter' });
-    assert.equal(f.app.getConfig().global.plotWindowPoints, '2000');
+    assert.equal(f.app.getConfig().global.plotWindowSeconds, '2');
     const memory = f.get('capture-memory-mib');
     memory.value = '2048';
     f.get('board-toolbar').dispatchEvent({ type: 'pointerleave' });

@@ -4,8 +4,9 @@
     const limits = typeof module !== 'undefined' ? require('./projectLimits').PROJECT_LIMITS : S.Limits;
     const fftWindows = typeof module !== 'undefined' ? require('./spectrum').FFT_WINDOWS : S.FFT_WINDOWS;
     const { normalizeAxisNumberSettings } = typeof module !== 'undefined' ? require('./plotMath') : S;
-    const { waveletSupportsPhase, waveletMaxFrequencyRows } = typeof module !== 'undefined' ? require('./wavelet') : S;
+    const { waveletSupportsPhase, waveletMaxFrequencyRows, waveletTimeStrides } = typeof module !== 'undefined' ? require('./wavelet') : S;
     const maxBins = limits.maxPlotWindowPoints;
+    const [maxWaveletTimeStride] = waveletTimeStrides(limits.maxPoints);
     const colors = limits.defaultChannelColors;
     const maxFftOverlap = 75;
     function spectrumSegmentSize(windowPoints, overlap) {
@@ -159,11 +160,11 @@
         choice(viewMode, waveletViews.map(([value]) => value), '小波显示模式');
         if (viewMode !== waveletCoefficientMode(basis)) viewMode = 'magnitude';
         requireValue(frequencyRows === 0 || (Number.isInteger(frequencyRows) && frequencyRows >= 2 &&
-            frequencyRows <= waveletMaxFrequencyRows(limits.maxPlotWindowPoints)), '小波频率行数超出范围');
-        requireValue(Number.isInteger(timeColumns) && timeColumns >= 0 && timeColumns <= limits.maxPlotWindowPoints,
-            '小波时间列数须为 0 至 ' + limits.maxPlotWindowPoints + ' 的整数');
-        requireValue(Number.isInteger(timeStride) && timeStride >= 0 && timeStride <= limits.maxPlotWindowPoints / 2,
-            '小波时间步长须为 0 至 ' + limits.maxPlotWindowPoints / 2 + ' 的整数');
+            frequencyRows <= waveletMaxFrequencyRows(limits.maxPoints)), '小波频率行数超出范围');
+        requireValue(Number.isInteger(timeColumns) && timeColumns >= 0 && timeColumns <= limits.maxPoints,
+            '小波时间列数须为 0 至 ' + limits.maxPoints + ' 的整数');
+        requireValue(Number.isInteger(timeStride) && timeStride >= 0 && timeStride <= maxWaveletTimeStride,
+            '小波时间步长须为 0 至 ' + maxWaveletTimeStride + ' 的整数');
         range(yMin, yMax, '频率范围');
         requireValue(yMin >= 0 && (frequencyScale !== 'log' || yMin > 0 || yAuto), '频率范围不能为负，对数最小值须大于 0');
         return { channel: channel(index), basis, viewMode,

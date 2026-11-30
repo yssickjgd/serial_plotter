@@ -250,6 +250,23 @@ for (const frequencyScale of ['log', 'linear']) {
     });
 }
 
+test('a low-row audio wavelet distributes expensive irregular inverse transforms across workers', async t => {
+    const { HistoryWorkerPool } = loadPool();
+    const ranges = [];
+    const pool = new HistoryWorkerPool({ hardwareConcurrency: 6, workerFactory: () => ({
+        postMessage({ task }) { ranges.push(task.waveletRows); }, terminate() {}
+    }) });
+    t.after(() => pool.dispose());
+    const controller = new AbortController();
+    const pending = pool.runTask({ kind: 'wavelet', values: new Float64Array(60000), rate: 48000,
+        basis: 'morlet', frequencyRows: 48, timeColumns: 256 }, { signal: controller.signal });
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.ok(ranges.length > 1);
+    assert.equal(ranges[0].rowStart, 0);
+    assert.equal(ranges.at(-1).rowEnd, 48);
+});
+
 for (const [frequencyRows, withContext, workerCount] of [[384, false, 6], [384, true, 6], [96, true, 4]]) {
     const contextLabel = withContext ? 'with context' : 'without context';
     test('Morse wavelets schedule ' + workerCount + ' workers for ' + frequencyRows + ' rows ' + contextLabel, async t => {

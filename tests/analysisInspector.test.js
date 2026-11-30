@@ -95,20 +95,21 @@ test('histogram intervals share one closure and leave invalid edits unpublished'
 });
 
 test('manual axes and the global window use separate settings callbacks', t => {
-    let window = 300;
-    const f = inspector(t, 'xy', { xAuto: false }, [], { windowPoints: window, setWindowPoints(value) { window = value; } });
+    let window = 0.3;
+    const f = inspector(t, 'xy', { xAuto: false }, [], { windowPoints: 300, windowSeconds: window,
+        setWindowSeconds(value) { window = value; } });
     f.change('xy-xMin', '10');
     assert.equal(f.widget.settings.xMin, -1);
     assert.ok(f.display.querySelector('[role="alert"]').textContent);
     f.change('xy-xMin', '-4');
     assert.equal(f.widget.settings.xMin, -4);
-    f.change('xy-window', '1024');
-    assert.equal(window, 1024);
+    f.change('xy-window', '1.024');
+    assert.equal(window, 1.024);
     assert.equal(f.widget.settings.windowPoints, undefined);
 });
 
 test('XY inspector switches axis panels while retaining channel bindings and FFT settings', t => {
-    const f = inspector(t, 'xy', { pairs: [{ x: 3, y: 7 }] }, [], { windowPoints: 5000, setWindowPoints() {} });
+    const f = inspector(t, 'xy', { pairs: [{ x: 3, y: 7 }] }, [], { windowPoints: 5000, windowSeconds: 5, setWindowSeconds() {} });
     const sections = () => f.display.querySelectorAll('.section-title').slice(0, 2).map(title => title.textContent);
     assert.deepEqual(sections(), ['显示内容', '采样窗口']);
     const mode = f.get('xy-viewMode');

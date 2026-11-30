@@ -102,7 +102,7 @@ flowchart LR
 
 当前导出格式保存在 `tools.exportFormat`，原始格式和 CSV 的上次范围分别保存在 `tools.exportRecordSourceId` 与 `tools.exportCsvSourceId`，当前有效来源仍保存在 `tools.exportSourceId`。`tools.exportProfiles` 保存各来源与格式的输出编码、断帧方式、独立数值规则及跟随状态。旧导出字段校验后迁移；旧实例文本规则统一迁移到 `global.textEncoding` / `global.textBoundary`，无效导入不改动现状。
 
-波形的用户缩放、平移及复位触发保存；持续采集不逐帧写入本地存储。采样波形窗口、FFT 默认输入范围和系统幅相频率网格共用 `global.plotWindowPoints`；系统响应时域独立保存 `settings.plotResponseTimePoints`。SystemResponseFrames 分别接收时域长度与频率网格点数，避免独立时域修改改变 Bode 横轴。实际缩放视口独立保存，来源就绪且存在采样后恢复。
+波形的用户缩放、平移及复位触发保存。持续采集不逐帧写入本地存储。采样波形窗口及 FFT 默认输入范围共享 `global.plotWindowSeconds`，并按各控件的来源采样率和缓冲容量换算为点数。系统幅相频率网格按响应采样率换算，系统响应时域独立保存 `settings.plotResponseTimePoints`。SystemResponseFrames 分别接收时域长度与频率网格点数。实际缩放视口独立保存，来源就绪且存在采样后恢复。
 
 工作区在 `workspace.zoom` 保存 0.25～5 的界面缩放比例，以整数百分比归一化。工具栏允许输入；滚轮及快捷键跨过全部控件包围框外扩 10px 的适配比例时吸附，比例向下取整。适配使用运行时 origin 保证逻辑零点也有留白，输入坐标扣除 origin；origin 不改变保存布局。空白框选及 Ctrl＋A 保存会话内 selectedIds，组移动使用共同栅格位移并检查全部外部控件，Esc 原子恢复。右键空白交替以点击位置居中恢复 100% 与完整适配；靠近原点时将滚动限制为非负。双击标题调用 fitWidget，以该实例包围框适配工作区，不修改逻辑布局。运行时 focusState 记录聚焦前的比例、滚动位置、origin 和 centerPoint；再次双击同一标题恢复此快照，按当前滚动范围限制位置，切换标题则记录新的前一画面。右键空白、完整适配、恢复布局、导入布局及删除聚焦实例会清除快照；快照不保存到配置。运行时 centerPoint 保留正方向所需的滚动余量，后续测量不会将居中位置弹回边界。控件右键事件独立。外层按视觉尺寸提供滚动范围，内层 CSS zoom 重新排版文字；波形位图按工作区比例乘屏幕密度分配，暂停时也重绘，保持清晰。
 

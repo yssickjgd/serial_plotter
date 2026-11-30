@@ -2,7 +2,7 @@
 (function(root) {
     const api = () => typeof module !== 'undefined' ? { ...require('./frameBuffer'), ...require('./computedFrames'),
         ...require('./channelOperations'), ...require('./engineFrames'), ...require('./configValidation'),
-        ...require('./frameIdleTimeout'), Protocol: require('./protocolEngine').Protocol } : root.SerialPlotter;
+        ...require('./frameIdleTimeout'), ...require('./sampleRate'), Protocol: require('./protocolEngine').Protocol } : root.SerialPlotter;
     const ARRAY_FIELDS = ['dataType', 'endianness', 'channelsCount', 'enableHeader', 'headerHex', 'enableFooter', 'footerHex', 'enableChecksum'];
     const MODES = ['Raw_Data', 'Data_Array', 'Self_Defined_Frame'];
     const clone = value => JSON.parse(JSON.stringify(value));
@@ -168,10 +168,24 @@
             this.timer = setInterval(() => this.advance(), 16); this.timer.unref?.();
             this._configure();
         }
-        get mode() { return this.config.mode; }
+        get mode() { return this.audioInput ? 'PCM_Audio' : this.config.mode; }
+        setAudioInput(enabled, channels = 1) {
+            if (Boolean(this.audioInput) !== enabled) {
+                this.audioInput = enabled;
+                this.generation++;
+                this._configure({ rebuild: false });
+            }
+            if (this.pcmSource) this.pcmSource.frames.rawSignalCount = channels;
+        }
         get channelCount() { return Number(this.globals.channelsCount); }
+        isMappedRawChannel(index) {
+            if (this.pcmSource) return index < this.pcmSource.frames.rawSignalCount;
+            if (this.mode === 'Self_Defined_Frame') return this.syncSource.frames.channelPacketGroups[index] != null;
+            return true;
+        }
         shouldFeed(source) { return !source.engineManaged && (source !== this.arraySource || this.mode === 'Data_Array'); }
         output(id = null, byte = false) {
+            if (this.pcmSource) return this.pcmSource;
             if (this.mode === 'Data_Array') return this.arraySource;
             if (this.mode === 'Raw_Data') return byte ? this.service.baseSource : this.emptySource;
             if (id) return this.outputs.get(id) ?? this.emptySource;
@@ -201,8 +215,9 @@
             return frames;
         }
         _configureRaw(rebuild) {
+            const mode = this.audioInput ? 'Raw_Data' : this.mode;
             const schema = this.mode === 'Self_Defined_Frame' ? this.config.protocols.find(p => p.id === this.config.protocolId) : null;
-            this.rawReady = this.service.setRawIdleFraming(this.config.rawIdleTimeouts[this.mode] / 1000, {
+            this.rawReady = this.service.setRawIdleFraming(this.config.rawIdleTimeouts[mode] / 1000, {
                 arrayFormat: this.mode === 'Data_Array' ? this.config.array : null, protocolFraming: schema ? this.compiled : null,
                 protocolSignature: schema ? protocolWireSignature(schema) : null, rebuild
             });
@@ -215,6 +230,7 @@
             for (const source of this.managed) { source.generation++; source.parser.reset(); source.frames.dispose?.(); this.service.sources.delete(source); }
             this._configureRaw(rebuild);
             this.outputs.clear(); this.managed.clear(); this.cache.clear(); this.anchor = null; this.running = false;
+            this.pcmSource = null;
             this.preserveRecordsThroughByte = null; this.replayQueue = null; this.replayBatches = null;
             this.service.catalogCount = this.channelCount; this.arraySource.catalogCount = this.channelCount;
             this.arraySource.format.catalogCount = this.channelCount;
@@ -229,6 +245,13 @@
             this.arraySource.errors.length = 0; this.arraySource.errorBytes = 0; this.arraySource.pin = null;
             this.arraySource.rebuilding = false; this.arraySource.progress = null; this.arraySource.replayStorage = null;
             this.arraySource.startByte = this.service.history.endByte; this.arraySource.ready = Promise.resolve(this.arraySource);
+            if (this.audioInput) {
+                const source = this.pcmSource = this._source('microphone', this._numericFrames());
+                source.sampleRate = { rate: 0 };
+                source.format.dataType = 'float32';
+                this.service.numericSource = source;
+                return;
+            }
             this.emptySource = this._source('empty', this._numericFrames());
             if (this.mode === 'Raw_Data') { this.service.numericSource = this.emptySource; return; }
             const parser = new a.Protocol.StreamParser(); parser.setFormat({ protocol: this.compiled });
@@ -249,7 +272,10 @@
                 onProgress: () => { this.service.memory?.enforce(); if (this.syncSource) this.service._safeNotify(this.service.onProgress, this.syncSource); } });
             this.syncSource = this._source('synchronized', sync);
             this.syncSource.sampleRate = { rate: sync.sampleRate, observe() {}, reset() {} };
-            for (const message of this.compiled.messages) this._source(`message:${message.id}`, this._numericFrames());
+            for (const message of this.compiled.messages) {
+                const source = this._source(`message:${message.id}`, this._numericFrames());
+                source.sampleRate = new a.SampleRateEstimator();
+            }
             this.service.numericSource = this.syncSource;
             this._indexMappings();
         }
@@ -317,25 +343,27 @@
             this._rememberRecord(metadata.order, record);
             if (record.valid === false) {
                 this.recordsSource.parser.failCount++;
-                this.service._safeNotify(this.service.onChange, this.recordsSource);
+                this.service.notifySourceChange(this.recordsSource);
                 return;
             }
             const { values, messages } = this.projectRecord(record);
+            const arrival = metadata.arrival ?? this.service.now();
             for (const id of messages) {
                 const source = this.outputs.get(`message:${id}`); if (!source) continue;
                 const samples = new Array(this.channelCount).fill(NaN); for (const [channel, value] of values) samples[channel] = value;
                 source.frames.append(samples, new Uint8Array(0), time, metadata.order, timestamp, { ...metadata, endByte: metadata.endByte });
-                source.parser.frameCount++; this.service._safeNotify(this.service.onChange, source);
+                source.parser.frameCount++;
+                source.sampleRate.observe(source.parser.frameCount, arrival);
+                this.service.notifySourceChange(source);
             }
             if (record.known !== false) {
-                const arrival = metadata.arrival ?? this.service.now();
                 this.anchor ??= { arrival, timestamp }; this.running = true;
                 const syncTime = this.anchor.timestamp + arrival - this.anchor.arrival;
                 this.syncSource.frames.ingest(syncTime, values, { ...metadata, timestamp });
                 this.syncSource.parser.frameCount = this.syncSource.frames.next;
-                this.service._safeNotify(this.service.onChange, this.syncSource);
+                this.service.notifySourceChange(this.syncSource);
             }
-            this.service._safeNotify(this.service.onChange, this.recordsSource);
+            this.service.notifySourceChange(this.recordsSource);
         }
         projectRecord(record, timingChannel = -1) {
             const values = new Map();
@@ -396,6 +424,15 @@
             next.draft = null;
             const catalogCount = Number(globals.channelsCount);
             if (Number(next.array.channelsCount) > catalogCount) throw new Error('请先扩展全局原始通道目录');
+            if (this.audioInput) {
+                channelExpansion?.commit();
+                await this.updateChannelDefinitions(globals.channelDefinitions ?? [], {
+                    rebuild, numberMap: channelExpansion?.numberMap
+                });
+                this.config = next;
+                this.onChange(this.config);
+                return this.config;
+            }
             const previous = this.config;
             const sameIdle = previous.mode === next.mode && previous.idleTimeouts[previous.mode] === next.idleTimeouts[next.mode];
             const unchangedArray = sameIdle && previous.mode === 'Data_Array' && next.mode === 'Data_Array' && JSON.stringify(previous.array) === JSON.stringify(next.array);
@@ -516,6 +553,7 @@
                 for (const source of this.managed) {
                     if (!preserveRecords || source.kind !== 'protocol') source.frames.clear();
                     source.parser.reset(); source.parser.nextByte = history.startByte; source.parser.frameCount = 0; source.parser.failCount = 0;
+                    source.sampleRate?.reset?.({ keepRate: true });
                     source.errors.length = 0; source.errorBytes = 0; source.pin = history.startByte; source.startByte = history.startByte;
                 }
                 cursor = history.startByte; lastBoundaryByte = -Infinity;
@@ -639,6 +677,7 @@
             this.generation++; this.anchor = null; this.running = false; this.rebuilding = false; this.cache.clear(); this.replayQueue = null; this.replayBatches = null;
             for (const source of this.managed) {
                 source.frames.clear(); source.parser.reset(); source.parser.frameCount = 0; source.parser.failCount = 0;
+                source.sampleRate?.reset?.({ keepRate: true });
                 source.errors.length = 0; source.errorBytes = 0; source.rebuilding = false; source.pin = null;
                 if (source.kind === 'protocol') {
                     source.parser.deferDecode = false;

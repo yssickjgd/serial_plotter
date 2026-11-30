@@ -120,6 +120,7 @@ body {
     scroll-padding-block: 8px;
 }
 #engine-channels > .engine-pane-body { overflow: hidden; }
+#engine-byte-parsing { display: contents; }
 .data-engine.engine-overview {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -924,12 +925,14 @@ input.channel-name-input {
 .serial-config-heading :is(h2, p) { margin: 0; overflow-wrap: anywhere; }
 .serial-manager-panel { display: flex; min-height: 0; min-width: 0; }
 .serial-manager-workspace {
-    flex: 1; display: grid; grid-template-columns: minmax(150px, 225px) minmax(0, 1fr); min-height: 0;
+    flex: 1; display: grid; grid-template-columns: min(var(--source-sidebar-width, 260px), 45%) 6px minmax(0, 1fr); min-height: 0;
 }
 .serial-source-sidebar {
     display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
-    min-width: 0; min-height: 0; border-inline-end: 1px solid var(--border);
+    min-width: 0; min-height: 0;
 }
+.serial-source-resizer { background: var(--border); cursor: col-resize; touch-action: none; user-select: none; }
+.serial-source-resizer:is(:hover, :focus-visible, .is-resizing) { background: var(--primary); outline: none; }
 .serial-source-sidebar > h3 { margin: 0; }
 #serial-source-nav { min-height: 0; overflow: auto; padding: 6px; }
 .serial-source-footer { padding: 8px; border-top: 1px solid var(--border); }
@@ -945,7 +948,10 @@ input.channel-name-input {
 .serial-config-header > .serial-config-actions { margin-inline-start: auto; }
 .serial-config-header > .serial-config-actions > button { white-space: nowrap; }
 .serial-source-nav-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px 4px; }
-.serial-source-nav-row > .serial-source-remove { width: auto; padding-inline: 6px; white-space: nowrap; }
+.serial-source-nav-actions { display: flex; gap: 4px; }
+.serial-source-nav-actions > button { width: auto; padding-inline: 6px; white-space: nowrap; }
+.serial-source-nav-row.drop-before { box-shadow: 0 2px inset var(--primary); }
+.serial-source-nav-row.drop-after { box-shadow: 0 -2px inset var(--primary); }
 .serial-source-nav-error { grid-column: 1 / -1; margin: 0 8px 4px; overflow-wrap: anywhere; }
 .serial-source-choice {
     display: grid; gap: 3px; width: 100%; padding: 7px 8px; text-align: start;
@@ -970,9 +976,9 @@ input.channel-name-input {
 .serial-config-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 @media (max-width: 600px) {
     .serial-manager-workspace { grid-template-columns: minmax(0, 1fr); }
+    .serial-source-resizer { display: none; }
     .serial-manager-workspace:not([data-show-details]) .serial-source-details,
     .serial-manager-workspace[data-show-details] .serial-source-sidebar { display: none; }
-    .serial-source-sidebar { border-inline-end: 0; }
     .connection-config-fields { flex-wrap: wrap; }
     .connection-config-fields > .input-group { flex-basis: 130px; }
 }

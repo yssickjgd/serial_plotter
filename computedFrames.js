@@ -98,7 +98,20 @@ class ComputedFrames {
         for (let i = Math.max(0, start); i < Math.min(end, this.length); i++) values.push(this.getValue(channel, i));
         return values;
     }
-    isSignal(channel) { return channel < this.raw.channelCount || this.engine.entries.get(channel + 1)?.definition.type === 'formula'; }
+    isSignal(channel) { return channel < (this.rawSignalCount ?? this.raw.channelCount) || this.engine.entries.get(channel + 1)?.definition.type === 'formula'; }
+    appendAudio(channels, timestamp, stepMs, order) {
+        const count = channels[0].length;
+        if (!this.definitions.some(definition => definition.type === 'formula')) {
+            this.raw.appendAudio(channels, timestamp, stepMs, order);
+            this.serial += count;
+            return;
+        }
+        const samples = new Float64Array(this.rawChannelCount).fill(NaN), bytes = new Uint8Array(0);
+        for (let i = 0; i < count; i++) {
+            for (let c = 0; c < channels.length; c++) samples[c] = channels[c][i];
+            this.append(samples, bytes, '', order + i, timestamp + i * stepMs);
+        }
+    }
     append(samples, ...metadata) {
         this.raw.append(samples, ...metadata); this.serial++;
         if (!this.definitions.some(definition => definition.type === 'formula')) return;

@@ -98,6 +98,7 @@
         draw(restoreFocus = true) {
             this.version++;
             this.refreshResolution = null;
+            this.windowStatus = null;
             const active = this.document.activeElement;
             const focused = restoreFocus && active?.id && (this.display.contains(active) || this.bindings.contains(active));
             const cursor = focused && ['text', 'search'].includes(active.type) ? [active.selectionStart, active.selectionEnd] : null;
@@ -109,14 +110,16 @@
                 parent.replaceChildren(error);
             }
             const content = this.widget.type !== 'histogram' ? this.group(this.display, '显示内容') : null;
-            if (this.options.setWindowPoints) {
+            if (this.options.setWindowSeconds) {
                 const group = this.group(this.display, '采样窗口');
-                const input = this.field(group, this.widget.type + '-window', '采样点数', 'number',
-                    this.options.windowPoints, value => this.options.setWindowPoints(value));
+                const input = this.field(group, this.widget.type + '-window', '采样窗口时长（s）', 'number',
+                    this.options.windowSeconds, value => this.options.setWindowSeconds(value));
                 const label = input.parentElement.querySelector('label');
                 label.textContent += ' ';
                 label.append(this.element('span', 'scope-badge', '全局共用'));
-                input.step = '1';
+                input.min = '0';
+                this.windowStatus = this.element('p', 'hint-text', this.options.windowStatus);
+                group.append(this.windowStatus);
             }
             if (this.widget.type === 'xy') this.xy(content);
             else if (this.widget.type === 'wavelet') this.wavelet(content);
@@ -447,7 +450,7 @@
                 return mode + '（最多 ' + maxColumns + ' 列' + saved + '）';
             });
             group.append(this.element('p', 'hint-text', '0 表示自动。时间列数用于整个采样窗口，例如 5000 个样点设为 1200 列，整窗就计算 1200 列。列数等于样点数时逐点计算。'));
-            group.append(this.element('p', 'hint-text', '频率行数或时间列数越多，需要处理的系数就越多。分辨率过高时，画面刷新可能变慢或卡顿。实时观察时可先减少频率行数。'));
+            group.append(this.element('p', 'hint-text', '自动列数使用规则步长，可缩短逆 FFT。手动列数精确按整窗分配样点，即使列数较少也可能更慢。实时观察时可将列数设为 0，并减少频率行数。'));
             this.refreshResolution = () => {
                 // Keep thumb positions mapped to the same settings throughout a drag as new samples arrive.
                 if (previewInput) return;
@@ -533,6 +536,15 @@
         panel.widget = null; panel.channels = []; panel.onUpdate = null; panel.options = {};
     }
     S.AnalysisInspector = { render, clear, closePickers: displayPane => panels.get(displayPane)?.closePickers(),
+        refreshSampling: (displayPane, widget, points, text) => {
+            const panel = panels.get(displayPane);
+            if (panel?.widget !== widget) return;
+            if (panel.options.windowPoints !== points) {
+                panel.options.windowPoints = points;
+                panel.refreshResolution?.();
+            }
+            if (panel.windowStatus && panel.windowStatus.textContent !== text) panel.windowStatus.textContent = text;
+        },
         refreshWaveletResolution: (displayPane, widget) => {
             const panel = panels.get(displayPane);
             if (panel?.widget === widget) panel.refreshResolution?.();

@@ -14,7 +14,8 @@ const widgetSymbolUtils = () => typeof module !== 'undefined' ? require('./confi
 const GLOBAL_DEFAULTS = {
     symbolVersion: 2,
     connType: 'serial', serialName: '主串口', serialBaud: '115200', serialData: '8', serialStop: '1', serialParity: 'none',
-    netHost: '127.0.0.1', netPort: '8081', netLocalPort: '', maxPoints: '60000', plotWindowPoints: '5000',
+    microphoneDeviceId: '', microphoneChannels: '1',
+    netHost: '127.0.0.1', netPort: '8081', netLocalPort: '', maxPoints: '60000', plotWindowSeconds: '5',
     maxRawFrameBytes: widgetLimits.defaultMaxRawFrameBytes, captureMemoryMiB: widgetLimits.maxCaptureMemoryMiB,
     captureVisibleOnly: false, rebuildHistory: true, channelsCount: '1', dataType: 'float32',
     endianness: 'little', enableHeader: false, headerHex: 'AB', enableFooter: true,
@@ -196,7 +197,13 @@ function normalizeConnectionSettings(input) {
     const result = { name, mode, baudRate: Number(baudRate), dataBits: Number(dataBits), stopBits: Number(stopBits),
         parity, host: typeof host === 'string' ? host.trim() : '', port: String(port).trim(),
         localPort: String(localPort).trim(), timeOffsetMs: Number(timeOffsetMs) };
-    if (!isSerialConnectionMode(mode)) widgetConfigUtils.parsePort(result.port);
+    if (mode === 'microphone') {
+        const { microphoneDeviceId = '', microphoneChannels = 1 } = input;
+        if (typeof microphoneDeviceId !== 'string' || microphoneDeviceId.length > 512)
+            throw new Error('麦克风设备标识无效');
+        result.microphoneDeviceId = microphoneDeviceId;
+        result.microphoneChannels = widgetConfigUtils.parseIntInRange(microphoneChannels, 1, 32, '麦克风声道数');
+    } else if (!isSerialConnectionMode(mode)) widgetConfigUtils.parsePort(result.port);
     if ((mode === 'tcp-client' || mode === 'udp') && !result.host) throw new Error('请输入远端地址');
     if (mode === 'udp' && result.localPort) widgetConfigUtils.parsePort(result.localPort);
     return result;
@@ -220,7 +227,8 @@ function normalizeConnectionSources(input = { nextNumber: 2, entries: [] }, glob
         throw new Error('接收来源配置无效');
     const entries = input.entries.map(entry => {
         const settings = normalizeConnectionSource(entry);
-        const channelCount = widgetConfigUtils.parseIntInRange(entry.channelCount ?? globals.channelsCount, 1, 65535, '来源通道数');
+        const channelCount = Math.max(settings.microphoneChannels ?? 1,
+            widgetConfigUtils.parseIntInRange(entry.channelCount ?? globals.channelsCount, 1, 65535, '来源通道数'));
         const local = { ...globals, channelsCount: String(channelCount),
             channelNames: entry.channelNames ?? [], channelColors: entry.channelColors ?? [],
             channelDefinitions: entry.channelDefinitions ?? [], channelRecords: entry.channelRecords ?? [] };
@@ -256,7 +264,15 @@ function normalizeConnectionSources(input = { nextNumber: 2, entries: [] }, glob
         bridgeIds.add(binding.id); bridgePaths.add(binding.path);
         return { id: binding.id, path: binding.path, identity: binding.identity };
     });
-    return { nextNumber: input.nextNumber, entries, bindings: normalizedBindings, bridgeBindings: normalizedBridgeBindings };
+    const sourceIds = ['primary', ...ids], available = new Set(sourceIds);
+    if (input.order !== undefined && (!Array.isArray(input.order) || input.order.some(id => typeof id !== 'string')))
+        throw new Error('通讯来源排序无效');
+    const order = [...new Set([...(input.order ?? []).filter(id => available.has(id)), ...sourceIds])];
+    const sidebarWidth = input.sidebarWidth ?? widgetLimits.defaultSourceSidebarWidth;
+    if (!Number.isInteger(sidebarWidth) || sidebarWidth < widgetLimits.minSourceSidebarWidth || sidebarWidth > widgetLimits.maxSourceSidebarWidth)
+        throw new Error('通讯来源栏宽无效');
+    return { nextNumber: input.nextNumber, entries, bindings: normalizedBindings, bridgeBindings: normalizedBridgeBindings,
+        order, sidebarWidth };
 }
 
 function normalizeChannelConfiguration(globals, symbolVersion) {
@@ -291,11 +307,16 @@ function validateWorkspaceConfig(config) {
         config.widgets.find(widget => widget?.type === 'byte');
     globals.textEncoding = config.global.textEncoding ?? legacyText?.settings?.textEncoding ?? 'utf-8';
     globals.textBoundary = config.global.textBoundary ?? legacyText?.settings?.textBoundary ?? 'idle';
-    const windowPoints = config.global.plotWindowPoints ??
-        legacyWindowPoints(config.widgets.find(widget => widget?.type === 'wave')?.settings) ?? GLOBAL_DEFAULTS.plotWindowPoints;
+    const windowPoints = config.global.plotWindowSeconds === undefined ? config.global.plotWindowPoints ??
+        legacyWindowPoints(config.widgets.find(widget => widget?.type === 'wave')?.settings) : undefined;
     widgetConfigUtils.validateConfig({ plotWindowPoints: windowPoints });
-    globals.plotWindowPoints = String(Math.min(Number(windowPoints), Number(globals.maxPoints)));
+    globals.plotWindowSeconds = String(widgetConfigUtils.parsePlotWindowSeconds(globals.plotWindowSeconds));
     widgetConfigUtils.validateConfig(globals);
+    if (globals.connType === 'microphone') {
+        const microphone = normalizeConnectionSettings({ mode: 'microphone', name: globals.serialName,
+            microphoneDeviceId: globals.microphoneDeviceId, microphoneChannels: globals.microphoneChannels });
+        globals.channelsCount = String(Math.max(Number(globals.channelsCount), microphone.microphoneChannels));
+    }
     if (!Number.isSafeInteger(globals.maxRawFrameBytes) || globals.maxRawFrameBytes < 64 || globals.maxRawFrameBytes > 64 * 1024 * 1024)
         throw new Error('原始帧分段上限需为 64–67108864 字节的整数');
     normalizeChannelConfiguration(globals, config.global.symbolVersion);
@@ -428,6 +449,13 @@ function validateWorkspaceConfig(config) {
         throw new Error('界面布局尺寸或收起状态无效');
     const migration = widgetSymbolUtils().migrateEngineSymbols(config.dataEngine);
     const dataEngine = engineApi.normalizeDataEngine(migration.settings, globals);
+    if (windowPoints !== undefined) {
+        const timing = workspaceChannels.timebases.primary;
+        const rate = globals.connType === 'microphone' ? widgetLimits.microphoneSampleRate :
+            dataEngine.mode === 'Self_Defined_Frame' ? dataEngine.synchronization.sampleRate :
+                timing?.mode === 'fixed' ? timing.sampleRate : widgetLimits.referenceSampleRate;
+        globals.plotWindowSeconds = String(Math.min(Number(windowPoints), Number(globals.maxPoints)) / rate);
+    }
     if (send.protocol) send.protocol = widgetSymbolUtils().migrateCommandSymbols(send.protocol, migration.renamesByProtocol);
     const migrateCommands = nodes => nodes.forEach(node => {
         if (node.protocol) node.protocol = widgetSymbolUtils().migrateCommandSymbols(node.protocol, migration.renamesByProtocol);
@@ -450,13 +478,14 @@ function migrateWorkspaceConfig(legacy, legacyLayout) {
         widgets: [], workspace: { step: 10, rects: {} }, nextNumber: 1
     });
     widgetConfigUtils.validateConfig(legacy);
-    const legacyDefaults = { ...GLOBAL_DEFAULTS, maxPoints: '1000', plotWindowPoints: '1000', captureMemoryMiB: 4096,
+    const legacyDefaults = { ...GLOBAL_DEFAULTS, maxPoints: '1000', captureMemoryMiB: 4096,
         enableHeader: true, enableFooter: false, footerHex: '0D 0A' };
     const globals = { ...pick(legacy, legacyDefaults), symbolVersion: legacy.symbolVersion,
         channelNames: legacy.channels?.map((channel, index) => channel.name ?? `CH${String(index + 1).padStart(5, '0')}`) ?? ['CH00001'] };
-    globals.plotWindowPoints = String(Math.min(Number(legacyWindowPoints(legacy) ?? legacyDefaults.plotWindowPoints), Number(globals.maxPoints)));
+    const legacyPoints = Math.min(Number(legacyWindowPoints(legacy) ?? 1000), Number(globals.maxPoints));
+    globals.plotWindowSeconds = String(legacy.plotWindowSeconds ?? legacyPoints / widgetLimits.referenceSampleRate);
     const waveSettings = {
-        plotResponseTimePoints: legacy.plotResponseTimePoints ?? legacy.plotResponsePoints ?? globals.plotWindowPoints,
+        plotResponseTimePoints: legacy.plotResponseTimePoints ?? legacy.plotResponsePoints ?? String(legacyPoints),
         plotResponseSampleRate: '0', ...legacy
     };
     const widgets = [

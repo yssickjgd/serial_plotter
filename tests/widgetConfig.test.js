@@ -56,15 +56,15 @@ test('command sending defaults migrate and nested commands roundtrip without wea
     assert.throws(() => validateWorkspaceConfig(config), /发送/);
 });
 
-test('legacy separate response counts merge by the previously displayed object and save only the shared count', () => {
+test('legacy separate response counts migrate to the shared duration', () => {
     for (const [plotContent, expected] of [['samples', '64'], ['response', '128']]) {
         const config = migrateWorkspaceConfig(null);
-        delete config.global.plotWindowPoints;
+        delete config.global.plotWindowSeconds;
         config.widgets = [{ id: 'wave-1', type: 'wave', title: 'wave', settings: {
             plotContent, plotWindowPoints: '64', plotResponsePoints: '128'
         } }];
         const normalized = validateWorkspaceConfig(config);
-        assert.equal(normalized.global.plotWindowPoints, expected);
+        assert.equal(normalized.global.plotWindowSeconds, String(Number(expected) / 1000));
         assert.equal(Object.hasOwn(normalized.widgets[0].settings, 'plotWindowPoints'), false);
         assert.equal(Object.hasOwn(normalized.widgets[0].settings, 'plotResponsePoints'), false);
         assert.deepEqual(validateWorkspaceConfig(normalized), normalized);
@@ -72,23 +72,34 @@ test('legacy separate response counts merge by the previously displayed object a
         assert.throws(() => validateWorkspaceConfig(config), /采样点数/);
     }
     const flat = migrateWorkspaceConfig({ plotContent: 'response', plotWindowPoints: '64', plotResponsePoints: '128' });
-    assert.equal(flat.global.plotWindowPoints, '128');
+    assert.equal(flat.global.plotWindowSeconds, '0.128');
 });
 
 test('global window count takes priority while older multi-wave configurations migrate the first waveform', () => {
     const config = migrateWorkspaceConfig(null);
-    delete config.global.plotWindowPoints;
+    delete config.global.plotWindowSeconds;
     config.widgets = [
         { id: 'wave-1', type: 'wave', title: 'first', settings: { plotWindowPoints: '64' } },
         { id: 'wave-2', type: 'wave', title: 'second', settings: { plotWindowPoints: '128' } }
     ];
-    assert.equal(validateWorkspaceConfig(config).global.plotWindowPoints, '64');
+    assert.equal(validateWorkspaceConfig(config).global.plotWindowSeconds, '0.064');
     config.global.plotWindowPoints = '256';
     const result = validateWorkspaceConfig(config);
-    assert.equal(result.global.plotWindowPoints, '256');
+    assert.equal(result.global.plotWindowSeconds, '0.256');
     assert.ok(result.widgets.every(widget => !Object.hasOwn(widget.settings, 'plotWindowPoints')));
     config.global.plotWindowPoints = '0';
     assert.throws(() => validateWorkspaceConfig(config), /采样点数/);
+});
+
+test('a legacy window uses the saved primary frame rate when converting points to seconds', () => {
+    const config = migrateWorkspaceConfig(null);
+    delete config.global.plotWindowSeconds;
+    config.global.plotWindowPoints = '8000';
+    config.workspaceChannels.timebases.primary = { mode: 'fixed', sampleRate: 2000 };
+    assert.equal(validateWorkspaceConfig(config).global.plotWindowSeconds, '4');
+    config.global.connType = 'microphone';
+    config.global.plotWindowPoints = '12000';
+    assert.equal(validateWorkspaceConfig(config).global.plotWindowSeconds, '0.25');
 });
 
 test('fresh workspace is empty; legacy configuration migrates both monitors with independent settings', () => {
@@ -131,7 +142,7 @@ test('capacity clamps the global wave window while other settings remain indepen
     const config = migrateWorkspaceConfig({ maxPoints: '100' });
     config.widgets.push({ ...config.widgets[0], id: 'wave-2', settings: { plotWindowPoints: '500', plotFftWindow: 'blackman' } });
     const result = validateWorkspaceConfig(config);
-    assert.equal(result.global.plotWindowPoints, '100');
+    assert.equal(result.global.plotWindowSeconds, '0.1');
     assert.equal(Object.hasOwn(result.widgets[2].settings, 'plotWindowPoints'), false);
     assert.equal(result.widgets[0].settings.plotFftWindow, 'hann');
 });

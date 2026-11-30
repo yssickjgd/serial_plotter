@@ -10,7 +10,7 @@
     function alignmentInput(capture) {
         const engine = capture.dataEngine;
         if (engine.mode === 'Raw_Data') return null;
-        const source = engine.mode === 'Self_Defined_Frame' ? engine.recordsSource : engine.arraySource;
+        const source = engine.mode === 'Self_Defined_Frame' ? engine.recordsSource : engine.pcmSource ?? engine.arraySource;
         return source?.rebuilding ? null : source;
     }
     // Bulk reads start with binary searches and carry both cursors through
@@ -601,16 +601,17 @@
             this.appliedTimebases[id] = timing;
             const engine = capture.dataEngine;
             if (engine.mode === 'Raw_Data' || !this.mappings.some(entry => entry.sourceId === id)) return;
-            const source = engine.mode === 'Self_Defined_Frame' ? engine.recordsSource : engine.arraySource;
+            const source = alignmentInput(capture);
             if (!source || source.rebuilding) return;
             const frames = source.frames;
             const last = frames.frameOrdinalAt(frames.length - 1);
             const existing = this.cursors.get(id);
             if (!existing && !Number.isFinite(last)) return;
-            const cursor = existing ?? this.createCursor(id, source, capture.epoch, previousTiming, previousOffset);
+            const cursor = existing ?? this.createCursor(id, source, capture.epoch,
+                engine.audioInput ? S.normalizeSourceTimebase() : previousTiming, previousOffset);
             this.cursors.set(id, cursor);
             const from = Number.isFinite(last) ? last + 1 : (cursor.readFrame ?? -1) + 1;
-            const change = { from, timing, offset: settings.timeOffsetMs ?? 0 };
+            const change = { from, timing: engine.audioInput ? S.normalizeSourceTimebase() : timing, offset: settings.timeOffsetMs ?? 0 };
             if (cursor.timebaseChanges.at(-1)?.from === from) cursor.timebaseChanges.pop();
             cursor.timebaseChanges.push(change);
             cursor.timebaseChanged = true;
@@ -680,7 +681,7 @@
                     return this.collect(connections, cutoff, limit, boundaries);
                 }
                 const cursor = previous ?? this.createCursor(settings.id, source, capture.epoch,
-                    this.timebases[settings.id], settings.timeOffsetMs ?? 0);
+                    engine.audioInput ? S.normalizeSourceTimebase() : this.timebases[settings.id], settings.timeOffsetMs ?? 0);
                 const groups = protocol ? engine.syncSource?.frames.channelPacketGroups : null;
                 if (cursor.packetGroups !== groups) {
                     for (const [global, local] of columns)
