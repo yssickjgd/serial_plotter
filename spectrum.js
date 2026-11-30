@@ -108,13 +108,12 @@ function windowCoefficient(type, index, length) {
 }
 
 /** Windowed, coherent-gain-corrected one-sided amplitude spectrum. */
-function prepareFrequencySeries(values, removeDc = false, windowType = 'hann') {
+function prepareFrequencySeries(values, removeDc = false, windowType = 'hann', packedForward) {
     if (!FFT_WINDOWS.includes(windowType)) throw new RangeError('FFT 窗函数无效');
     if (values.length < 2) return { mags: [], dominantBin: 0, fftSize: 0 };
     if (!values.some(Number.isFinite)) return { mags: [], dominantBin: 0, fftSize: 0 };
     const fftSize = nextPow2(values.length);
-    const re = new Float64Array(fftSize);
-    const im = new Float64Array(fftSize);
+    const input = new Float64Array(packedForward ? values.length : fftSize);
     let mean = 0;
     if (removeDc) {
         let count = 0;
@@ -128,24 +127,41 @@ function prepareFrequencySeries(values, removeDc = false, windowType = 'hann') {
         const window = windowCoefficient(windowType, i, values.length);
         windowGain += window;
         if (Number.isFinite(values[i])) {
-            re[i] = (values[i] - mean) * window;
+            input[i] = (values[i] - mean) * window;
         }
     }
-    fftInPlace(re, im);
-    const mags = new Array((fftSize >> 1) + 1);
-    const phases = new Array(mags.length);
-    let dominantBin = 0, dominantMag = -Infinity;
+    let re, im;
+    if (packedForward) {
+        ({ real: re, imag: im } = packedForward(input, fftSize));
+    } else {
+        re = input;
+        im = new Float64Array(fftSize);
+        fftInPlace(re, im);
+    }
+    const ResultArray = packedForward ? Float64Array : Array;
+    const mags = new ResultArray((fftSize >> 1) + 1);
+    const phases = new ResultArray(mags.length);
+    let dominantBin = 0, dominantMag = -Infinity, runnerUp = -Infinity;
     for (let i = 0; i < mags.length; i++) {
         const oneSidedFactor = i === 0 || i === fftSize / 2 ? 1 : 2;
         const rawMagnitude = Math.hypot(re[i], im[i]);
+        if (packedForward && !Number.isFinite(rawMagnitude)) return prepareFrequencySeries(values, removeDc, windowType);
         const magnitude = rawMagnitude * oneSidedFactor / windowGain;
         mags[i] = magnitude;
         phases[i] = rawMagnitude > 0 ? Math.atan2(im[i], re[i]) * 180 / Math.PI : NaN;
-        if (rawMagnitude > dominantMag) { dominantMag = rawMagnitude; dominantBin = i; }
+        if (rawMagnitude > dominantMag) {
+            runnerUp = dominantMag;
+            dominantMag = rawMagnitude;
+            dominantBin = i;
+        } else if (rawMagnitude > runnerUp) runnerUp = rawMagnitude;
     }
+    // Numerically tied peaks can pick different bins under a different FFT
+    // evaluation order. Keep the workspace's established tie result.
+    if (packedForward && dominantMag > 0 && dominantMag - runnerUp <= dominantMag * 1e-12)
+        return prepareFrequencySeries(values, removeDc, windowType);
     const peak = mags[dominantBin];
     for (let i = 0; i < phases.length; i++) if (!(mags[i] > peak * 1e-12)) phases[i] = NaN;
-    return { mags, phases, dominantBin, fftSize };
+    return { mags, phases, dominantBin, fftSize, ...(packedForward && { fftBackend: 'v2' }) };
 }
 
 if (typeof module !== 'undefined') module.exports = {

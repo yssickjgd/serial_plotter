@@ -1,5 +1,14 @@
 export const fftSizeFor = count => 2 ** Math.ceil(Math.log2(Math.max(1, count)));
 
+/** Adapt a cached packed real plan to the workspace's spectrum preparation. */
+export function createPackedFftForward() {
+    let plan;
+    return (input, size) => {
+        if (plan?.size !== size) plan = new RealFFT(size);
+        return plan.forward(input);
+    };
+}
+
 /** Reused radix-2 plan. The inverse is unnormalized. */
 export class ComplexFFT {
     constructor(size) {

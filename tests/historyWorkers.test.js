@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { Worker: NodeWorker } = require('node:worker_threads');
 const { resolveObjectURL } = require('node:buffer');
+const { pathToFileURL } = require('node:url');
 
 function deferred() {
     let resolve;
@@ -745,6 +746,54 @@ test('FFT workers prepare shared logarithmic magnitudes and unwrapped phase with
             assert.deepEqual([...result.unwrappedPhases], unwrapPhaseDegrees(result.phases));
         }
     }
+});
+
+test('workspace V2 FFT keeps the source snapshot, windows, gap values and phase conventions', async t => {
+    const { HistoryWorkerPool } = loadPool();
+    const fftModule = pathToFileURL(path.resolve(__dirname, '../v2/dsp/fft.mjs')).href;
+    const workspace = new HistoryWorkerPool({ hardwareConcurrency: 4, workerFactory: nodeWorkerFactory(), fftModule });
+    const legacy = new HistoryWorkerPool({ hardwareConcurrency: 4, workerFactory: nodeWorkerFactory() });
+    t.after(() => { workspace.dispose(); legacy.dispose(); });
+    const values = Float64Array.from({ length: 5187 }, (_, i) =>
+        i % 131 === 0 ? NaN : 11 + Math.sin(i * .173) - .8 * Math.cos(i * .41) + .03 * Math.sin(i*i*.1));
+    const source = { channelCount: 1, version: 1 };
+    for (const windowType of ['rectangular', 'hann', 'hamming', 'blackman', 'flatTop']) {
+        for (const removeDc of [false, true]) {
+            const options = { channel: 0, start: 0, end: values.length, windowType, removeDc };
+            const latest = workspace.requestFft(source, options, () => values);
+            assert.equal(workspace.requestFft(source, options, () => assert.fail('the same controls must share a snapshot')), latest);
+            const expected = await legacy.requestFft(source, options, () => values);
+            const actual = await latest;
+            assert.equal(actual.fftBackend, 'v2');
+            assert.deepEqual([actual.dominantBin, actual.fftSize], [expected.dominantBin, expected.fftSize]);
+            for (let i = 0; i < actual.mags.length; i++) {
+                assert.ok(Math.abs(actual.mags[i] - expected.mags[i]) < 1e-10);
+                assert.equal(Number.isFinite(actual.phases[i]), Number.isFinite(expected.phases[i]));
+                if (Number.isFinite(expected.phases[i]))
+                    assert.ok(Math.abs(actual.unwrappedPhases[i] - expected.unwrappedPhases[i]) < 1e-5);
+            }
+        }
+    }
+    assert.equal(values.length, 5187);
+    assert.ok(Number.isNaN(values[131]));
+    const impulse = new Float64Array(4096);
+    impulse[3] = 1;
+    const task = { kind: 'fft', values: impulse, windowType: 'rectangular' };
+    const expected = await legacy.runTask(task);
+    const actual = await workspace.runTask(task);
+    assert.equal(actual.dominantBin, expected.dominantBin, 'a tied spectrum keeps the existing dominant-bin choice');
+});
+
+test('workspace FFT falls back when its module cannot load', async t => {
+    const { HistoryWorkerPool } = loadPool();
+    const fftModule = pathToFileURL(path.resolve(__dirname, '../v2/dsp/missing-fft.mjs')).href;
+    const pool = new HistoryWorkerPool({ hardwareConcurrency: 4, workerFactory: nodeWorkerFactory(), fftModule });
+    t.after(() => pool.dispose());
+    const values = Float64Array.from({ length: 4096 }, (_, i) => Math.sin(i*Math.PI/8));
+    const result = await pool.runTask({ kind: 'fft', values, windowType: 'hann' });
+    assert.equal(result.fftBackend, undefined);
+    assert.equal(result.dominantBin, 256);
+    assert.ok(Math.abs(result.mags[256] - 1) < 1e-6);
 });
 
 test('Hex assembly uses the worker budget and preserves every original input byte', async t => {

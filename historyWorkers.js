@@ -156,8 +156,9 @@ function createHistoryTaskProcessor(task, dependencies) {
         return {
             step() {
                 const spectrum = dependencies.prepareFrequencySeries(task.values,
-                    task.removeDc === true, task.windowType);
-                const mags = new Float64Array(spectrum.mags), phases = new Float64Array(spectrum.phases ?? []);
+                    task.removeDc === true, task.windowType, dependencies.packedForward);
+                const mags = spectrum.mags instanceof Float64Array ? spectrum.mags : new Float64Array(spectrum.mags);
+                const phases = spectrum.phases instanceof Float64Array ? spectrum.phases : new Float64Array(spectrum.phases ?? []);
                 const logMags = new Float64Array(mags.length);
                 for (let i = 0; i < mags.length; i++)
                     logMags[i] = mags[i] > 0 && Number.isFinite(mags[i]) ? Math.log10(mags[i]) : NaN;
@@ -329,7 +330,7 @@ function historyWorkerDependencies() {
 }
 
 /** Self-contained classic worker source; no network requests are needed for file:// use. */
-function buildHistoryWorkerSource(dependencies = historyWorkerDependencies()) {
+function buildHistoryWorkerSource(dependencies = historyWorkerDependencies(), fftModule) {
     const functions = ['normalizeTextEncoding', 'isFailedTextCharacter', 'visibleText', 'escapedText',
         'MappedTextDecoder', 'TextCharacterCounter', 'textCells', 'appendCompactTokens'];
     const display = typeof module !== 'undefined' ? require('./monitorDisplay') : globalThis.SerialPlotter.MonitorDisplay;
@@ -358,11 +359,20 @@ function buildHistoryWorkerSource(dependencies = historyWorkerDependencies()) {
             .map(name => dependencies.search[name].toString()).join('\n') + '\n' +
         validateProtocolHistoryTask.toString() + '\n' +
         'const gpuWavelet = (' + dependencies.gpu.createBackend.toString() + ')();\n' +
+        (fftModule ? `let packedFftModule;
+            function loadPackedFft() {
+                return packedFftModule ??= import(${JSON.stringify(fftModule)})
+                    .then(module => module.createPackedFftForward()).catch(() => null);
+            }
+        ` : '') +
         createHistoryTaskProcessor.toString() + `\nself.onmessage = async ({ data }) => {
             try {
+                const packedForward = ${fftModule ?
+                    "data.task.kind === 'fft' && data.task.values.length >= 4096 && data.task.values.length <= 2097152 ? await loadPackedFft() : null"
+                    : 'null'};
                 const processor = createHistoryTaskProcessor(data.task,
                     { TextCharacterCounter, MappedTextDecoder, textCells, appendCompactTokens,
-                        TYPE_LENGTH: HISTORY_TYPE_LENGTH, decodeNumericPayload, prepareFrequencySeries, unwrapPhaseDegrees,
+                        TYPE_LENGTH: HISTORY_TYPE_LENGTH, decodeNumericPayload, prepareFrequencySeries, unwrapPhaseDegrees, packedForward,
                         pairSpectrum, createWaveletProcessor,
                         Protocol, createMonitorSearchProcessor, scanTimestampRange, formatCsvExportRow, formatHexExportRecord });
                 if (data.reportProgress) {
@@ -425,6 +435,7 @@ class HistoryWorkerPool {
         this.maxWorkers = Number.isFinite(cores) && cores > 0 ? Math.max(0, Math.floor(cores) - 2) : 0;
         this.WorkerClass = Object.hasOwn(options, 'WorkerClass') ? options.WorkerClass : globalThis.Worker;
         this.workerFactory = options.workerFactory;
+        this.fftModule = options.fftModule ?? globalThis.SerialPlotter?.workspaceFftModule;
         this.available = this.maxWorkers > 0 && (typeof this.workerFactory === 'function' ||
             typeof this.WorkerClass === 'function' && typeof globalThis.Blob === 'function' &&
             typeof globalThis.URL?.createObjectURL === 'function');
@@ -910,7 +921,7 @@ class HistoryWorkerPool {
     }
 
     _createWorker() {
-        this.workerSource ??= buildHistoryWorkerSource();
+        this.workerSource ??= buildHistoryWorkerSource(undefined, this.fftModule);
         let worker;
         if (this.workerFactory) worker = this.workerFactory(this.workerSource);
         else {
