@@ -47,6 +47,7 @@ const plotElements = [...scope.querySelectorAll('.plot')];
 const options = new URLSearchParams(location.search);
 const solo = options.has('bench');
 const fullWavelet = solo && options.has('fullWavelet');
+const splitWaveletBands = !solo || !options.has('singleBandWorker');
 if (solo) document.body.classList.add('benchmark');
 const capture = new WorkerClient('./engineWorker.mjs');
 const workers = { spectrum: new WorkerClient('./dspWorker.mjs'), wavelet: new WorkerClient('./dspWorker.mjs') };
@@ -209,7 +210,7 @@ function requestAnalysis(type) {
         if (input.end === previous?.end && input.epoch === previous.epoch) return null;
         job.previous = undefined;
         return workers[type].request(type,{ window:input, width:panels[1]?.width ?? 850,
-            streamRevision:streaming ? current : undefined },[input.values.buffer]);
+            streamRevision:streaming ? current : undefined, splitBands:splitWaveletBands },[input.values.buffer]);
     }).then(reply => {
         if (!reply || current !== revision) return;
         const { result } = reply;

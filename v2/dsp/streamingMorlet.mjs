@@ -78,7 +78,7 @@ export class StreamingMorletTransform {
         this.epoch = epoch;
         this.inputFirst = inputFirst;
         this.first = first;
-        this.stats = { reused: 0, computed: 0, boundary: 0, exact: 0, rows: 0 };
+        this.stats = { reused: 0, computed: 0, boundary: 0, exact: 0, rows: 0, parallelBands: 0 };
         this.warmed = false;
         return { ...window, values };
     }
@@ -88,8 +88,8 @@ export class StreamingMorletTransform {
         return { ...result, streaming: this.stats };
     }
 
-    async calculateAsync(window, revision, transform) {
-        const result = await this.exact.calculateAsync(this.beginWindow(window, revision), this, transform);
+    async calculateAsync(window, revision, transform, splitBands = true) {
+        const result = await this.exact.calculateAsync(this.beginWindow(window, revision), this, transform, splitBands);
         return { ...result, streaming: { ...this.stats, parallel: !!transform.used && !transform.failed } };
     }
 

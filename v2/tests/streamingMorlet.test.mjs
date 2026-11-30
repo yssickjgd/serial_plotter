@@ -1,9 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MorletTransform } from '../dsp/morlet.mjs';
+import { MorletTransform, MorletBandBatch } from '../dsp/morlet.mjs';
 import { StreamingMorletTransform } from '../dsp/streamingMorlet.mjs';
 import { ParallelRealFFT } from '../dsp/parallelFFT.mjs';
 import { RealFFT } from '../dsp/fft.mjs';
+
+function attachFoldWorker(fft) {
+    const calculator = new MorletBandBatch();
+    fft.worker = {
+        postMessage(request, transfer) {
+            const message = structuredClone(request, { transfer });
+            queueMicrotask(() => this.onmessage({ data: calculator.run(message) }));
+        },
+        terminate() {}
+    };
+}
+
+test('the FFT Worker folds a balanced group of the widest remaining Morlet bands', async () => {
+    const size = 524288, folded = 256, fft = new ParallelRealFFT();
+    const spectrum = { real: Float64Array.from({length:size/2+1}, (_, i) => Math.sin(i*.07)),
+        imag: Float64Array.from({length:size/2+1}, (_, i) => Math.cos(i*.13)) };
+    const bands = Array.from({length:8}, (_, row) => ({ first:1, last:size/2, center:180000+9000*row }));
+    attachFoldWorker(fft);
+    for (let pass = 0; pass < 2; pass++) {
+        const job = fft.scheduleFolds(spectrum, size, folded, bands.map((band, row) => ({ row, band })));
+        assert.equal(job.rows.size, 4);
+        const output = await job.pending;
+        assert.equal(output.coefficients.length, job.rows.size * 2 * folded);
+        for (const [row, offset] of job.rows) for (const bin of [0, 13, folded-1]) {
+            let re = 0, im = 0;
+            for (let k = bin || folded; k <= size/2; k += folded) {
+                const ratio = k/bands[row].center;
+                const gain = Math.exp(-18*(ratio-1)**2)*-Math.expm1(-36*ratio)/-Math.expm1(-36)*(k === size/2 ? 1 : 2);
+                re += spectrum.real[k]*gain;
+                im += spectrum.imag[k]*gain;
+            }
+            assert.ok(Math.abs(output.coefficients[offset+bin]-re) < 1e-10);
+            assert.ok(Math.abs(output.coefficients[offset+folded+bin]-im) < 1e-10);
+        }
+    }
+});
 
 test('parallel FFT combines both halves exactly, including DC and Nyquist', async () => {
     const size = 524288, input = Float64Array.from({ length: 224311 }, (_, i) =>
@@ -33,8 +69,12 @@ test('parallel FFT combines both halves exactly, including DC and Nyquist', asyn
     }
 });
 
-test('streaming Morlet reuses settled cells and agrees with the whole window across gaps and edges', t => {
+test('streaming Morlet reuses settled cells and agrees with the whole window across gaps and edges', async t => {
     const exact = new MorletTransform(), stream = new StreamingMorletTransform();
+    const parallel = new ParallelRealFFT();
+    attachFoldWorker(parallel);
+    // Exercise the complete band dispatch and merge without a browser Worker in Node.
+    parallel.forward = async (plan, input) => plan.forward(input);
     const rate = 48000, visibleLength = 240000, history = 300000, stride = 1024;
     const tape = Float64Array.from({ length: history + 74 * stride }, (_, i) =>
         .8 * Math.sin(i * .053) + .3 * Math.cos(i * .829) + .06 * Math.sin(i * 3.07)
@@ -68,7 +108,14 @@ test('streaming Morlet reuses settled cells and agrees with the whole window acr
         const first = end - visibleLength, payloadFirst = n ? end - stride : inputFirst;
         const args = { rate, visibleLength, visibleStart: first - inputFirst, first, end, inputFirst,
             payloadFirst, epoch: 1, values: tape.subarray(payloadFirst, end) };
-        const actual = stream.calculate(args, 1);
+        const useParallel = n >= 65;
+        if (n === 70) parallel.worker.postMessage = () => { throw new Error('FFT Worker unavailable'); };
+        const actual = useParallel ? await stream.calculateAsync(args, 1, parallel) : stream.calculate(args, 1);
+        if (n === 65) assert.equal(actual.streaming.parallelBands, 4);
+        if (n === 70) {
+            assert.equal(parallel.failed, true);
+            assert.equal(actual.streaming.parallelBands, 0);
+        }
         highWater = Math.max(highWater, actual.streaming.reused);
         if ([0, 2, 65, 66, 68, 70].includes(n))
             check(actual, exact.calculate({ ...args, values: tape.subarray(inputFirst, end) }));
@@ -79,7 +126,7 @@ test('streaming Morlet reuses settled cells and agrees with the whole window acr
         const values = tape.subarray(inputFirst, end), cuts = [history - 10000];
         const args = { rate, visibleLength, visibleStart: history - visibleLength, first: end - visibleLength,
             end, inputFirst, payloadFirst: inputFirst, epoch: 2, values, cuts, edgeExtension };
-        const actual = stream.calculate(args, 2 + i);
+        const actual = await stream.calculateAsync(args, 2 + i, parallel);
         assert.equal(actual.streaming.reused, 0);
         check(actual, exact.calculate(args));
     }

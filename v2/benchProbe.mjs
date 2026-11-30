@@ -63,6 +63,7 @@ async function v2View(plotSize) {
         get plotSize() { const r=this.element.getBoundingClientRect(); return [Math.round(r.width),Math.round(r.height)]; },
         get element() { return document.querySelector('[data-plot="2"] .plot'); },
         set onPaint(fn) { v2.onPaint = fn ? () => fn(performance.now()) : null; },
+        set onAnalysis(fn) { v2.onAnalysis = fn ? (type, elapsed) => { if (type === 'wavelet') fn(elapsed); } : null; },
         backend: v2.gpu.backend,
         gpu: {vendor:v2.gpu.adapter?.vendor, architecture:v2.gpu.adapter?.architecture, fallback:v2.gpu.adapter?.isFallbackAdapter},
         check() { if(v2.gpu.error || v2.gpu.lost) throw Error(v2.gpu.error || v2.gpu.lost); }
@@ -89,11 +90,13 @@ export async function run(variant, plotSize) {
         const warmUntil = performance.now()+8000;
         while (!view.ready || !view.warm || performance.now()<warmUntil) {
             if (failed) throw failed;
-            if (performance.now()>warmUntil+18000) throw Error('Analysis warm up timed out');
+            if (performance.now()>warmUntil+18000)
+                throw Error('Analysis warm up timed out. ' + (document.getElementById('status')?.textContent ?? ''));
             await sleep(100);
         }
         let latest = view.end, advances = 0;
-        const lags = [], cellLags = [], interval = [];
+        const lags = [], cellLags = [], interval = [], analysisTime = [];
+        view.onAnalysis = elapsed => analysisTime.push(elapsed);
         let lastResult;
         const liveStart = performance.now();
         const sampleResult = setInterval(() => {
@@ -113,10 +116,12 @@ export async function run(variant, plotSize) {
         },10);
         await sleep(7000);
         clearInterval(sampleResult);
+        view.onAnalysis = null;
         const elapsed = performance.now()-liveStart;
         const output = { variant, backend:view.backend, gpu:view.gpu, canvasSize:view.canvasSize, plotSize:view.plotSize,
             advances, elapsed, fps:1000*advances/elapsed, lagMedian:quantile(lags,.5),
-            lagP95:quantile(lags,.95), lastCellLagP95:quantile(cellLags,.95), updateP95:quantile(interval,.95) };
+            lagP95:quantile(lags,.95), lastCellLagP95:quantile(cellLags,.95), updateP95:quantile(interval,.95),
+            analysisMedian:quantile(analysisTime,.5), analysisP95:quantile(analysisTime,.95) };
         const rows = view.result.frequencies.length, columns = view.result.columns;
         if (rows !== 96 || columns !== 469) throw Error('The steady-state grid differs');
         output.rows = rows; output.columns = columns;
@@ -143,7 +148,7 @@ export async function run(variant, plotSize) {
         if (failed) throw failed;
         view.check?.();
         if (latency.length < 25) throw Error('Too few interaction frames');
-        if (variant === 'v2-stream') {
+        if (variant === 'v2-stream' || variant === 'v2-previous') {
             clearInterval(timer);
             const actual = view.result;
             const { MorletTransform } = await import('./dsp/morlet.mjs');
@@ -158,6 +163,7 @@ export async function run(variant, plotSize) {
                 if (Number.isFinite(expected)) maxMagnitude = Math.max(maxMagnitude, Math.abs(found-expected)/reference.peak);
                 if (expected > 1e-4*reference.peak) {
                     const delta = actual.phase[i]-reference.phase[i];
+                    if (!Number.isFinite(delta)) throw Error('Missing phase at a valid grid point');
                     maxPhase = Math.max(maxPhase, Math.abs(Math.atan2(Math.sin(delta),Math.cos(delta))));
                 }
             }

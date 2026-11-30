@@ -7,12 +7,12 @@ import { viewportTrace } from './core/viewportTrace.mjs';
 const morlet = new MorletTransform(), streaming = new StreamingMorletTransform(), spectrum = new SpectrumTransform();
 const parallel = navigator.hardwareConcurrency >= 4 ? new ParallelRealFFT() : null;
 self.addEventListener('message', async ({ data }) => {
-    const { id, type, window, width, streamRevision } = data;
+    const { id, type, window, width, streamRevision, splitBands } = data;
     try {
         let result, transfer;
         if (type === 'wavelet') {
             if (streamRevision === undefined) result = morlet.calculate(window);
-            else if (parallel) result = await streaming.calculateAsync(window, streamRevision, parallel);
+            else if (parallel) result = await streaming.calculateAsync(window, streamRevision, parallel, splitBands);
             else result = streaming.calculate(window, streamRevision);
             transfer = ['frequencies', 'magnitude', 'phase', 'reference'].map(key => result[key].buffer);
         } else {

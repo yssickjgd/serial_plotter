@@ -1,8 +1,16 @@
 import { RealFFT } from './dsp/fft.mjs';
+import { MorletBandBatch } from './dsp/morlet.mjs';
 
 let fft;
-self.onmessage = ({ data: { size, samples, output } }) => {
+const morlet = new MorletBandBatch();
+self.onmessage = ({ data }) => {
     try {
+        if (data.type === 'fold') {
+            const result = morlet.run(data);
+            self.postMessage(result, [result.real.buffer, result.imag.buffer, result.coefficients.buffer]);
+            return;
+        }
+        const { size, samples, output } = data;
         if (fft?.size !== size) fft = new RealFFT(size);
         const spectrum = fft.forward(samples);
         const real = output.length ? new Float64Array(output[0]) : new Float64Array(spectrum.real.length);

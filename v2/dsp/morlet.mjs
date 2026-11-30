@@ -17,6 +17,49 @@ const startRatio = cutoffRatio(true), endRatio = cutoffRatio(false);
 export const morletContext = count => Math.ceil(count / minimumCycles);
 export const morletHop = count => fftSizeFor(Math.max(1, count / 768));
 
+function bandWeights(size, { first, last, center }) {
+    return Float64Array.from({ length: last - first + 1 }, (_, i) =>
+        weight((first + i) / center) * (first + i === size / 2 ? 1 : 2));
+}
+
+function foldBand(input, size, band, real, imag) {
+    const { first, last, center, weights } = band, mask = real.length - 1;
+    const sourceReal = input.real, sourceImag = input.imag;
+    if (weights) {
+        for (let bin = first, i = 0; bin <= last; bin++, i++) {
+            const target = bin & mask, gain = weights[i];
+            real[target] += sourceReal[bin] * gain;
+            imag[target] += sourceImag[bin] * gain;
+        }
+    } else {
+        for (let bin = first; bin <= last; bin++) {
+            const target = bin & mask, gain = weight(bin / center) * (bin === size / 2 ? 1 : 2);
+            real[target] += sourceReal[bin] * gain;
+            imag[target] += sourceImag[bin] * gain;
+        }
+    }
+}
+
+/** Worker-local weight cache for the widest exact bands. */
+export class MorletBandBatch {
+    run({ size, folded, bands, real, imag, output }) {
+        const key = [size, ...bands.flatMap(({ first, last, center }) => [first, last, center])].join('/');
+        if (key !== this.key) {
+            this.bands = bands.map(band => ({ ...band, weights: bandWeights(size, band) }));
+            this.key = key;
+        }
+        const coefficients = output ?? new Float64Array(bands.length * 2 * folded);
+        coefficients.fill(0);
+        const input = { real, imag };
+        this.bands.forEach((band, i) => {
+            const offset = i * 2 * folded;
+            foldBand(input, size, band, coefficients.subarray(offset, offset + folded),
+                coefficients.subarray(offset + folded, offset + 2 * folded));
+        });
+        return { coefficients, real, imag };
+    }
+}
+
 function prepareBank(size, frequencies, rate) {
     return Array.from(frequencies, frequency => {
         const center = frequency * size / rate;
@@ -87,12 +130,17 @@ export class MorletTransform {
         return next.value;
     }
 
-    async calculateAsync(options, streaming, transform) {
+    async calculateAsync(options, streaming, transform, splitBands) {
         const work = this.evaluate(options, streaming);
         let next = work.next();
         while (!next.done) {
-            const { forward, samples } = next.value;
-            next = work.next(await transform.forward(forward, samples));
+            const { forward, samples, filters, folded, completed } = next.value;
+            if (completed) next = work.next(await completed);
+            else {
+                const input = await transform.forward(forward, samples);
+                const remote = splitBands ? transform.scheduleFolds(input, forward.size, folded, filters) : null;
+                next = work.next({ ...input, remote });
+            }
         }
         return next.value;
     }
@@ -134,7 +182,7 @@ export class MorletTransform {
             const offset = alignment + left, stop = offset + length;
             const size = fftSizeFor(Math.max(hop, 2 * (stop + right)));
             const bank = this.bank(size, hop, rate, frequencies);
-            const { padded, forward, inverse, real, imag, filters } = bank;
+            const { padded, forward, real, imag, filters } = bank;
             const tiles = streaming?.prepare(bank, hop, rate, frequencies, columns);
             padded.set(values.subarray(start, end), offset);
             if (removeDc) for (let i = offset; i < stop; i++) padded[i] = padded[i] - dcReference - dcDelta;
@@ -150,8 +198,8 @@ export class MorletTransform {
             }
             padded.fill(0, 0, offset - left);
             let input;
-            const mask = real.length - 1;
             const base = (offset + visibleStart - start) / hop;
+            const exactRanges = [];
             for (let row = 0; row < rows; row++) {
                 const radius = Math.ceil(support * rate / frequencies[row]);
                 const firstColumn = Math.max(from, columnAt(start - left + radius));
@@ -163,42 +211,56 @@ export class MorletTransform {
                         start, end, offset, hop, visibleStart, firstColumn, lastColumn, row, radius, result });
                     continue;
                 }
-                if (!input) input = yield { forward, samples: padded.subarray(0, stop + right) };
+                if (!input) {
+                    const exactFilters = filters.flatMap((band, row) => !tiles?.[row] ? [{ row, band }] : []);
+                    input = yield { forward, samples: padded.subarray(0, stop + right), filters: exactFilters, folded: real.length };
+                }
                 if (streaming) streaming.stats.exact += lastColumn - firstColumn;
-                real.fill(0); imag.fill(0);
-                const band = filters[row], { first, last, center } = band;
-                const bytes = (last - first + 1) * 8;
-                if (!band.weights && bytes >= 0 && bytes <= bank.cacheLeft) {
-                    band.weights = Float64Array.from({ length: last - first + 1 }, (_, i) =>
-                        weight((first + i) / center) * (first + i === size / 2 ? 1 : 2));
-                    bank.cacheLeft -= bytes;
-                }
-                const weights = band.weights;
-                if (weights) {
-                    for (let bin = first; bin <= last; bin++) {
-                        const to = bin & mask, gain = weights[bin-first];
-                        real[to] += input.real[bin] * gain; imag[to] += input.imag[bin] * gain;
+                if (input.remote?.rows.has(row)) exactRanges.push({ row, firstColumn, lastColumn, radius });
+                else this.writeExactBand({ bank, input, base, size, row, firstColumn, lastColumn, radius,
+                    columns, hop, start, end, visibleStart, result });
+            }
+            if (input?.remote) {
+                const folded = yield { completed: input.remote.pending };
+                if (streaming && folded) streaming.stats.parallelBands += input.remote.rows.size;
+                for (const { row, firstColumn, lastColumn, radius } of exactRanges) {
+                    const offset = input.remote.rows.get(row);
+                    if (folded) {
+                        real.set(folded.coefficients.subarray(offset, offset + real.length));
+                        imag.set(folded.coefficients.subarray(offset + real.length, offset + 2 * real.length));
                     }
-                } else {
-                    for (let bin = first; bin <= last; bin++) {
-                        const to = bin & mask, gain = weight(bin / center) * (bin === size / 2 ? 1 : 2);
-                        real[to] += input.real[bin] * gain; imag[to] += input.imag[bin] * gain;
-                    }
-                }
-                inverse?.transform(real, imag, true);
-                for (let col = firstColumn; col < lastColumn; col++) {
-                    const cell = row * columns + col, sample = visibleStart + col * hop, index = base + col;
-                    const re = real[index], im = imag[index], square = re*re+im*im;
-                    const value = (square >= 2.2250738585072014e-308 && square < Infinity
-                        ? Math.sqrt(square) : Math.hypot(re,im)) / size;
-                    if (!Number.isFinite(value)) continue;
-                    magnitude[cell] = value;
-                    if (value > 0) phase[cell] = Math.atan2(imag[index], real[index]);
-                    reference[cell] = Number(sample - radius < start || sample + radius >= end);
-                    result.peak = Math.max(result.peak, value);
+                    this.writeExactBand({ bank, input:folded ? null : input, base, size, row, firstColumn, lastColumn, radius,
+                        columns, hop, start, end, visibleStart, result });
                 }
             }
         }
         return result;
+    }
+
+    writeExactBand({ bank, input, base, size, row, firstColumn, lastColumn, radius,
+        columns, hop, start, end, visibleStart, result }) {
+        const { inverse, real, imag, filters } = bank;
+        const { magnitude, phase, reference } = result;
+        if (input) {
+            real.fill(0); imag.fill(0);
+            const band = filters[row], bytes = (band.last - band.first + 1) * 8;
+            if (!band.weights && bytes >= 0 && bytes <= bank.cacheLeft) {
+                band.weights = bandWeights(size, band);
+                bank.cacheLeft -= bytes;
+            }
+            foldBand(input, size, band, real, imag);
+        }
+        inverse?.transform(real, imag, true);
+        for (let col = firstColumn; col < lastColumn; col++) {
+            const cell = row * columns + col, sample = visibleStart + col * hop, index = base + col;
+            const re = real[index], im = imag[index], square = re*re+im*im;
+            const value = (square >= 2.2250738585072014e-308 && square < Infinity
+                ? Math.sqrt(square) : Math.hypot(re,im)) / size;
+            if (!Number.isFinite(value)) continue;
+            magnitude[cell] = value;
+            if (value > 0) phase[cell] = Math.atan2(im, re);
+            reference[cell] = Number(sample - radius < start || sample + radius >= end);
+            result.peak = Math.max(result.peak, value);
+        }
     }
 }
