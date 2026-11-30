@@ -19,6 +19,7 @@ class CaptureService {
         if (options.setTimeout) this.parserOptions.setTimeout = options.setTimeout;
         if (options.clearTimeout) this.parserOptions.clearTimeout = options.clearTimeout;
         this.yieldControl = options.yieldControl;
+        this.numericBatchDecoder = options.numericBatchDecoder;
         this.channelDefinitions = options.channelDefinitions ?? [];
         this.channelNames = options.channelNames ?? options.numericFormat?.channelNames ?? [];
         this.onChange = options.onChange ?? (() => {});
@@ -328,17 +329,20 @@ class CaptureService {
 
     _workerReplayOptions(source, length) {
         const pool = this.workerPool;
-        if (length < 524288 || !pool.available) return {};
-        const options = { maxPendingDecodes: Math.max(1, pool.workerLimit ?? pool.maxWorkers) };
+        const remote = source.kind === 'numeric' && this.numericBatchDecoder?.state === 'bound' ? this.numericBatchDecoder : null;
+        if (length < 524288 || (!remote && !pool.available)) return {};
+        const options = { maxPendingDecodes: remote ? 1 : Math.max(1, pool.workerLimit ?? pool.maxWorkers) };
         if (source.kind === 'numeric') options.decodeBatch = records => {
             const format = source.format, frameLength = records[0].bytes.length;
             const bytes = new Uint8Array(records.length * frameLength);
             records.forEach((record, i) => bytes.set(record.bytes, i * frameLength));
             const headerLength = format.enableHeader !== false
                 ? captureServiceDependencies.DataParser.hexToBytes(format.headerHex).length : 0;
-            return pool.runTask({ kind: 'numeric', bytes, frameLength, headerLength,
+            const task = { kind: 'numeric', bytes, frameLength, headerLength,
                 channels: Number(format.channelsCount), type: format.dataType,
-                littleEndian: format.isLittleEndian !== false });
+                littleEndian: format.isLittleEndian !== false };
+            const decodeLocally = () => pool.runTask(task);
+            return remote?.state === 'bound' ? remote.decodeArrayBatch(task).catch(decodeLocally) : decodeLocally();
         };
         else if (source.format.captureMode === 'hex' && !source.format.arrayFraming && !source.format.protocolFraming) options.assembleRawBatch = records =>
             pool.runTask({ kind: 'hex-assemble', bytes: new Uint8Array(0), parts: records.flatMap(record => record.parts) });

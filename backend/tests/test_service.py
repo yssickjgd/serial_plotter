@@ -136,6 +136,38 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(delta["columns"], exact["columns"])
             self.assertEqual(subset, full)
 
+    async def test_array_batch_decodes_big_endian_payloads_without_touching_frame_boundaries(self):
+        async with await self.peer() as peer:
+            self.assertTrue((await self.pair(peer))["ok"])
+            first = b"\xAB" + struct.pack(">qq", -9007199254740993, 7) + b"\xF3"
+            second = b"\xAB" + struct.pack(">qq", 2**63 - 1, -6) + b"\xF3"
+            header = {"cmd": "decode-array-batch", "id": 3, "type": "int64", "littleEndian": False,
+                      "frameLength": 18, "headerLength": 1, "channels": 2}
+            await peer.send_bytes(pack(header, first + second))
+            response = await peer.receive()
+            self.assertIsInstance(response.data, bytes, response.data)
+            reply, data = unpack(response.data)
+            self.assertEqual(reply["samples"], 4)
+            self.assertEqual(struct.unpack("<4d", data), (-9007199254740992.0, 7., float(2**63), -6.))
+            await peer.send_bytes(pack(header, first + second[:-1]))
+            self.assertFalse((await peer.receive_json())["ok"])
+
+    async def test_array_batch_preserves_float_special_values_and_unsigned_payloads(self):
+        async with await self.peer() as peer:
+            self.assertTrue((await self.pair(peer))["ok"])
+            header = {"cmd": "decode-array-batch", "id": 3, "type": "float32", "littleEndian": True,
+                      "frameLength": 17, "headerLength": 0, "channels": 4}
+            raw = struct.pack("<4f", float("inf"), float("nan"), -0., -2.5) + b"\xCD"
+            await peer.send_bytes(pack(header, raw))
+            _, data = unpack((await peer.receive()).data)
+            values = np.frombuffer(data, dtype="<f8")
+            np.testing.assert_array_equal(values, [np.inf, np.nan, -0., -2.5])
+            self.assertTrue(np.signbit(values[2]))
+            await peer.send_bytes(pack({**header, "type": "uint32", "channels": 1, "frameLength": 4},
+                                       struct.pack("<I", 2**32 - 1)))
+            _, data = unpack((await peer.receive()).data)
+            self.assertEqual(struct.unpack("<d", data), (4294967295.0,))
+
     def test_binary_header_validation(self):
         packet = pack({"event": "bytes"}, b"\xff")
         self.assertEqual((4 + struct.unpack_from("<I", packet)[0]) % 8, 0)

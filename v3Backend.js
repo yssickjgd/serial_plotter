@@ -136,6 +136,17 @@
             const { header } = await this.request({ cmd: 'list', kind });
             return header.devices;
         }
+
+        async decodeArrayBatch({ bytes, frameLength, headerLength, channels, type, littleEndian }) {
+            const { header, payload } = await this.request({
+                cmd: 'decode-array-batch', frameLength, headerLength, channels, type, littleEndian
+            }, bytes);
+            const samples = bytes.length / frameLength * channels;
+            if (header.samples !== samples || !payload || payload.byteLength !== samples * 8)
+                throw new Error('Python 返回的数值数组长度与原始帧不一致');
+            const aligned = payload.byteOffset % 8 ? payload.slice() : payload;
+            return new Float64Array(aligned.buffer, aligned.byteOffset, samples);
+        }
     }
 
     class PythonSource {

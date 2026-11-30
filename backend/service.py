@@ -258,6 +258,9 @@ class Backend:
         if operation == "release":
             await self.release()
             return {}, None
+        if operation == "decode-array-batch":
+            from .array_decode import decode_array_batch
+            return await asyncio.to_thread(decode_array_batch, header, payload)
         if operation == "wavelet":
             if self.wavelet_pending is not None and not self.wavelet_pending.done():
                 raise RequestError("已有小波任务正在计算", "busy")
@@ -389,7 +392,7 @@ async def session_endpoint(request):
                     continue
                 if len(tasks) >= 48:
                     raise RequestError("后台任务过多", "busy")
-                if header.get("cmd") == "wavelet":
+                if header.get("cmd") in ("wavelet", "decode-array-batch"):
                     task = asyncio.create_task(run(header, payload,
                                                    time.time_ns() / 1_000_000 if "clientSentMs" in header else None))
                     tasks.add(task)

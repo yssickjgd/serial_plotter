@@ -454,6 +454,35 @@ test('large numeric raw and text replays use one worker budget and preserve resu
     assert.equal(s.workerPool.disposed, false);
 });
 
+test('bound Python rebuild preserves raw 64-bit values and falls back if a batch fails', async t => {
+    const format = { ...numericFormat, enableHeader: true, headerHex: 'AB',
+        enableFooter: true, footerHex: 'CD', dataType: 'uint64', isLittleEndian: false };
+    const frame = Uint8Array.of(0xab, 0, 0x20, 0, 0, 0, 0, 0, 1, 0xcd);
+    const input = new Uint8Array(524290);
+    for (let position = 0; position < input.length; position += frame.length) input.set(frame, position);
+    let calls = 0;
+    const numericBatchDecoder = { state: 'bound', async decodeArrayBatch(task) {
+        calls++;
+        assert.equal(task.type, 'uint64');
+        assert.equal(task.littleEndian, false);
+        assert.equal(task.frameLength, frame.length);
+        assert.equal(task.headerLength, 1);
+        if (calls === 1) throw new Error('backend disconnected');
+        return new Float64Array(task.bytes.length / task.frameLength).fill(9007199254740992);
+    } };
+    const s = service({ numericFormat: format, numericBatchDecoder, capacity: 1024 });
+    t.after(() => s.dispose());
+    s.receive(input, { timestamp: 123 });
+    await s.updateNumericFormat(format, { rebuild: true });
+    const source = s.numericSource, end = source.frames.length - 1;
+    assert.ok(calls > 1);
+    assert.equal(source.parser.frameCount, input.length / frame.length);
+    assert.equal(source.frames.getValue(0, end), 9007199254740992);
+    assert.equal(source.frames.getTimingValue(0, end), 9007199254740993n);
+    assert.deepEqual(source.frames.rawBytesAt(end), frame);
+    assert.equal(source.frames.timestampAt(end), 123);
+});
+
 for (const boundary of ['endStream', 'pause']) test(`${boundary} during final worker decode flushes the numeric tail before live handoff`, async t => {
     let release, entered;
     const started = new Promise(resolve => { entered = resolve; });

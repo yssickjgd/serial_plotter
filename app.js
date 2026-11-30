@@ -396,6 +396,7 @@ async function startSerialPlotterApplication() {
     const microphoneHub = new S.MicrophoneHub();
     const v3Mode = typeof URLSearchParams === 'function' && new URLSearchParams(globalThis.location?.search ?? '').get('engine') === 'v3';
     const python = v3Mode ? new S.PythonBackendClient({ onState: pythonStatusChanged }) : null;
+    service.numericBatchDecoder = python;
     const pythonWavelet = python ? new S.PythonWaveletBackend(python) : null;
     if (python) S.pythonWaveletBackend = pythonWavelet;
     let pythonAvailable = false, pythonBindingSource = null;
@@ -918,6 +919,7 @@ async function startSerialPlotterApplication() {
         local.rebuildHistory = settings.rebuildHistory ?? globals.rebuildHistory;
         const capture = new S.CaptureService({
             workerPool: service.workerPool, ownsWorkerPool: false,
+            numericBatchDecoder: python,
             numericFormat: { ...local, ...settings.engine.array }, catalogCount: Number(local.channelsCount),
             channelNames: local.channelNames, channelDefinitions: local.channelDefinitions,
             capacity: Number(globals.maxPoints), maxRawFrameBytes: globals.maxRawFrameBytes, memoryLimitBytes: limit,
