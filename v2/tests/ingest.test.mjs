@@ -38,4 +38,14 @@ test('a worker prepares context and preserves serial or PCM gaps for analysis', 
     const window = await send('analysis', { channel: 0, count: 4, context: 2 });
     assert.deepEqual([window.first, window.end, window.visibleStart, window.visibleLength, window.rate], [2, 6, 2, 4, 48000]);
     assert.deepEqual([...window.values], [1, 2, NaN, NaN, 5, 6]);
+    await send('append', { first: 7, planes: [Float32Array.of(8, 9, 10, 11)] });
+    const previous = { end: window.end, epoch: window.epoch, visibleLength: window.visibleLength };
+    const delta = await send('analysis', { channel: 0, count: 4, context: 2, previous, hop: 2 });
+    assert.deepEqual([delta.first, delta.end, delta.inputFirst, delta.payloadFirst], [6, 10, 4, 6]);
+    assert.deepEqual([...delta.values], [NaN, 8, 9, 10]);
+    await send('reset', {});
+    await send('append', { first: 9, planes: [Float32Array.of(19, 20, 21)] });
+    const reset = await send('analysis', { channel: 0, count: 4, context: 2, previous, hop: 2 });
+    assert.deepEqual([reset.inputFirst, reset.payloadFirst], [9, 9]);
+    assert.deepEqual([...reset.values], [19, 20, 21]);
 });

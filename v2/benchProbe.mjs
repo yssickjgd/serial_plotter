@@ -93,7 +93,7 @@ export async function run(variant, plotSize) {
             await sleep(100);
         }
         let latest = view.end, advances = 0;
-        const lags = [], interval = [];
+        const lags = [], cellLags = [], interval = [];
         let lastResult;
         const liveStart = performance.now();
         const sampleResult = setInterval(() => {
@@ -102,17 +102,25 @@ export async function run(variant, plotSize) {
                 if (lastResult !== undefined) interval.push(performance.now()-lastResult);
                 lastResult = performance.now();
             }
-            if (latest > 0) lags.push(1000*Math.max(0,acknowledged-latest)/rate);
+            if (latest > 0) {
+                lags.push(1000*Math.max(0,acknowledged-latest)/rate);
+                if (variant !== 'main') {
+                    const { columns, hop } = view.result;
+                    const center = latest - count + (columns - 1) * hop;
+                    cellLags.push(1000*Math.max(0,acknowledged - 1 - center)/rate);
+                }
+            }
         },10);
         await sleep(7000);
         clearInterval(sampleResult);
         const elapsed = performance.now()-liveStart;
         const output = { variant, backend:view.backend, gpu:view.gpu, canvasSize:view.canvasSize, plotSize:view.plotSize,
             advances, elapsed, fps:1000*advances/elapsed, lagMedian:quantile(lags,.5),
-            lagP95:quantile(lags,.95), updateP95:quantile(interval,.95) };
+            lagP95:quantile(lags,.95), lastCellLagP95:quantile(cellLags,.95), updateP95:quantile(interval,.95) };
         const rows = view.result.frequencies.length, columns = view.result.columns;
         if (rows !== 96 || columns !== 469) throw Error('The steady-state grid differs');
         output.rows = rows; output.columns = columns;
+        if (view.result.streaming) output.streaming = view.result.streaming;
 
         // Keep capture running during the same modest wheel zoom and pointer motion.
         let step = 0, lastPaint, requested = 0;
@@ -135,6 +143,28 @@ export async function run(variant, plotSize) {
         if (failed) throw failed;
         view.check?.();
         if (latency.length < 25) throw Error('Too few interaction frames');
+        if (variant === 'v2-stream') {
+            clearInterval(timer);
+            const actual = view.result;
+            const { MorletTransform } = await import('./dsp/morlet.mjs');
+            const reference = new MorletTransform().calculate({
+                rate, values: tape(actual.end-history,history), visibleStart:history-count, visibleLength:count
+            });
+            let maxMagnitude = 0, maxPhase = 0;
+            for (let i = 0; i < actual.magnitude.length; i++) {
+                const expected = reference.magnitude[i], found = actual.magnitude[i];
+                if (actual.reference[i] !== reference.reference[i] || Number.isFinite(found) !== Number.isFinite(expected))
+                    throw Error('Streaming grid differs from the exact validity or edge mask');
+                if (Number.isFinite(expected)) maxMagnitude = Math.max(maxMagnitude, Math.abs(found-expected)/reference.peak);
+                if (expected > 1e-4*reference.peak) {
+                    const delta = actual.phase[i]-reference.phase[i];
+                    maxPhase = Math.max(maxPhase, Math.abs(Math.atan2(Math.sin(delta),Math.cos(delta))));
+                }
+            }
+            if (maxMagnitude >= 1e-8 || maxPhase >= 1e-5)
+                throw Error(`Streaming coefficient differs from exact reference (magnitude ${maxMagnitude}, phase ${maxPhase})`);
+            output.coefficients = { cells:actual.magnitude.length, maxMagnitude, maxPhase };
+        }
         return { ...output, interactionFrames:frames.length+1, interactionFrameMedian:quantile(frames,.5),
             interactionFrameP95:quantile(frames,.95), eventToDrawP95:quantile(latency,.95) };
     } finally { clearInterval(timer); }

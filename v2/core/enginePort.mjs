@@ -2,19 +2,25 @@ import { SampleStore } from './sampleStore.mjs';
 import { viewportTrace } from './viewportTrace.mjs';
 import { JustFloatDecoder } from './justFloat.mjs';
 
-function analysisWindow(store, rate, { channel, count, context = 0, until = store.end }) {
-    if (![count, context, until, channel].every(Number.isSafeInteger) || count < 1 || count > 3600000 ||
-        context < 0 || context > count || until < 0 || channel < 0)
+function analysisWindow(store, rate, { channel, count, context = 0, until = store.end, previous, hop = 1 }) {
+    if (![count, context, until, channel, hop].every(Number.isSafeInteger) || count < 1 || count > 3600000 ||
+        context < 0 || context > count || until < 0 || channel < 0 || hop < 1 || hop > count)
         throw new RangeError('Invalid analysis window');
-    const end = Math.max(store.first, Math.min(until, store.end));
+    let end = Math.max(store.first, Math.min(until, store.end));
+    const continuous = store.epoch === previous?.epoch && previous.end <= end;
+    if (continuous && previous.visibleLength === count) {
+        const aligned = end - (end - previous.end) % hop;
+        if (aligned - count >= store.first) end = aligned;
+    }
     const first = Math.max(store.first, end - count), begin = Math.max(store.first, first - context);
-    const snapshot = store.snapshot(begin, end);
+    const payloadFirst = continuous && previous.end >= begin ? previous.end : begin;
+    const snapshot = store.snapshot(payloadFirst, end);
     if (channel >= snapshot.channelCount) throw new RangeError('Invalid analysis channel');
-    const values = new Float64Array(end - begin);
+    const values = new Float64Array(end - payloadFirst);
     if (snapshot.sampleCount !== values.length) values.fill(NaN);
-    for (const block of snapshot.blocks) values.set(block.channels[channel], block.first - begin);
+    for (const block of snapshot.blocks) values.set(block.channels[channel], block.first - payloadFirst);
     return { values, rate, first, end, visibleStart: first - begin, visibleLength: end - first,
-        version: snapshot.version, epoch: snapshot.epoch };
+        version: snapshot.version, epoch: snapshot.epoch, inputFirst: begin, payloadFirst, capacity: count + context };
 }
 
 /** Attach the acquisition and display commands to a dedicated Worker or MessagePort. */

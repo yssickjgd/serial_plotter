@@ -23,7 +23,10 @@ await once(server,'listening');
 const origin = 'http://127.0.0.1:'+server.address().port;
 const browser = process.env.CHROME_PATH || (process.platform === 'win32'
     ? path.join(process.env.ProgramFiles,'Google','Chrome','Application','chrome.exe') : 'google-chrome');
-const order = process.argv.includes('--quick') ? ['main','v2'] : ['main','v2','v2','main'];
+const quick = process.argv.includes('--quick');
+const order = process.argv.includes('--stream') ?
+    (quick ? ['v2-full','v2-stream'] : ['v2-full','v2-stream','v2-stream','v2-full']) :
+    (quick ? ['main','v2'] : ['main','v2','v2','main']);
 
 async function waitFor(check) {
     let last;
@@ -68,7 +71,8 @@ async function measure(variant, plotSize) {
             if (response.exceptionDetails) throw Error(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
             return response.result.value;
         };
-        await call('Page.navigate',{url:origin+(variant==='main'?'/':'/v2/index.html?bench')});
+        const route = variant === 'main' ? '/' : '/v2/index.html?bench' + (variant === 'v2-full' ? '&fullWavelet' : '');
+        await call('Page.navigate',{url:origin+route});
         await waitFor(() => evalBrowser(variant==='main'?'Boolean(globalThis.SerialPlotter?.application)':'Boolean(globalThis.v2?.ready)'));
         return await evalBrowser(`import('/v2/benchProbe.mjs').then(probe=>probe.run(${JSON.stringify(variant)},${JSON.stringify(plotSize)}))`);
     } finally {
@@ -89,7 +93,8 @@ async function measure(variant, plotSize) {
 try {
     const results = [];
     for (const variant of order) {
-        const result = await measure(variant,results[0]?.plotSize);
+        const plotSize = results[0]?.plotSize ?? (variant.startsWith('v2-') ? [731,308] : undefined);
+        const result = await measure(variant,plotSize);
         results.push(result);
         console.error(JSON.stringify(result));
     }

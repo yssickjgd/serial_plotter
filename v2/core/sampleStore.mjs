@@ -82,6 +82,7 @@ export class SampleStore {
     }
     get end() { return this.#end ?? 0; }
     get version() { return this.#version; }
+    get epoch() { return this.#epoch; }
 
     /** Snapshot planes are read-only views for consumers in the acquisition owner. */
     snapshot(from = 0, until = Math.max(from, this.#end ?? 0)) {

@@ -15,6 +15,7 @@ function cutoffRatio(rising) {
 }
 const startRatio = cutoffRatio(true), endRatio = cutoffRatio(false);
 export const morletContext = count => Math.ceil(count / minimumCycles);
+export const morletHop = count => fftSizeFor(Math.max(1, count / 768));
 
 function prepareBank(size, frequencies, rate) {
     return Array.from(frequencies, frequency => {
@@ -76,8 +77,28 @@ export class MorletTransform {
         return bank;
     }
 
-    calculate({ values, rate, visibleStart = 0, visibleLength = values.length - visibleStart,
-        cuts = [], edgeExtension = 'mirror', removeDc = false } = {}) {
+    calculate(options, streaming) {
+        const work = this.evaluate(options, streaming);
+        let next = work.next();
+        while (!next.done) {
+            const { forward, samples } = next.value;
+            next = work.next(forward.forward(samples));
+        }
+        return next.value;
+    }
+
+    async calculateAsync(options, streaming, transform) {
+        const work = this.evaluate(options, streaming);
+        let next = work.next();
+        while (!next.done) {
+            const { forward, samples } = next.value;
+            next = work.next(await transform.forward(forward, samples));
+        }
+        return next.value;
+    }
+
+    *evaluate({ values, rate, visibleStart = 0, visibleLength = values.length - visibleStart,
+        cuts = [], edgeExtension = 'mirror', removeDc = false } = {}, streaming) {
         if (!(rate > 0 && Number.isFinite(rate)) || !Number.isSafeInteger(visibleStart) ||
             !Number.isSafeInteger(visibleLength) || visibleStart < 0 || visibleLength < 0 ||
             visibleStart + visibleLength > values.length || !['mirror', 'zero', 'hold'].includes(edgeExtension))
@@ -86,13 +107,14 @@ export class MorletTransform {
         const high = nyquist - rate / visibleLength, octaves = Math.log2(high / low);
         const rows = visibleLength >= 16 && octaves > 0 ? Math.min(96,
             Math.max(2, Math.ceil(octaves * (7 + Math.log2(visibleLength) / 2))), fftSizeFor(visibleLength) / 2 + 1) : 0;
-        const hop = fftSizeFor(Math.max(1, visibleLength / 768));
+        const hop = morletHop(visibleLength);
         const columns = Math.ceil(visibleLength / hop), cells = rows * columns;
         const frequencies = Float64Array.from({ length: rows }, (_, i) => i === rows - 1 ? high : low * 2 ** (i / (rows - 1) * octaves));
         const magnitude = new Float64Array(cells).fill(NaN), phase = new Float64Array(cells).fill(NaN);
         const reference = new Uint8Array(cells), runs = [];
         const result = { columns, hop, frequencies, magnitude, phase, reference, runs, peak: 0 };
         if (!rows) return result;
+        if (removeDc) streaming = null;
         const columnAt = index => Math.max(0, Math.min(columns, Math.ceil((index - visibleStart) / hop)));
         const padding = Math.ceil(support * rate / low);
         let dcReference = 0, dcDelta = 0, dcCount = 0;
@@ -113,7 +135,7 @@ export class MorletTransform {
             const size = fftSizeFor(Math.max(hop, 2 * (stop + right)));
             const bank = this.bank(size, hop, rate, frequencies);
             const { padded, forward, inverse, real, imag, filters } = bank;
-            padded.fill(0);
+            const tiles = streaming?.prepare(bank, hop, rate, frequencies, columns);
             padded.set(values.subarray(start, end), offset);
             if (removeDc) for (let i = offset; i < stop; i++) padded[i] = padded[i] - dcReference - dcDelta;
             if (edgeExtension === 'mirror') {
@@ -122,14 +144,27 @@ export class MorletTransform {
             } else if (edgeExtension === 'hold') {
                 padded.fill(padded[offset], offset - left, offset);
                 padded.fill(padded[stop - 1], stop, stop + right);
+            } else {
+                padded.fill(0, offset - left, offset);
+                padded.fill(0, stop, stop + right);
             }
-            const input = forward.forward(padded.subarray(0,stop+right)), mask = real.length - 1;
+            padded.fill(0, 0, offset - left);
+            let input;
+            const mask = real.length - 1;
             const base = (offset + visibleStart - start) / hop;
             for (let row = 0; row < rows; row++) {
                 const radius = Math.ceil(support * rate / frequencies[row]);
                 const firstColumn = Math.max(from, columnAt(start - left + radius));
                 const lastColumn = Math.min(until, columnAt(end + right - radius));
                 if (firstColumn >= lastColumn) continue;
+                const tile = tiles?.[row];
+                if (tile) {
+                    streaming.write(tile, { padded, paddedStart: offset - left, paddedEnd: stop + right,
+                        start, end, offset, hop, visibleStart, firstColumn, lastColumn, row, radius, result });
+                    continue;
+                }
+                if (!input) input = yield { forward, samples: padded.subarray(0, stop + right) };
+                if (streaming) streaming.stats.exact += lastColumn - firstColumn;
                 real.fill(0); imag.fill(0);
                 const band = filters[row], { first, last, center } = band;
                 const bytes = (last - first + 1) * 8;

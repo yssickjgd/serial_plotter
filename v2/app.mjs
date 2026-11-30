@@ -1,4 +1,4 @@
-import { morletContext } from './dsp/morlet.mjs';
+import { morletContext, morletHop } from './dsp/morlet.mjs';
 import { startMicrophone, demoSerialTapes, playSerial } from './inputs.mjs';
 import { createRenderer } from './renderer.mjs';
 
@@ -44,7 +44,9 @@ const byId = id => document.getElementById(id);
 const canvas = byId('graphics'), scope = byId('scope'), sourceField = byId('source'), channelField = byId('channel');
 const status = byId('status'), legend = [...scope.querySelectorAll('[data-legend]')];
 const plotElements = [...scope.querySelectorAll('.plot')];
-const solo = new URLSearchParams(location.search).has('bench');
+const options = new URLSearchParams(location.search);
+const solo = options.has('bench');
+const fullWavelet = solo && options.has('fullWavelet');
 if (solo) document.body.classList.add('benchmark');
 const capture = new WorkerClient('./engineWorker.mjs');
 const workers = { spectrum: new WorkerClient('./dspWorker.mjs'), wavelet: new WorkerClient('./dspWorker.mjs') };
@@ -196,16 +198,25 @@ function requestAnalysis(type) {
     if (!source?.end || analysis[type]?.busy) return;
     const key = [current,source.version].join('/');
     if (analysis[type]?.key === key) return;
-    analysis[type] = { key, busy:true };
+    const streaming = type === 'wavelet' && !fullWavelet;
+    const previous = streaming && analysis[type]?.revision === current ? analysis[type].previous : undefined;
+    const job = analysis[type] = { key, busy:true, revision:current, previous };
     const count = Math.round(source.rate*5), context = type === 'wavelet' ? morletContext(count) : 0;
+    const hop = streaming ? morletHop(count) : 1;
     const started = performance.now();
-    capture.request('analysis',{ source:source.id, count, context, channel, until: source.end }).then(({ result: input }) => {
+    capture.request('analysis',{ source:source.id, count, context, channel, until:source.end, previous, hop }).then(({ result: input }) => {
         if (current !== revision) return null;
-        return workers[type].request(type,{ window:input, width:panels[1]?.width ?? 850 },[input.values.buffer]);
+        if (input.end === previous?.end && input.epoch === previous.epoch) return null;
+        job.previous = undefined;
+        return workers[type].request(type,{ window:input, width:panels[1]?.width ?? 850,
+            streamRevision:streaming ? current : undefined },[input.values.buffer]);
     }).then(reply => {
         if (!reply || current !== revision) return;
         const { result } = reply;
-        if (type === 'wavelet') wavelet = result;
+        if (type === 'wavelet') {
+            wavelet = result;
+            job.previous = { end:result.end, epoch:result.epoch, visibleLength:result.visibleLength };
+        }
         else {
             frequency = plotSeries(result,0,result.size/2+1,0,0);
             if (frequency) frequency.rate = result.rate;
@@ -213,7 +224,7 @@ function requestAnalysis(type) {
         }
         window.v2?.onAnalysis?.(type, performance.now()-started, result);
         requestDraw();
-    }).catch(report).finally(() => { analysis[type].busy = false; requestAnalysis(type); });
+    }).catch(report).finally(() => { job.busy = false; requestAnalysis(type); });
 }
 
 async function replay(tapes) {

@@ -1,14 +1,19 @@
 import { MorletTransform } from './dsp/morlet.mjs';
+import { StreamingMorletTransform } from './dsp/streamingMorlet.mjs';
+import { ParallelRealFFT } from './dsp/parallelFFT.mjs';
 import { SpectrumTransform } from './dsp/spectrum.mjs';
 import { viewportTrace } from './core/viewportTrace.mjs';
 
-const morlet = new MorletTransform(), spectrum = new SpectrumTransform();
-self.addEventListener('message', ({ data }) => {
-    const { id, type, window, width } = data;
+const morlet = new MorletTransform(), streaming = new StreamingMorletTransform(), spectrum = new SpectrumTransform();
+const parallel = navigator.hardwareConcurrency >= 4 ? new ParallelRealFFT() : null;
+self.addEventListener('message', async ({ data }) => {
+    const { id, type, window, width, streamRevision } = data;
     try {
         let result, transfer;
         if (type === 'wavelet') {
-            result = morlet.calculate(window);
+            if (streamRevision === undefined) result = morlet.calculate(window);
+            else if (parallel) result = await streaming.calculateAsync(window, streamRevision, parallel);
+            else result = streaming.calculate(window, streamRevision);
             transfer = ['frequencies', 'magnitude', 'phase', 'reference'].map(key => result[key].buffer);
         } else {
             const samples = window.values.subarray(window.visibleStart);
