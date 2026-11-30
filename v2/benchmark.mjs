@@ -1,6 +1,6 @@
 import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,12 +8,41 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const directory = fileURLToPath(new URL('../', import.meta.url));
+const compareXY = process.argv.includes('--xy');
+const profileWave = process.argv.includes('--wave-profile');
+const compareWave = profileWave || process.argv.includes('--wave');
+const waveReferences = new Map();
+if (compareWave) for (const file of ['plotter.js','plotViewport.js']) {
+    waveReferences.set('/'+file,execFileSync('git',['show','5a0397c:'+file],{cwd:directory,encoding:'utf8'}));
+}
+const xyReference = compareXY ? execFileSync('git',['show','5a0397c:analysisPlot.js'],{cwd:directory,encoding:'utf8'})
+    .split('    function trajectory(')[1].split('    function extent(')[0] : null;
 const server = createServer((req,res) => {
-    const pathname = new URL(req.url,'http://localhost').pathname;
+    const { pathname, searchParams } = new URL(req.url,'http://localhost');
     const leaf = pathname === '/' ? '/index.html' : pathname;
     const file = path.resolve(directory,'.'+leaf), ext = path.extname(file);
     const types = { '.js':'text/javascript', '.mjs':'text/javascript', '.html':'text/html', '.css':'text/css' };
     if (!file.startsWith(path.resolve(directory)+path.sep) || !types[ext]) { res.writeHead(404).end(); return; }
+    if (compareXY && leaf === '/analysisPlot.js') {
+        const script = readFileSync(file,'utf8').replace('})(globalThis);',
+            '    AnalysisPlot.benchmarkReferenceRead = readPairs;\n' +
+            '    AnalysisPlot.benchmarkRead = readTrajectoryPairs;\n' +
+            '    AnalysisPlot.benchmarkReference = function(' + xyReference + '})(globalThis);');
+        res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'}).end(script);
+        return;
+    }
+    if (compareWave && searchParams.has('wave-reference')) {
+        if (pathname === '/') {
+            const page = readFileSync(file,'utf8').replace(
+                /src="(plotter|plotViewport)\.js"/g,'src="$1.js?wave-reference"');
+            res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(page);
+            return;
+        }
+        if (waveReferences.has(leaf)) {
+            res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'}).end(waveReferences.get(leaf));
+            return;
+        }
+    }
     const stream = createReadStream(file);
     stream.on('open', () => { res.writeHead(200,{'Content-Type':types[ext]+'; charset=utf-8'}); stream.pipe(res); });
     stream.on('error', () => res.writeHead(404).end());
@@ -24,7 +53,14 @@ const origin = 'http://127.0.0.1:'+server.address().port;
 const browser = process.env.CHROME_PATH || (process.platform === 'win32'
     ? path.join(process.env.ProgramFiles,'Google','Chrome','Application','chrome.exe') : 'google-chrome');
 const quick = process.argv.includes('--quick');
-const order = process.argv.includes('--residual') ?
+const overview = compareXY || compareWave || process.argv.includes('--overview');
+const order = profileWave ? ['wave-reference'] : compareWave ?
+    (quick ? ['wave-reference','wave-optimized'] : ['wave-reference','wave-optimized','wave-optimized','wave-reference']) :
+    compareXY ?
+    (quick ? ['xy-reference','xy-optimized'] : ['xy-reference','xy-optimized','xy-optimized','xy-reference']) :
+    process.argv.includes('--workspace') ?
+    (quick ? ['main','workspace-v2'] : ['main','workspace-v2','workspace-v2','main']) :
+    process.argv.includes('--residual') ?
     (quick ? ['v2-previous','v2-stream'] : ['v2-previous','v2-stream','v2-stream','v2-previous']) :
     process.argv.includes('--stream') ?
     (quick ? ['v2-full','v2-stream'] : ['v2-full','v2-stream','v2-stream','v2-full']) :
@@ -73,11 +109,12 @@ async function measure(variant, plotSize) {
             if (response.exceptionDetails) throw Error(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
             return response.result.value;
         };
-        const route = variant === 'main' ? '/' : '/v2/index.html?bench' +
+        const originalWorkspace = compareXY || compareWave || variant === 'main' || variant === 'workspace-v2';
+        const route = originalWorkspace ? '/' + (variant !== 'main' ? '?engine=v2' : '') : '/v2/index.html?bench' +
             (variant === 'v2-full' ? '&fullWavelet' : '') + (variant === 'v2-previous' ? '&singleBandWorker' : '');
-        await call('Page.navigate',{url:origin+route});
-        await waitFor(() => evalBrowser(variant==='main'?'Boolean(globalThis.SerialPlotter?.application)':'Boolean(globalThis.v2?.ready)'));
-        return await evalBrowser(`import('/v2/benchProbe.mjs').then(probe=>probe.run(${JSON.stringify(variant)},${JSON.stringify(plotSize)}))`);
+        await call('Page.navigate',{url:origin+route+(variant === 'wave-reference' ? '&wave-reference' : '')});
+        await waitFor(() => evalBrowser(originalWorkspace ? 'Boolean(globalThis.SerialPlotter?.application)' : 'Boolean(globalThis.v2?.ready)'));
+        return await evalBrowser(`import('/v2/benchProbe.mjs').then(probe=>probe.run(${JSON.stringify(variant)},${JSON.stringify(plotSize)},${overview}))`);
     } finally {
         if (ws?.readyState === WebSocket.OPEN && child.exitCode === null) {
             ws.send(JSON.stringify({id:100000,method:'Browser.close'}));
@@ -97,9 +134,21 @@ try {
     const results = [];
     for (const variant of order) {
         const plotSize = results[0]?.plotSize ?? (variant.startsWith('v2-') ? [731,308] : undefined);
-        const result = await measure(variant,plotSize);
+        let result;
+        for (let attempt=0; !result; attempt++) {
+            try { result = await measure(variant,plotSize); }
+            catch (error) {
+                if (error.cause?.message !== 'bad port' || attempt >= 2) throw error;
+                console.error('Chrome selected a blocked debugging port; retrying with a new profile');
+            }
+        }
         results.push(result);
         console.error(JSON.stringify(result));
+    }
+    if (compareWave) {
+        const expected = JSON.stringify(results[0].waveVerification);
+        if (results.some(result=>JSON.stringify(result.waveVerification) !== expected))
+            throw Error('Waveform vertices or SVG export differ across layout versions');
     }
     console.log(JSON.stringify(results,null,2));
 } finally { server.closeAllConnections(); server.close(); }
