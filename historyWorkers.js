@@ -380,64 +380,66 @@ function buildHistoryWorkerSource(dependencies = historyWorkerDependencies(), ff
             .map(name => dependencies.search[name].toString()).join('\n') + '\n' +
         validateProtocolHistoryTask.toString() + '\n' +
         'const gpuWavelet = (' + dependencies.gpu.createBackend.toString() + ')();\n' +
-        (fftModule ? `let packedFftModule;
-            function loadPackedFft() {
-                return packedFftModule ??= import(${JSON.stringify(fftModule)})
-                    .then(module => module.createPackedFftForward()).catch(() => null);
+        `const protocolStreamProgressBytes = ${protocolStreamProgressBytes};\n` +
+        createHistoryTaskProcessor.toString() + '\n' + createHistoryWorkerHandler.toString() +
+        `\nself.onmessage = createHistoryWorkerHandler({
+            TextCharacterCounter, MappedTextDecoder, textCells, appendCompactTokens,
+            TYPE_LENGTH: HISTORY_TYPE_LENGTH, decodeNumericPayload, prepareFrequencySeries, unwrapPhaseDegrees,
+            pairSpectrum, createWaveletProcessor, expandWorkspaceFftSamples, runTrajectoryTask,
+            Protocol, createMonitorSearchProcessor, scanTimestampRange, formatCsvExportRow, formatHexExportRecord
+        }, gpuWavelet, ${JSON.stringify(fftModule)}, (...args) => self.postMessage(...args));\n`;
+}
+
+function createHistoryWorkerHandler(dependencies, gpuWavelet, fftModule, send) {
+    let packedFftModule;
+    return async ({ data }) => {
+        try {
+            const fftLength = data.task.workspaceSamples?.length ?? data.task.values?.length;
+            const usePacked = fftModule && data.task.kind === 'fft' && fftLength >= 4096 && fftLength <= 2097152;
+            const packedForward = usePacked ? await (packedFftModule ??= import(fftModule)
+                .then(module => module.createPackedFftForward()).catch(() => null)) : null;
+            const processor = createHistoryTaskProcessor(data.task, { ...dependencies, packedForward });
+            if (data.reportProgress) {
+                while (!processor.step(protocolStreamProgressBytes))
+                    send({ id: data.id, processedBytes: processor.processedBytes });
+            } else if (!data.task.gpuInverse) processor.step(Infinity);
+            const result = data.task.gpuInverse ? await gpuWavelet(processor, data.task.profileGpu) : processor.result();
+            const transfer = ArrayBuffer.isView(result) ? [result.buffer] : [];
+            if (data.task.kind === 'fft') transfer.push(result.mags.buffer, result.phases.buffer,
+                result.logMags.buffer, result.unwrappedPhases.buffer);
+            if (data.task.kind === 'pairSpectrum') {
+                transfer.push(result.phase.buffer, result.coherence.buffer);
+                if (result.gain) transfer.push(result.gain.buffer);
             }
-        ` : '') +
-        createHistoryTaskProcessor.toString() + `\nself.onmessage = async ({ data }) => {
-            try {
-                const fftLength = data.task.workspaceSamples?.length ?? data.task.values?.length;
-                const packedForward = ${fftModule ?
-                    "data.task.kind === 'fft' && fftLength >= 4096 && fftLength <= 2097152 ? await loadPackedFft() : null"
-                    : 'null'};
-                const processor = createHistoryTaskProcessor(data.task,
-                    { TextCharacterCounter, MappedTextDecoder, textCells, appendCompactTokens,
-                        TYPE_LENGTH: HISTORY_TYPE_LENGTH, decodeNumericPayload, prepareFrequencySeries, unwrapPhaseDegrees, packedForward,
-                        pairSpectrum, createWaveletProcessor, expandWorkspaceFftSamples, runTrajectoryTask,
-                        Protocol, createMonitorSearchProcessor, scanTimestampRange, formatCsvExportRow, formatHexExportRecord });
-                if (data.reportProgress) {
-                    while (!processor.step(${protocolStreamProgressBytes}))
-                        self.postMessage({ id: data.id, processedBytes: processor.processedBytes });
-                } else if (!data.task.gpuInverse) processor.step(Infinity);
-                const result = data.task.gpuInverse ? await gpuWavelet(processor, data.task.profileGpu) : processor.result();
-                const transfer = ArrayBuffer.isView(result) ? [result.buffer] : [];
-                if (data.task.kind === 'fft') transfer.push(result.mags.buffer, result.phases.buffer,
-                    result.logMags.buffer, result.unwrappedPhases.buffer);
-                if (data.task.kind === 'pairSpectrum') {
-                    transfer.push(result.phase.buffer, result.coherence.buffer);
-                    if (result.gain) transfer.push(result.gain.buffer);
-                }
-                if (data.task.kind === 'wavelet') {
-                    transfer.push(result.frequencies.buffer, result.magnitude.buffer, result.reference.buffer);
-                    if (result.positions) transfer.push(result.positions.buffer);
-                    if (result.phase) transfer.push(result.phase.buffer);
-                    if (result.sign) transfer.push(result.sign.buffer);
-                    if (result.blockMin) transfer.push(result.blockMin.buffer, result.blockMax.buffer);
-                }
-                if (data.task.kind === 'protocol-decode') {
-                    const buffers = new Set(), seen = new Set();
-                    const visit = value => {
-                        if (!value || typeof value !== 'object' || seen.has(value)) return;
-                        seen.add(value);
-                        if (ArrayBuffer.isView(value)) buffers.add(value.buffer);
-                        else for (const item of Object.values(value)) visit(item);
-                    };
-                    visit(result); transfer.push(...buffers);
-                }
-                if (result.chunks) {
-                    for (const chunk of result.chunks) {
-                        for (const key of ['offsets', 'cells', 'starts', 'ends', 'crosses', 'failed', 'breaks'])
-                            transfer.push(chunk[key].buffer);
-                    }
-                    for (const lines of result.layouts.values()) transfer.push(lines.buffer);
-                }
-                self.postMessage({ id: data.id, result }, transfer);
-            } catch (error) {
-                self.postMessage({ id: data.id, error: { name: error.name, message: error.message, code: error.code } });
+            if (data.task.kind === 'wavelet') {
+                transfer.push(result.frequencies.buffer, result.magnitude.buffer, result.reference.buffer);
+                if (result.positions) transfer.push(result.positions.buffer);
+                if (result.phase) transfer.push(result.phase.buffer);
+                if (result.sign) transfer.push(result.sign.buffer);
+                if (result.blockMin) transfer.push(result.blockMin.buffer, result.blockMax.buffer);
             }
-        };\n`;
+            if (data.task.kind === 'protocol-decode') {
+                const buffers = new Set(), seen = new Set();
+                const visit = value => {
+                    if (!value || typeof value !== 'object' || seen.has(value)) return;
+                    seen.add(value);
+                    if (ArrayBuffer.isView(value)) buffers.add(value.buffer);
+                    else for (const item of Object.values(value)) visit(item);
+                };
+                visit(result); transfer.push(...buffers);
+            }
+            if (result.chunks) {
+                for (const chunk of result.chunks) {
+                    for (const key of ['offsets', 'cells', 'starts', 'ends', 'crosses', 'failed', 'breaks'])
+                        transfer.push(chunk[key].buffer);
+                }
+                for (const lines of result.layouts.values()) transfer.push(lines.buffer);
+            }
+            send({ id: data.id, result }, transfer);
+        } catch (error) {
+            send({ id: data.id, error: { name: error.name, message: error.message, code: error.code } });
+        }
+    };
 }
 
 function historyAbortError() {
@@ -458,9 +460,10 @@ class HistoryWorkerPool {
         this.WorkerClass = Object.hasOwn(options, 'WorkerClass') ? options.WorkerClass : globalThis.Worker;
         this.workerFactory = options.workerFactory;
         this.fftModule = options.fftModule ?? globalThis.SerialPlotter?.workspaceFftModule;
+        this.historyModule = this.workerFactory ? null : options.historyModule ?? globalThis.SerialPlotter?.workspaceHistoryModule;
         this.available = this.maxWorkers > 0 && (typeof this.workerFactory === 'function' ||
-            typeof this.WorkerClass === 'function' && typeof globalThis.Blob === 'function' &&
-            typeof globalThis.URL?.createObjectURL === 'function');
+            typeof this.WorkerClass === 'function' && (Boolean(this.historyModule) ||
+                typeof globalThis.Blob === 'function' && typeof globalThis.URL?.createObjectURL === 'function'));
         this.workers = [];
         this.peakWorkers = 0;
         this.queue = [];
@@ -956,12 +959,15 @@ class HistoryWorkerPool {
     }
 
     _createWorker() {
-        this.workerSource ??= buildHistoryWorkerSource(undefined, this.fftModule);
         let worker;
-        if (this.workerFactory) worker = this.workerFactory(this.workerSource);
+        if (this.historyModule) worker = new this.WorkerClass(this.historyModule, { type: 'module' });
         else {
-            this.workerURL ??= URL.createObjectURL(new Blob([this.workerSource], { type: 'text/javascript' }));
-            worker = new this.WorkerClass(this.workerURL);
+            this.workerSource ??= buildHistoryWorkerSource(undefined, this.fftModule);
+            if (this.workerFactory) worker = this.workerFactory(this.workerSource);
+            else {
+                this.workerURL ??= URL.createObjectURL(new Blob([this.workerSource], { type: 'text/javascript' }));
+                worker = new this.WorkerClass(this.workerURL);
+            }
         }
         const slot = { worker, job: null, closed: false };
         worker.onmessage = event => {
@@ -1020,7 +1026,9 @@ class HistoryWorkerPool {
     }
 
     _failWorkers() {
-        this.available = false;
+        this.available = Boolean(this.historyModule && typeof globalThis.Blob === 'function' &&
+            typeof globalThis.URL?.createObjectURL === 'function');
+        this.historyModule = null;
         const active = this.workers.map(slot => slot.job).filter(job => job && !job.settled);
         this.queue = active.concat(this.queue).sort((left, right) => left.id - right.id);
         this._closeWorkers();
@@ -1077,3 +1085,7 @@ if (typeof module !== 'undefined') module.exports = {
 };
 globalThis.SerialPlotter ??= {};
 globalThis.SerialPlotter.HistoryWorkerPool = HistoryWorkerPool;
+globalThis.SerialPlotter.startHistoryWorker = (fftModule, send) => {
+    const dependencies = historyWorkerDependencies();
+    return createHistoryWorkerHandler(dependencies, dependencies.gpu.createBackend(), fftModule, send);
+};

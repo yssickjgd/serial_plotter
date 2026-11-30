@@ -84,3 +84,43 @@ test('orbit, wheel and reset keep the vector camera synchronized while vertical 
     assert.deepEqual(f.view.settings.camera, C.defaults().camera);
     f.view.dispose();
 });
+
+test('pose module drops superseded camera frames and falls back if its worker fails', t => {
+    const previousWorker = globalThis.Worker;
+    const workers = [];
+    globalThis.Worker = class {
+        constructor(url, options) { this.url = url; this.options = options; this.jobs = []; workers.push(this); }
+        postMessage(data) { this.jobs.push(structuredClone(data)); }
+        terminate() { this.closed = true; }
+    };
+    const f = fixture();
+    t.after(() => { f.view.dispose(); globalThis.Worker = previousWorker; });
+    f.view.poseWorkerUrl = 'poseWorker.mjs';
+    f.append();
+    f.tick(34);
+    const [worker] = workers;
+    assert.deepEqual(worker.options, { type: 'module' });
+    assert.equal(worker.jobs.length, 1);
+    f.append(1);
+    f.tick(34);
+    assert.equal(worker.jobs.length, 1);
+    f.view.setSettings({ ...f.settings, cubeVisible: false });
+    let closed = 0;
+    worker.onmessage({ data: { close() { closed++; } } });
+    assert.equal(closed, 1);
+    assert.equal(f.view.completedDraws, 0);
+    f.tick(34);
+    assert.equal(worker.jobs.length, 2);
+    assert.equal(worker.jobs[1].settings.cubeVisible, false);
+    worker.onmessage({ data: { close() { closed++; } } });
+    assert.equal(closed, 2);
+    assert.equal(f.view.completedDraws, 1);
+    assert.match(f.statusElement.textContent, /01\.002/);
+    f.append(2);
+    f.tick(34);
+    worker.onerror({ preventDefault() {} });
+    assert.equal(worker.closed, true);
+    f.tick(34);
+    assert.equal(f.view.completedDraws, 2);
+    assert.match(f.statusElement.textContent, /01\.003/);
+});

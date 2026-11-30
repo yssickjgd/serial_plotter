@@ -1220,6 +1220,48 @@ test('blocked Blob worker creation releases its URL and completes through fallba
     assert.equal(pool.workerCount, 0);
 });
 
+test('a failed history module retries the original task on the classic worker', async t => {
+    const { HistoryWorkerPool } = loadPool();
+    const attempts = [];
+    const moduleURL = 'https://localhost/v2/historyWorker.mjs';
+    const fallback = nodeWorkerFactory();
+    let failedWorker;
+    const pool = new HistoryWorkerPool({ hardwareConcurrency: 3, historyModule: moduleURL, WorkerClass: class {
+        constructor(url, options) {
+            attempts.push({ url, options });
+            if (url !== moduleURL) {
+                const ready = resolveObjectURL(url).text().then(fallback);
+                return {
+                    postMessage(data, transfer) {
+                        ready.then(worker => {
+                            worker.onmessage = this.onmessage;
+                            worker.onerror = this.onerror;
+                            worker.postMessage(data, transfer);
+                        });
+                    },
+                    terminate() { return ready.then(worker => worker.terminate()); }
+                };
+            }
+            failedWorker = this;
+        }
+        postMessage(task, transfer) {
+            structuredClone(task, { transfer });
+            queueMicrotask(() => this.onerror(new Error('Module import failed')));
+        }
+        terminate() { this.closed = true; }
+    } });
+    t.after(() => pool.dispose());
+    const bytes = Uint8Array.of(65, 255, 66);
+    const result = await pool.runTask({ kind: 'text-count', bytes, encoding: 'utf-8', flush: true });
+    assert.deepEqual([...bytes], [65, 255, 66]);
+    assert.equal(result.total, 3);
+    assert.equal(result.failed, 1);
+    assert.equal(pool.available, true);
+    assert.deepEqual(attempts[0], { url: moduleURL, options: { type: 'module' } });
+    assert.match(attempts[1].url, /^blob:/);
+    assert.equal(failedWorker.closed, true);
+});
+
 function textPrepareTask() {
     return { kind: 'text-prepare', encoding: 'utf-8', frame: 7,
         bytes: Uint8Array.of(0xad, 65, 0xf0, 0x9f, 0x98, 0x80, 0, 66, 0xe4, 0xb8),

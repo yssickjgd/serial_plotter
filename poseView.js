@@ -23,6 +23,7 @@
             this.onCameraChange = options.onCameraChange ?? (() => {});
             this.getRebuilding = options.getRebuilding ?? (() => this.frames?.rebuilding);
             this.getGeneration = options.getGeneration ?? (() => 0); this.generation = this.getGeneration();
+            this.poseWorkerUrl = root.SerialPlotter?.workspacePoseModule;
             this._bind(); this.resize();
         }
         _listen(target, type, fn, options) {
@@ -111,7 +112,7 @@
             return index;
         }
         _render() {
-            if (this.disposed || !this.visible) return;
+            if (this.disposed || !this.visible || this.poseJob) return;
             const rebuilding = Boolean(this.getRebuilding());
             const index = this._index(), key = [this.frames?.version, this.frames?.orderAt(index), this.revision, this.width, this.height, this.density, rebuilding].join(':');
             if (key === this.renderedKey) return;
@@ -120,10 +121,57 @@
             if (index < 0) this.lastValid = null;
             if (this.target.valid) this.lastValid = this.target;
             const stale = !this.target.valid && this.lastValid;
+            const pose = this.target.valid ? this.target : this.lastValid;
+            if (this._requestPoseBitmap(key, rebuilding, pose, Boolean(stale))) return;
             this.ctx.setTransform(this.density, 0, 0, this.density, 0, 0);
             this.ctx.save(); this.ctx.globalAlpha = stale ? 0.35 : 1;
-            R.draw(this.ctx, R.buildScene(this.settings, this.target.valid ? this.target : this.lastValid), this.settings.camera, this.width, this.height);
+            R.draw(this.ctx, R.buildScene(this.settings, pose), this.settings.camera, this.width, this.height);
             this.ctx.restore();
+            this._finishRender(key, rebuilding, stale);
+        }
+        _requestPoseBitmap(key, rebuilding, pose, stale) {
+            if (!this.poseWorkerUrl) return false;
+            try {
+                if (!this.poseWorker) {
+                    const worker = this.poseWorker = new root.Worker(this.poseWorkerUrl, { type: 'module' });
+                    worker.onmessage = ({ data: bitmap }) => {
+                        const job = this.poseJob;
+                        this.poseJob = null;
+                        try {
+                            if (!this.visible || this.disposed || !job || job.frames !== this.frames ||
+                                job.revision !== this.revision || job.targetOrder !== this.targetOrder ||
+                                job.pixelWidth !== this.canvas.width || job.pixelHeight !== this.canvas.height) return;
+                            this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+                            this.ctx.clearRect(0, 0, job.pixelWidth, job.pixelHeight);
+                            this.ctx.drawImage(bitmap, 0, 0);
+                            this._finishRender(job.key, job.rebuilding, job.stale);
+                        } catch { this._disablePoseWorker(); }
+                        finally {
+                            bitmap?.close?.();
+                            this.requestRender();
+                        }
+                    };
+                    worker.onerror = worker.onmessageerror = event => {
+                        event.preventDefault?.();
+                        this._disablePoseWorker();
+                        this.requestRender();
+                    };
+                }
+                const { width, height, density, settings, frames, revision, targetOrder } = this;
+                const pixelWidth = this.canvas.width, pixelHeight = this.canvas.height;
+                this.poseJob = { key, rebuilding, stale, frames, revision, targetOrder, pixelWidth, pixelHeight };
+                this.poseWorker.postMessage({ pixelWidth, pixelHeight, width, height, density, settings, pose, stale });
+                return true;
+            } catch {
+                this._disablePoseWorker();
+                return false;
+            }
+        }
+        _disablePoseWorker() {
+            this.poseWorker?.terminate();
+            this.poseWorker = this.poseWorkerUrl = this.poseJob = null;
+        }
+        _finishRender(key, rebuilding, stale) {
             let status = this.target.valid ? `${timeText(this.target.timestamp)} · 有效位姿` : `${timeText(this.target.timestamp)} · ${this.target.reason}`;
             if (rebuilding) status = '重建中 · ' + status;
             if (stale) status += `；上一有效位姿 ${timeText(this.lastValid.timestamp)}`;
@@ -153,6 +201,7 @@
         setSearchResults(matches, currentMatch = -1) { this.setNavigationMarkers({ ...this.navigationMarkers, matches, currentMatch }); }
         dispose() {
             if (this.disposed) return; this.disposed = true;
+            this._disablePoseWorker();
             if (this.pending) this.cancelRaf(this.pending); this.pending = null;
             this.cleanups.splice(0).forEach(fn => fn()); this.observer?.disconnect(); this.drag = null; this.lastValid = null;
         }

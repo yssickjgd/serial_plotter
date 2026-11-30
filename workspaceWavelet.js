@@ -94,6 +94,9 @@
         const url = new URL('v2/dspWorker.mjs', root.document.baseURI);
         S.workspaceWaveletBackend = new WorkspaceWaveletBackend(() => new Worker(url, { type: 'module' }));
         S.workspaceFftModule = new URL('v2/dsp/fft.mjs', root.document.baseURI).href;
+        S.workspaceHistoryModule = new URL('v2/historyWorker.mjs', root.document.baseURI).href;
+        if (typeof root.OffscreenCanvas === 'function')
+            S.workspacePoseModule = new URL('v2/poseWorker.mjs', root.document.baseURI).href;
         S.workspaceTrajectoryEnabled = new URLSearchParams(root.location.search).get('trajectory') !== 'cpu';
         if (root.navigator?.gpu && new URLSearchParams(root.location.search).get('heatmap') === 'webgpu')
             S.workspaceHeatmapModule = new URL('v2/workspaceHeatmap.mjs', root.document.baseURI).href;
