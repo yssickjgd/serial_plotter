@@ -1,10 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { AnalysisSettings } = require('../analysisSettings');
-const { histogramBins, HistogramWindow, readPairs, trajectory, equalRanges, AnalysisPlot } = require('../analysisPlot');
+const { histogramBins, HistogramWindow, readPairs, trajectory, equalRanges, AnalysisPlot, runWorkspacePairSpectrum } = require('../analysisPlot');
 const { FrameBuffer } = require('../frameBuffer');
 const { SynchronizedFrames } = require('../engineFrames');
-const { WorkspaceChannelCapture } = require('../workspaceChannels');
+const { WorkspaceChannelCapture, workspaceFftFrames } = require('../workspaceChannels');
+const { createHistoryTaskProcessor } = require('../historyWorkers');
 const { bootArrayApplication } = require('./helpers/widgetAppHarness');
 
 const histogram = input => new HistogramWindow(AnalysisSettings.normalize('histogram', input));
@@ -400,6 +401,39 @@ test('spectrum reads a full published synchronization window while live source t
     view.renderNow();
     assert.equal(view.spectra[0].samples, 32);
     assert.equal(view.spectra[0].blocks, 3);
+});
+
+test('worker synchronization snapshots recreate the same spectrum, gaps and recovery counts', async t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const capture = new WorkspaceChannelCapture({ mappings: [
+        { sourceId: 'primary', channelId: 'raw:1', number: 1, name: 'x', color: '#ff0000' },
+        { sourceId: 'serial-2', channelId: 'raw:1', number: 1, name: 'y', color: '#00ff00' }
+    ], sampleRate: 48000, methods: { primary: 'nearest', 'serial-2': 'spline' }, holdMs: 10, waitMs: 5 }, 24000);
+    t.after(() => capture.dispose());
+    capture.ingest(Array.from({ length: 601 }, (_, i) => ({
+        time: i,
+        values: [[0, Math.sin(i / 20)], [1, Math.cos(i / 20)]],
+        origin: i === 270 ? { breakBefore: true } : {}
+    })).filter(({ time }) => time < 260 || time >= 270));
+    const frames = capture.numericSource.frames, settings = { viewMode: 'coherence', pairs: [{ x: 0, y: 1 }] };
+    const view = new AnalysisPlot(svg, 'xy', frames, settings, frames.length, () => ({ rate: 48000 }));
+    t.after(() => view.dispose());
+    view.renderNow(true);
+    const reference = view.spectra[0];
+    assert.ok(reference.blocks >= 2 && reference.recovered > 0 && reference.samples < frames.length);
+    let submitted;
+    view.spectrumPool = { historyModule: 'historyWorker', runTask(task) {
+        submitted = structuredClone(task);
+        const processor = createHistoryTaskProcessor(submitted, { runWorkspacePairSpectrum, workspaceFftFrames });
+        processor.step(Infinity);
+        return Promise.resolve(processor.result());
+    } };
+    view.resetSpectrum();
+    view.renderNow();
+    await new Promise(setImmediate);
+    assert.equal(submitted.workspacePair.length, 2);
+    assert.deepEqual(view.spectra[0], reference);
 });
 
 test('live XY spectra keep one job in flight and skip superseded input windows', async t => {

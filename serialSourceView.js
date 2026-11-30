@@ -360,8 +360,9 @@ class SerialSourceView {
         const locked = source.connected || source.pending;
         const mode = this.fields.mode.value, serial = SerialPlotter.WidgetConfig.isSerialConnectionMode(mode), server = mode === 'tcp-server';
         const row = this.rows.get(this.selectedId), modePending = mode !== source.settings.mode;
-        row.bind.disabled = !SerialPlotter.WidgetConfig.isSerialConnectionMode(source.settings.mode) || locked || source.controlsLocked || modePending;
-        row.connect.disabled = source.pending || source.controlsLocked || modePending;
+        row.bind.disabled = !SerialPlotter.WidgetConfig.isSerialConnectionMode(source.settings.mode) || locked || source.controlsLocked ||
+            source.connectionUnavailable || modePending;
+        row.connect.disabled = source.pending || source.controlsLocked || source.connectionUnavailable || modePending;
         row.navConnect.disabled = row.connect.disabled;
         this.serialParameters.hidden = !serial;
         const microphone = mode === 'microphone', document = this.root.ownerDocument;
@@ -549,8 +550,8 @@ class SerialSourceView {
         if (row.navConnect.getAttribute('aria-label') !== actionLabel) row.navConnect.setAttribute('aria-label', actionLabel);
         const serial = SerialPlotter.WidgetConfig.isSerialConnectionMode(settings.mode);
         row.bind.hidden = row.binding.hidden = !serial;
-        row.bind.disabled = !serial || connected || pending || source.controlsLocked;
-        row.connect.disabled = pending || source.controlsLocked;
+        row.bind.disabled = !serial || connected || pending || source.controlsLocked || source.connectionUnavailable;
+        row.connect.disabled = pending || source.controlsLocked || source.connectionUnavailable;
         row.navConnect.disabled = row.connect.disabled;
         if (row.remove) row.remove.disabled = connected || pending || source.controlsLocked;
         row.bind.textContent = source.hasBinding ? '重新绑定' : '绑定端口';
@@ -564,13 +565,17 @@ class SerialSourceView {
         row.navError.hidden = !error;
         if (row.navError.textContent !== (error || '')) row.navError.textContent = error || '';
         const microphone = settings.mode === 'microphone';
-        const backend = microphone ? '' : settings.mode === 'serial' ? '浏览器 Web Serial' :
-            settings.mode === 'bridge-serial' && source.bridgePath ? 'Bridge · ' + source.bridgePath : 'Bridge';
-        const summary = SerialSourceView.describe(settings) + (backend ? ' · ' + backend : '') + (settings.timeOffsetMs ?
+        const backend = source.v3Transport ? source.v3Transport +
+            (source.v3Transport === 'Python' && serial && source.bridgePath ? ' · ' + source.bridgePath : '') :
+            microphone ? '' : settings.mode === 'serial' ? '浏览器 Web Serial' :
+                settings.mode === 'bridge-serial' && source.bridgePath ? 'Bridge · ' + source.bridgePath : 'Bridge';
+        const description = microphone && source.v3Transport ? (settings.audioKind === 'output' ? '设备输出' : '麦克风输入')
+            : SerialSourceView.describe(settings);
+        const summary = description + (backend ? ' · ' + backend : '') + (settings.timeOffsetMs ?
             ' · 偏移 ' + (settings.timeOffsetMs > 0 ? '+' : '') + settings.timeOffsetMs + ' ms' : '');
         if (row.summary.textContent !== summary) row.summary.textContent = summary;
         const state = pending ? '处理中…' : connected ? '已连接' : '已断开';
-        const choiceState = (microphone ? '麦克风' : serial ? '串口' : settings.mode === 'udp' ? 'UDP' : 'TCP') + ' · ' + state + (backend ? ' · ' + backend : '');
+        const choiceState = (microphone ? source.v3Transport ? description : '麦克风' : serial ? '串口' : settings.mode === 'udp' ? 'UDP' : 'TCP') + ' · ' + state + (backend ? ' · ' + backend : '');
         if (row.choiceState.textContent !== choiceState) row.choiceState.textContent = choiceState;
         const output = capture.dataEngine?.mode === 'Self_Defined_Frame' ? capture.dataEngine.recordsSource : capture.numericSource;
         const parsed = capture.dataEngine?.mode === 'Raw_Data' ? '' : ' · 解析 ' + output.parser.frameCount.toLocaleString() +

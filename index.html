@@ -865,10 +865,21 @@
                                     </div>
                                 </div>
                                 <p id="serial-config-status" class="hint-text" role="status">正在检测 Bridge…</p>
+                                <div id="python-backend-controls" hidden>
+                                    <p id="python-backend-status" class="hint-text" role="status"></p>
+                                    <label for="python-access-code">Python 访问码</label>
+                                    <input id="python-access-code" type="password" autocomplete="off" maxlength="256" />
+                                    <button id="python-bind" class="btn btn-primary" type="button">绑定后端</button>
+                                    <button id="python-fallback" class="btn btn-secondary" type="button" hidden>切到浏览器</button>
+                                </div>
                                 <p id="serial-config-locked" class="hint-text" hidden>断开该来源后可修改模式和连接参数。</p>
                                 <div id="microphone-parameters" class="sidebar-stack" hidden>
+                                    <div id="audio-kind-wrap" class="input-group" hidden>
+                                        <label for="audio-kind">采集类型</label>
+                                        <select id="audio-kind"><option value="input">麦克风输入</option><option value="output">设备输出</option></select>
+                                    </div>
                                     <div class="input-group">
-                                        <label for="microphone-device">麦克风设备</label>
+                                        <label for="microphone-device" id="audio-device-label">麦克风设备</label>
                                         <select id="microphone-device"><option value="">系统默认麦克风</option></select>
                                     </div>
                                     <button id="microphone-devices-refresh" class="btn btn-secondary" type="button">授权并刷新设备</button>
@@ -1115,6 +1126,16 @@
             <button id="bridge-serial-connect" class="btn btn-primary" type="button" disabled>绑定并连接</button>
         </div>
     </dialog>
+    <dialog id="python-serial-dialog" class="bridge-serial-binding">
+        <form method="dialog" class="control-group">
+            <div class="section-title">绑定系统串口</div>
+            <label for="python-serial-port">端口</label>
+            <select id="python-serial-port"></select>
+            <button id="python-serial-use" class="btn btn-primary" type="button">绑定并连接</button>
+            <button class="btn btn-secondary" value="cancel">取消</button>
+            <p id="python-serial-status" class="hint-text" role="status"></p>
+        </form>
+    </dialog>
     <script src="autoApply.js"></script>
     <script src="channelPages.js"></script>
     <script src="projectLimits.js"></script>
@@ -1229,6 +1250,7 @@
     <script src="analysisSettings.js"></script>
     <script src="analysisInspector.js"></script>
     <script src="analysisSamples.js"></script>
+    <script src="v3Backend.js"></script>
     <script src="workspaceWavelet.js"></script>
     <script src="waveletPlot.js"></script>
     <script src="analysisPlot.js"></script>

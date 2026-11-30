@@ -90,7 +90,7 @@
 
     if (typeof module !== 'undefined') module.exports = { WorkspaceWaveletBackend };
     else if (['http:', 'https:'].includes(root.location?.protocol) && typeof root.Worker === 'function' &&
-        new URLSearchParams(root.location.search).get('engine') === 'v2') {
+        ['v2', 'v3'].includes(new URLSearchParams(root.location.search).get('engine'))) {
         const url = new URL('v2/dspWorker.mjs', root.document.baseURI);
         S.workspaceWaveletBackend = new WorkspaceWaveletBackend(() => new Worker(url, { type: 'module' }));
         S.workspaceFftModule = new URL('v2/dsp/fft.mjs', root.document.baseURI).href;

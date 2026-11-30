@@ -394,6 +394,11 @@ async function startSerialPlotterApplication() {
     let bridgeStatusTimer = null, bridgeStatusRevision = 0;
     const { isSerialConnectionMode } = S.WidgetConfig;
     const microphoneHub = new S.MicrophoneHub();
+    const v3Mode = typeof URLSearchParams === 'function' && new URLSearchParams(globalThis.location?.search ?? '').get('engine') === 'v3';
+    const python = v3Mode ? new S.PythonBackendClient({ onState: pythonStatusChanged }) : null;
+    const pythonWavelet = python ? new S.PythonWaveletBackend(python) : null;
+    if (python) S.pythonWaveletBackend = pythonWavelet;
+    let pythonAvailable = false, pythonBindingSource = null;
     try { bridgeToken = window.sessionStorage?.getItem(bridgeTokenKey) ?? ''; } catch { /* Storage may be unavailable for file pages. */ }
     const primaryFields = { mode: 'connType', name: 'serialName', baudRate: 'serialBaud', dataBits: 'serialData',
         stopBits: 'serialStop', parity: 'serialParity', host: 'netHost', port: 'netPort', localPort: 'netLocalPort' };
@@ -401,8 +406,11 @@ async function startSerialPlotterApplication() {
         const settings = Object.fromEntries(Object.entries(primaryFields).map(([key, globalKey]) => [key, globals[globalKey]]));
         // Older configurations could keep a separate local port in TCP server mode.
         if (settings.mode === 'tcp-server' && settings.localPort) settings.port = settings.localPort;
-        return { id: 'primary', ...settings, ...(settings.mode === 'microphone' && {
-            microphoneDeviceId: globals.microphoneDeviceId, microphoneChannels: Number(globals.microphoneChannels)
+        return { id: 'primary', ...settings, ...(isSerialConnectionMode(settings.mode) && {
+            pythonSerialPath: globals.pythonSerialPath
+        }), ...(settings.mode === 'microphone' && {
+            microphoneDeviceId: globals.microphoneDeviceId, microphoneChannels: Number(globals.microphoneChannels),
+            audioKind: globals.audioKind, audioDeviceId: globals.audioDeviceId
         }) };
     }
     const primarySource = { adapter: createTransport(globals.connType, true), capture: service,
@@ -721,7 +729,9 @@ async function startSerialPlotterApplication() {
             if (settings.mode === 'microphone') {
                 globals.microphoneDeviceId = settings.microphoneDeviceId;
                 globals.microphoneChannels = String(settings.microphoneChannels);
+                globals.audioKind = settings.audioKind; globals.audioDeviceId = settings.audioDeviceId;
             }
+            if (isSerialConnectionMode(settings.mode)) globals.pythonSerialPath = settings.pythonSerialPath ?? '';
             if (settings.mode === 'tcp-server') globals.netLocalPort = '';
             replaceConnectionSettings(source, primaryConnectionSettings());
         } else {
@@ -736,18 +746,20 @@ async function startSerialPlotterApplication() {
         const source = connectionView.selectedSource;
         if (!source || source.settings.mode !== 'microphone') return;
         const revision = ++microphoneListRevision, select = el('microphone-device');
-        const hint = '可添加多个来源，并为每个来源选择不同的麦克风。';
+        const usePython = python?.state === 'bound', kind = source.settings.audioKind ?? 'input';
+        const hint = usePython ? '可为每个来源选择不同的音频设备。' : '可添加多个来源，并为每个来源选择不同的麦克风。';
         const show = devices => {
-            const selected = source.settings.microphoneDeviceId;
+            const selected = usePython ? source.settings.audioDeviceId : source.settings.microphoneDeviceId;
             const add = (value, name) => {
                 const option = document.createElement('option'); option.value = value; option.textContent = name;
                 select.append(option);
             };
             select.replaceChildren();
-            add('', '系统默认麦克风');
-            for (const [index, device] of devices.entries()) add(device.deviceId, device.label || '麦克风 ' + (index + 1));
-            if (selected && !devices.some(device => device.deviceId === selected))
-                add(selected, source.adapter.info?.label || '已保存的麦克风（尚未列出）');
+            add('', usePython && kind === 'output' ? '系统默认输出' : '系统默认麦克风');
+            for (const [index, device] of devices.entries()) add(device.id ?? device.deviceId,
+                device.name || device.label || '音频设备 ' + (index + 1));
+            if (selected && !devices.some(device => (device.id ?? device.deviceId) === selected))
+                add(selected, source.adapter.info?.label || '已保存的音频设备（尚未列出）');
             select.value = selected;
         };
         show([]);
@@ -755,10 +767,10 @@ async function startSerialPlotterApplication() {
         button.disabled = true;
         status('microphone-device-status', hint);
         try {
-            const devices = await microphoneHub.devices(authorize);
+            const devices = usePython ? await python.list(kind) : await microphoneHub.devices(authorize);
             if (revision !== microphoneListRevision || connectionView.selectedSource !== source || source.settings.mode !== 'microphone') return;
             show(devices);
-            if (!devices.length) status('microphone-device-status', '授权后可查看可用设备，也可直接连接系统默认麦克风。');
+            if (!devices.length && !usePython) status('microphone-device-status', '授权后可查看可用设备，也可直接连接系统默认麦克风。');
         } catch (error) {
             if (revision === microphoneListRevision && connectionView.selectedSource === source)
                 status('microphone-device-status', error.message);
@@ -770,10 +782,19 @@ async function startSerialPlotterApplication() {
     listen(microphoneHub.mediaDevices, 'devicechange', () => {
         if (connectionView.dialog.open) void refreshMicrophones(false);
     });
+    listen(el('audio-kind'), 'change', () => {
+        const source = connectionView.selectedSource;
+        if (!python || !source || source.settings.mode !== 'microphone' || source.connected || source.pending) return;
+        const audioKind = el('audio-kind').value;
+        if (audioKind === 'output' && python.state !== 'bound') return;
+        saveConnectionSettings(source, { ...source.settings, audioKind, audioDeviceId: '' });
+        void refreshMicrophones(false); saveSoon();
+    });
     listen(el('microphone-device'), 'change', () => {
         const source = connectionView.selectedSource;
         if (!source || source.settings.mode !== 'microphone' || source.connected || source.pending) return;
-        saveConnectionSettings(source, { ...source.settings, microphoneDeviceId: el('microphone-device').value });
+        const key = python?.state === 'bound' ? 'audioDeviceId' : 'microphoneDeviceId';
+        saveConnectionSettings(source, { ...source.settings, [key]: el('microphone-device').value });
         source.adapter.info = null;
         connectionView.syncDialog();
         saveSoon();
@@ -800,6 +821,7 @@ async function startSerialPlotterApplication() {
         if (mode === 'microphone' && source === primarySource) {
             settings.microphoneDeviceId = globals.microphoneDeviceId;
             settings.microphoneChannels = Number(globals.microphoneChannels);
+            settings.audioKind = globals.audioKind; settings.audioDeviceId = globals.audioDeviceId;
         }
         if (mode !== 'microphone' && !isSerialConnectionMode(mode)) {
             settings.port = connectionPortOrDefault(settings.port, netPort);
@@ -883,14 +905,15 @@ async function startSerialPlotterApplication() {
         if (service.memory.limitBytes !== limit) service.setMemoryLimit(limit);
         for (const { capture } of connectionSources.values()) if (capture.memory.limitBytes !== limit) capture.setMemoryLimit(limit);
     }
-    function createTransport(mode, isPrimary = false) {
+    function createTransport(mode, isPrimary = false, id = 'primary') {
+        if (python?.state === 'bound') return new S.PythonSource(python, id);
         if (mode === 'microphone') return new S.MicrophoneEngine(microphoneHub);
-        if (mode === 'bridge-serial') return new S.BridgeSerialEngine();
-        if (mode === 'serial') return isPrimary ? serialAdapter : new S.SerialEngine();
+        if (mode === 'bridge-serial' && !python) return new S.BridgeSerialEngine();
+        if (isSerialConnectionMode(mode)) return isPrimary ? serialAdapter : new S.SerialEngine();
         return isPrimary ? netAdapter : new S.NetEngine();
     }
     function createConnectionSource(settings, limit) {
-        const adapter = createTransport(settings.mode);
+        const adapter = createTransport(settings.mode, false, settings.id);
         const local = S.WidgetConfig.serialSourceGlobals(globals, settings);
         local.rebuildHistory = settings.rebuildHistory ?? globals.rebuildHistory;
         const capture = new S.CaptureService({
@@ -1017,20 +1040,22 @@ async function startSerialPlotterApplication() {
         adapter.onData?.((bytes, stamp) => {
             if (canReceive()) source.capture.receive(bytes, stamp);
         });
-        adapter.onAudio?.((channels, timestamp, rate) => {
-            if (canReceive()) source.capture.receiveAudio(channels, timestamp, rate);
+        adapter.onAudio?.((channels, timestamp, rate, timing) => {
+            if (canReceive()) source.capture.receiveAudio(channels, timestamp, rate, timing);
         });
         adapter.onStatusChange((connected, error, info) => {
             if (!current()) return;
             if (connected) {
                 if (info?.gap) {
                     source.capture.endStream();
-                    source.bindingMessage = 'Bridge · ' + source.bridgePath + ' · 上一段数据有缺口';
+                    source.bindingMessage = adapter instanceof S.PythonSource ? 'Python · 上一段数据有缺口' :
+                        'Bridge · ' + source.bridgePath + ' · 上一段数据有缺口';
                 }
                 source.connected = true;
             } else if (info?.detached) {
                 source.connected = false;
-                source.bindingMessage = 'Bridge · ' + source.bridgePath + ' · 网页订阅中断';
+                source.bindingMessage = adapter instanceof S.PythonSource ? 'Python · 会话掉线' :
+                    'Bridge · ' + source.bridgePath + ' · 网页订阅中断';
             } else endConnectionStream(source);
             source.error = error?.message ?? '';
             syncConnection(); scheduleSourceUi();
@@ -1050,14 +1075,14 @@ async function startSerialPlotterApplication() {
             if (wasConnected) endConnectionStream(source);
             if (bridgeBindingSource === source) closeBridgeBinding();
             source.bindingMessage = ''; source.bridgePath = '';
-            source.adapter = createTransport(settings.mode, source === primarySource);
+            source.adapter = createTransport(settings.mode, source === primarySource, settings.id);
             watchTransport(source, source.adapter);
             if (adapter === serialAdapter || adapter === netAdapter) void adapter.disconnect();
             else if (previous.mode === 'bridge-serial' && wasConnected)
                 void adapter.disconnect().catch(report).finally(() => releaseTransport(adapter));
             else releaseTransport(adapter);
         } else {
-            const keys = settings.mode === 'microphone' ? ['microphoneDeviceId'] : serial ? ['baudRate', 'dataBits', 'stopBits', 'parity']
+            const keys = settings.mode === 'microphone' ? ['microphoneDeviceId', 'audioKind', 'audioDeviceId'] : serial ? ['baudRate', 'dataBits', 'stopBits', 'parity']
                 : ['mode', 'host', 'port', 'localPort'];
             if (source.connected && keys.some(key => previous[key] !== settings[key])) void adapter.disconnect();
         }
@@ -1294,7 +1319,8 @@ async function startSerialPlotterApplication() {
     });
     async function bindSerialPort(source) {
         if (connectionBusy || !isSerialConnectionMode(source.settings.mode) || source.connected || source.pending || disposed) return;
-        if (source.settings.mode === 'bridge-serial') { showBridgeBinding(source); return; }
+        if (source.adapter instanceof S.PythonSource) { await showPythonSerialBinding(source); return; }
+        if (source.settings.mode === 'bridge-serial' && !python) { showBridgeBinding(source); return; }
         const revision = importRevision, id = source.settings.id;
         let bound = false;
         connectionBusy = source.pending = true;
@@ -1328,14 +1354,16 @@ async function startSerialPlotterApplication() {
     }
     async function changeConnections(sources, connect) {
         if (connectionBusy || disposed) return;
-        const revision = importRevision, selected = sources.filter(source => source.connected !== connect && !source.pending);
+        const revision = importRevision, selected = sources.filter(source => source.connected !== connect && !source.pending &&
+            (!connect || !source.connectionUnavailable));
         if (!selected.length) return;
         const savedHints = JSON.stringify(portBindings.snapshot());
         connectionBusy = true;
         for (const source of selected) { source.pending = true; source.error = ''; }
         syncConnection();
         try {
-            const hasWebSerial = connect && selected.some(source => source.settings.mode === 'serial');
+            const hasWebSerial = connect && selected.some(source => (python ? isSerialConnectionMode(source.settings.mode) : source.settings.mode === 'serial') &&
+                !(source.adapter instanceof S.PythonSource));
             const grants = hasWebSerial ? authorizedPorts().then(ports => ({ ports }), error => ({ error })) : null;
             let bridgeKey;
             const getBridgeKey = () => bridgeKey ??= obtainBridgeWorkspace();
@@ -1348,24 +1376,38 @@ async function startSerialPlotterApplication() {
                         if (isCurrentConnection(source, revision) && source.connected) endConnectionStream(source);
                         return;
                     }
+                    if (python?.state === 'offline') throw new Error('Python 后端已掉线，请恢复绑定或确认切到浏览器');
+                    if (python && python.state !== 'bound' && !browserTransportSupported(settings))
+                        throw new Error('此来源需要已绑定的 Python 后端');
+                    const configureAudio = async info => {
+                        if (!isCurrentConnection(source, revision)) throw new DOMException('来源已变化', 'AbortError');
+                        const engine = source.capture.dataEngine;
+                        const expanded = widgets.prepareRawChannelExpansion(info.channels, source.capture);
+                        if (expanded) {
+                            widgets.commitChannelRemap(expanded);
+                            await engine.updateChannelDefinitions(engine.globals.channelDefinitions, {
+                                rebuild: false, numberMap: expanded.numberMap
+                            });
+                        }
+                        engine.setAudioInput(true, info.channels);
+                        engine.pcmSource.sampleRate.rate = info.sampleRate;
+                        saveConnectionSettings(source, { ...source.settings, microphoneChannels: info.channels });
+                        widgets.rebindEngineSources(source.capture);
+                        if (engineView.engine === engine) engineView.channels.refresh();
+                        saveSoon();
+                    };
+                    if (adapter instanceof S.PythonSource) {
+                        let options = settings;
+                        if (isSerialConnectionMode(settings.mode)) {
+                            const path = settings.pythonSerialPath;
+                            if (!path) throw new Error('请在通讯配置中绑定系统串口');
+                            options = { ...settings, path };
+                        } else if (settings.mode !== 'microphone') options = networkOptions(settings);
+                        await adapter.connect(options, configureAudio);
+                        return;
+                    }
                     if (settings.mode === 'microphone') {
-                        await adapter.connect(settings.microphoneDeviceId, async info => {
-                            if (!isCurrentConnection(source, revision)) throw new DOMException('来源已变化', 'AbortError');
-                            const engine = source.capture.dataEngine;
-                            const expanded = widgets.prepareRawChannelExpansion(info.channels, source.capture);
-                            if (expanded) {
-                                widgets.commitChannelRemap(expanded);
-                                await engine.updateChannelDefinitions(engine.globals.channelDefinitions, {
-                                    rebuild: false, numberMap: expanded.numberMap
-                                });
-                            }
-                            engine.setAudioInput(true, info.channels);
-                            engine.pcmSource.sampleRate.rate = info.sampleRate;
-                            saveConnectionSettings(source, { ...source.settings, microphoneChannels: info.channels });
-                            widgets.rebindEngineSources(source.capture);
-                            if (engineView.engine === engine) engineView.channels.refresh();
-                            saveSoon();
-                        });
+                        await adapter.connect(settings.microphoneDeviceId, configureAudio);
                         return;
                     }
                     if (!isSerialConnectionMode(settings.mode)) {
@@ -1374,7 +1416,7 @@ async function startSerialPlotterApplication() {
                         return;
                     }
                     const { id } = settings;
-                    if (settings.mode === 'bridge-serial') {
+                    if (settings.mode === 'bridge-serial' && !python) {
                         const binding = bridgeBindings.get(id);
                         if (!binding) throw new Error('请在通讯配置中绑定 Bridge 串口');
                         const key = await getBridgeKey();
@@ -1888,16 +1930,24 @@ async function startSerialPlotterApplication() {
     function syncConnection() {
         const sources = allConnections(), connected = sources.filter(source => source.connected).length;
         el('connection-indicator').classList.toggle('connected', connected > 0);
-        el('btn-connect').disabled = connectionBusy || connected === sources.length;
+        const canConnect = source => !python || python.state === 'bound' ||
+            python.state === 'browser' && browserTransportSupported(source.settings);
+        el('btn-connect').disabled = connectionBusy || !sources.some(source => !source.connected && canConnect(source));
         el('serial-disconnect-all').disabled = connectionBusy || connected === 0;
         el('serial-source-add').disabled = connectionBusy;
         for (const source of sources) {
             const { id, mode } = source.settings;
             source.controlsLocked = connectionBusy;
-            source.hasBinding = mode === 'bridge-serial' ? bridgeBindings.has(id) :
-                mode === 'serial' && (portBindings.ports.has(id) || portBindings.hints.has(id));
-            source.needsConfirmation = mode === 'serial' && !portBindings.ports.has(id) && portBindings.hints.get(id)?.ambiguous;
-            if (mode === 'bridge-serial') source.bridgePath = bridgeBindings.get(id)?.path ?? source.bridgePath;
+            source.connectionUnavailable = !canConnect(source);
+            source.v3Transport = python ? source.adapter instanceof S.PythonSource ? 'Python' :
+                canConnect(source) ? '浏览器' : '需要 Python 后端' : null;
+            source.hasBinding = source.adapter instanceof S.PythonSource ? Boolean(source.settings.pythonSerialPath) :
+                mode === 'bridge-serial' && !python ? bridgeBindings.has(id) :
+                isSerialConnectionMode(mode) && (portBindings.ports.has(id) || portBindings.hints.has(id));
+            source.needsConfirmation = !(source.adapter instanceof S.PythonSource) &&
+                (python ? isSerialConnectionMode(mode) : mode === 'serial') && !portBindings.ports.has(id) && portBindings.hints.get(id)?.ambiguous;
+            if (source.adapter instanceof S.PythonSource) source.bridgePath = source.settings.pythonSerialPath ?? '';
+            else if (mode === 'bridge-serial') source.bridgePath = bridgeBindings.get(id)?.path ?? source.bridgePath;
             connectionView.refresh(source);
         }
         const serialOffline = sources.filter(source => !source.connected && isSerialConnectionMode(source.settings.mode));
@@ -1909,8 +1959,113 @@ async function startSerialPlotterApplication() {
             : needsBinding ? ' · 请在配置中绑定端口' : offline ? ' · 请在配置中查看端口状态' : '';
         status('connection-status', '已连接 ' + connected + ' / ' + sources.length + detail);
         connectionView.syncDialog();
+        renderPythonControls();
         renderSendConnections();
     }
+    function browserTransportSupported(settings) {
+        return isSerialConnectionMode(settings.mode) || settings.mode === 'microphone' && settings.audioKind !== 'output';
+    }
+    function renderPythonControls() {
+        if (!python) return;
+        el('python-backend-controls').hidden = false;
+        const online = python.state === 'bound', browser = python.state === 'browser';
+        el('python-fallback').hidden = browser;
+        el('python-bind').disabled = online || connectionBusy || !pythonAvailable;
+        el('python-access-code').disabled = online;
+        el('serial-config-status').hidden = true;
+        el('serial-mode-help').hidden = true;
+        const banner = online ? '已绑定 Python 后端' :
+            browser ? pythonAvailable ? '已检测到可绑定的 Python 后端' : '浏览器采集 · TCP、UDP 和设备输出需要 Python 后端' :
+                'Python 后端已掉线 · 可恢复原绑定或确认切到浏览器';
+        status('python-backend-status', banner);
+        for (const option of el('conn-type').options) {
+            option.disabled = !online && !browserTransportSupported({ mode: option.value });
+            option.hidden = option.value === 'bridge-serial' && el('conn-type').value !== option.value;
+            const original = option.dataset.originalLabel ??= option.textContent;
+            option.textContent = isSerialConnectionMode(option.value) ? online ? 'Python-原生串口' : 'Web-原生串口' :
+                option.value === 'microphone' ? '音频通道' : online ? original.replace('Bridge-', 'Python-') : original;
+        }
+        const source = connectionView.selectedSource, kind = el('audio-kind');
+        el('audio-kind-wrap').hidden = source?.settings.mode !== 'microphone';
+        el('audio-device-label').textContent = '音频设备';
+        kind.value = source?.settings.audioKind ?? 'input';
+        kind.disabled = !source || source.connected || source.pending;
+        for (const option of kind.options) if (option.value === 'output') option.disabled = !online;
+    }
+    async function probePythonBackend() {
+        if (disposed || python.state === 'bound') return;
+        try {
+            const response = await fetch('/api/v3/health', { cache: 'no-store', signal: AbortSignal.timeout(1800) });
+            const health = response.ok ? await response.json() : null;
+            pythonAvailable = health?.protocol === 3;
+            if (!disposed && pythonAvailable && python.state === 'offline' && !python.socket && health.instance === python.instance)
+                await python.bind(globalThis.location.origin).catch(() => {});
+        } catch { pythonAvailable = false; }
+        if (!disposed) renderPythonControls();
+    }
+    function pythonStatusChanged(state) {
+        if (disposed || !widgets) return;
+        pythonWavelet.reset();
+        if (state !== 'offline') {
+            for (const source of allConnections()) {
+                const needsPython = state === 'bound', old = source.adapter;
+                if ((old instanceof S.PythonSource) === needsPython) continue;
+                if (source.connected) endConnectionStream(source);
+                releaseTransport(old);
+                source.adapter = createTransport(source.settings.mode, source === primarySource, source.settings.id);
+                source.bindingMessage = '';
+                watchTransport(source, source.adapter);
+            }
+        }
+        for (const widget of widgets.widgets.values()) {
+            widget.view.wavelet?.cancel();
+            widget.view.invalidateData?.();
+        }
+        syncConnection();
+        if (connectionView.dialog.open) void refreshMicrophones(false);
+    }
+    listen(el('python-bind'), 'click', async () => {
+        if (!python || connectionBusy) return;
+        if (python.state === 'browser' && allConnections().some(source => source.connected)) {
+            if (!window.confirm('停止当前网页采集并切到 Python 后端？')) return;
+            await changeConnections(allConnections(), false);
+        }
+        try {
+            const input = el('python-access-code');
+            await python.bind(globalThis.location.origin, input.value.trim());
+            input.value = '';
+        } catch (error) { status('python-backend-status', error.message); }
+    });
+    listen(el('python-fallback'), 'click', async () => {
+        if (!python || !window.confirm('结束或放弃当前 Python 后端会话，切到浏览器采集？')) return;
+        try { await python.fallback(); }
+        catch (error) { status('python-backend-status', error.message); }
+    });
+    async function showPythonSerialBinding(source) {
+        const dialog = el('python-serial-dialog'), select = el('python-serial-port');
+        pythonBindingSource = source;
+        status('python-serial-status', '');
+        el('python-serial-use').disabled = true;
+        dialog.showModal();
+        try {
+            const devices = await python.list('serial');
+            if (pythonBindingSource !== source || !dialog.open) return;
+            select.replaceChildren(...devices.map(device => {
+                const option = document.createElement('option'); option.value = device.id;
+                option.textContent = device.id + ' · ' + device.name; return option;
+            }));
+            if (devices.some(device => device.id === source.settings.pythonSerialPath)) select.value = source.settings.pythonSerialPath;
+            el('python-serial-use').disabled = !devices.length;
+            if (!devices.length) status('python-serial-status', '系统未列出可用串口');
+        } catch (error) { status('python-serial-status', error.message); }
+    }
+    listen(el('python-serial-use'), 'click', () => {
+        const source = pythonBindingSource, path = el('python-serial-port').value;
+        if (!source || !path || python?.state !== 'bound') return;
+        saveConnectionSettings(source, { ...source.settings, pythonSerialPath: path });
+        saveSoon(); el('python-serial-dialog').close(); pythonBindingSource = null;
+        void changeConnections([source], true);
+    });
     function applyGlobalFields() {
         el('max-points').value = globals.maxPoints; el('max-raw-frame-bytes').value = String(globals.maxRawFrameBytes);
         status('engine-raw-limit-status', '');
@@ -2523,6 +2678,7 @@ async function startSerialPlotterApplication() {
         engineView.dispose(); tools.dispose(); widgets.dispose(); workspace.dispose();
         closeBridgeBinding();
         bridgeWorkspace.dispose();
+        python?.socket?.close();
         connectionView.dispose();
         for (const source of connectionSources.values()) dropConnectionSource(source);
         service.dispose();
@@ -2558,7 +2714,7 @@ async function startSerialPlotterApplication() {
     if (recoveredView) saveSoon();
     const statsTimer = setInterval(updateStats, 1000);
     S.application = { service, widgets, workspace, tools, serialAdapter, serialSources: connectionSources, netAdapter, sendController,
-        protocolSession, regularProtocolView, commandLibrary, commandRunner, commandView, getConfig, applyConfig, dispose, exportData, exportWidgetData, updateStats,
+        protocolSession, regularProtocolView, commandLibrary, commandRunner, commandView, getConfig, applyConfig, dispose, exportData, exportWidgetData, updateStats, python,
         dataEngine, engineView, workspaceChannels, workspaceStorage, saveNow, saveSoon, flushConfig };
     listen(window, 'pagehide', () => {
         if (!disposed && !restoring && !storageBlocked) {
@@ -2567,5 +2723,10 @@ async function startSerialPlotterApplication() {
         }
         return dispose();
     });
+    if (python) {
+        void probePythonBackend();
+        const timer = setInterval(probePythonBackend, 3000);
+        cleanups.push(() => clearInterval(timer));
+    }
     return S.application;
 }

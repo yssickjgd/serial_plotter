@@ -309,7 +309,7 @@
             return values;
         }
 
-        fftSnapshot(channel, start, end) {
+        fftSnapshot(channel, start, end, packed = false) {
             const events = this.events.get(channel) ?? [];
             const first = Math.max(0, start), length = Math.max(0, Math.min(end, this.length) - first);
             // A sparse source is cheaper to send as events than as expanded synchronized samples.
@@ -317,7 +317,7 @@
                 events.length > Math.min(32768, length / 8)) return null;
             return { length, head: this.head + first, segments: this.segments.map(({ first, time, step }) => ({ first, time, step })),
                 method: this.sampleMethods?.[channel], expiry: this.expiry[channel], waitMs: this.waitMs,
-                events: Array.from(events, ({ timestamp, traceTime, value, sealedThrough, origin }) => ({
+                events: packed ? packFftEvents(events) : Array.from(events, ({ timestamp, traceTime, value, sealedThrough, origin }) => ({
                     timestamp, traceTime, value, sealedThrough,
                     origin: origin && { breakBefore: origin.breakBefore, captureTime: origin.captureTime }
                 })) };
@@ -850,13 +850,42 @@
         dispose() { this.disposed = true; this.clear(); }
     }
 
+    function packFftEvents(events) {
+        const data = new Float64Array(events.length * 6);
+        let index = 0;
+        for (const { timestamp, traceTime, value, sealedThrough, origin } of events) {
+            data[index++] = timestamp;
+            data[index++] = traceTime ?? timestamp;
+            data[index++] = value;
+            data[index++] = sealedThrough ?? -Infinity;
+            data[index++] = origin?.captureTime ?? NaN;
+            data[index++] = origin ? origin.breakBefore ? 2 : 1 : 0;
+        }
+        return data;
+    }
+
+    function fftEvents(data) {
+        if (!(data instanceof Float64Array)) return data;
+        const events = new Array(data.length / 6);
+        for (let index = 0, offset = 0; index < events.length; index++, offset += 6) {
+            const flags = data[offset + 5];
+            events[index] = { timestamp: data[offset], traceTime: data[offset + 1],
+                value: data[offset + 2], sealedThrough: data[offset + 3],
+                origin: flags ? { captureTime: data[offset + 4], breakBefore: flags === 2 } : null };
+        }
+        return events;
+    }
+
+    function workspaceFftFrames(snapshots) {
+        const { head, length, segments, waitMs } = snapshots[0];
+        return { ...workspaceSamplingMethods, head, length, segments, waitMs,
+            channelCount: snapshots.length, rawChannelCount: snapshots.length,
+            events: new Map(snapshots.map((snapshot, index) => [index, fftEvents(snapshot.events)])),
+            expiry: snapshots.map(snapshot => snapshot.expiry), sampleMethods: snapshots.map(snapshot => snapshot.method) };
+    }
+
     function expandWorkspaceFftSamples(snapshot) {
-        const frames = {
-            ...workspaceSamplingMethods, head: snapshot.head, length: snapshot.length, segments: snapshot.segments,
-            rawChannelCount: 1, events: new Map([[0, snapshot.events]]), expiry: [snapshot.expiry],
-            sampleMethods: [snapshot.method], waitMs: snapshot.waitMs
-        };
-        return frames.copyChannel(0);
+        return workspaceFftFrames([snapshot]).copyChannel(0);
     }
 
     const workspaceSamplingMethods = {
@@ -871,12 +900,14 @@
             const sampleTime = ${sampleTime.toString()};
             ${[eventBoundary, splineCoefficients, cubicCorrection].map(method => method.toString()).join('\n')}
             const workspaceSamplingMethods = { ${methods} };
+            ${fftEvents}
+            ${workspaceFftFrames}
             return ${expandWorkspaceFftSamples.toString()};
         })()`;
     }
 
     const api = { normalizeWorkspaceChannels, planWorkspaceChannels, WorkspaceChannelCapture,
-        expandWorkspaceFftSamples, createWorkspaceFftSampleSource };
+        expandWorkspaceFftSamples, createWorkspaceFftSampleSource, workspaceFftFrames };
     root.SerialPlotter ??= {}; Object.assign(root.SerialPlotter, api);
     if (typeof module !== 'undefined') module.exports = api;
 })(globalThis);

@@ -1,0 +1,6 @@
+-r requirements.txt
+cuda-pathfinder==1.9.1
+cupy-cuda13x==14.2.0
+nvidia-cuda-nvrtc==13.5.37
+nvidia-cuda-runtime==13.5.37
+nvidia-cufft==12.5.0.14

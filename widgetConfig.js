@@ -14,7 +14,7 @@ const widgetSymbolUtils = () => typeof module !== 'undefined' ? require('./confi
 const GLOBAL_DEFAULTS = {
     symbolVersion: 2,
     connType: 'serial', serialName: '主串口', serialBaud: '115200', serialData: '8', serialStop: '1', serialParity: 'none',
-    microphoneDeviceId: '', microphoneChannels: '1',
+    microphoneDeviceId: '', microphoneChannels: '1', audioKind: 'input', audioDeviceId: '', pythonSerialPath: '',
     netHost: '127.0.0.1', netPort: '8081', netLocalPort: '', maxPoints: '60000', plotWindowSeconds: '5',
     maxRawFrameBytes: widgetLimits.defaultMaxRawFrameBytes, captureMemoryMiB: widgetLimits.maxCaptureMemoryMiB,
     captureVisibleOnly: false, rebuildHistory: true, channelsCount: '1', dataType: 'float32',
@@ -198,12 +198,21 @@ function normalizeConnectionSettings(input) {
         parity, host: typeof host === 'string' ? host.trim() : '', port: String(port).trim(),
         localPort: String(localPort).trim(), timeOffsetMs: Number(timeOffsetMs) };
     if (mode === 'microphone') {
-        const { microphoneDeviceId = '', microphoneChannels = 1 } = input;
+        const { microphoneDeviceId = '', microphoneChannels = 1, audioKind = 'input', audioDeviceId = '' } = input;
+        if (!['input', 'output'].includes(audioKind) || typeof audioDeviceId !== 'string' || audioDeviceId.length > 512)
+            throw new Error('音频采集类型或设备标识无效');
+        result.audioKind = audioKind; result.audioDeviceId = audioDeviceId;
         if (typeof microphoneDeviceId !== 'string' || microphoneDeviceId.length > 512)
             throw new Error('麦克风设备标识无效');
         result.microphoneDeviceId = microphoneDeviceId;
         result.microphoneChannels = widgetConfigUtils.parseIntInRange(microphoneChannels, 1, 32, '麦克风声道数');
-    } else if (!isSerialConnectionMode(mode)) widgetConfigUtils.parsePort(result.port);
+    } else if (isSerialConnectionMode(mode)) {
+        if (input.pythonSerialPath !== undefined) {
+            if (typeof input.pythonSerialPath !== 'string' || input.pythonSerialPath.length > 512)
+                throw new Error('系统串口标识无效');
+            result.pythonSerialPath = input.pythonSerialPath;
+        }
+    } else widgetConfigUtils.parsePort(result.port);
     if ((mode === 'tcp-client' || mode === 'udp') && !result.host) throw new Error('请输入远端地址');
     if (mode === 'udp' && result.localPort) widgetConfigUtils.parsePort(result.localPort);
     return result;
@@ -314,7 +323,8 @@ function validateWorkspaceConfig(config) {
     widgetConfigUtils.validateConfig(globals);
     if (globals.connType === 'microphone') {
         const microphone = normalizeConnectionSettings({ mode: 'microphone', name: globals.serialName,
-            microphoneDeviceId: globals.microphoneDeviceId, microphoneChannels: globals.microphoneChannels });
+            microphoneDeviceId: globals.microphoneDeviceId, microphoneChannels: globals.microphoneChannels,
+            audioKind: globals.audioKind, audioDeviceId: globals.audioDeviceId });
         globals.channelsCount = String(Math.max(Number(globals.channelsCount), microphone.microphoneChannels));
     }
     if (!Number.isSafeInteger(globals.maxRawFrameBytes) || globals.maxRawFrameBytes < 64 || globals.maxRawFrameBytes > 64 * 1024 * 1024)

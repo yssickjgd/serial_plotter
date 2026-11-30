@@ -1,3 +1,5 @@
 /node_modules/
 /tmp/
+**/__pycache__/
+/.venv-v3/
 /.playwright-mcp/

@@ -190,7 +190,8 @@ function createHistoryTaskProcessor(task, dependencies) {
         let result;
         return {
             step() {
-                result = dependencies.pairSpectrum(task.segments, task.options);
+                result = task.workspacePair ? dependencies.runWorkspacePairSpectrum(task, dependencies.workspaceFftFrames) :
+                    dependencies.pairSpectrum(task.segments, task.options);
                 return true;
             },
             result() { return result; }
@@ -341,6 +342,7 @@ function historyWorkerDependencies() {
     return { ...codec, ...numeric, ...layout, ...spectrum, unwrapPhaseDegrees: phase.unwrapPhaseDegrees,
         expandWorkspaceFftSamples: workspace.expandWorkspaceFftSamples, createWorkspaceFftSampleSource: workspace.createWorkspaceFftSampleSource,
         runTrajectoryTask: analysis.runTrajectoryTask, createTrajectoryTaskSource: analysis.createTrajectoryTaskSource,
+        runWorkspacePairSpectrum: analysis.runWorkspacePairSpectrum, workspaceFftFrames: workspace.workspaceFftFrames,
         pairSpectrum: pairs.pairSpectrum, createPairSpectrumSource: pairs.createPairSpectrumSource, gpu,
         createWaveletProcessor: wavelet.createWaveletProcessor, createWaveletSource: wavelet.createWaveletSource,
         formatCsvExportRow: csv.formatCsvExportRow, formatHexExportRecord: hex.formatHexExportRecord, ByteUtils: bytes.ByteUtils,
@@ -578,7 +580,7 @@ class HistoryWorkerPool {
         if (['fft', 'time-scan', 'csv-export', 'wavelet'].includes(task?.kind) && !(task.values instanceof Float64Array) &&
             !(task.kind === 'fft' && task.workspaceSamples))
             return Promise.reject(new TypeError(task.kind === 'fft' ? 'FFT values must be a Float64Array' : '历史采样必须是双精度浮点数数组'));
-        if (task?.kind === 'pairSpectrum' && (!Array.isArray(task.segments) || task.segments.some(segment =>
+        if (task?.kind === 'pairSpectrum' && !task.workspacePair && (!Array.isArray(task.segments) || task.segments.some(segment =>
             !(segment?.x instanceof Float64Array) || !(segment.y instanceof Float64Array) || segment.x.length !== segment.y.length)))
             return Promise.reject(new TypeError('双通道频谱的每个分段需要两个等长的双精度浮点数组'));
         if (task?.kind === 'protocol-decode') {
@@ -896,7 +898,12 @@ class HistoryWorkerPool {
                         transfer.push(copy.buffer);
                         return [channel, copy];
                     });
-                    if (pair) {
+                    if (pair && task.workspacePair) task.workspacePair = task.workspacePair.map(snapshot => {
+                        const events = snapshot.events.slice();
+                        transfer.push(events.buffer);
+                        return { ...snapshot, events };
+                    });
+                    if (pair && !task.workspacePair) {
                         // One packed buffer preserves subview boundaries and leaves the source usable for fallback.
                         const values = new Float64Array(task.segments.reduce((total, { x, y }) => total + x.length + y.length, 0));
                         let offset = 0;

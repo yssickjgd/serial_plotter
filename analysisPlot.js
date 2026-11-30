@@ -171,6 +171,15 @@
         return { segments, pair, recovered, samples, fftSize, blocks, rate: nativePair ? sourceRate ?? 0 : gridRate };
     }
 
+    function runWorkspacePairSpectrum({ workspacePair, rate, options }, workspaceFftFrames) {
+        const frames = workspaceFftFrames(workspacePair);
+        // This path is reserved for pairs that do not come from the same packet.
+        frames.channelSourceIds = [0, 1];
+        const { segments, pair, ...info } = readSpectrumInput(frames, { x: 0, y: 1 }, 0, frames.length,
+            {}, options.fftSize, options.fftOverlap, frames.length, false, rate);
+        return { ...info, ...pairSpectrum(segments, { ...options, fftSize: info.fftSize }) };
+    }
+
     function histogramDigits(length, valueAt) {
         let digits = 6;
         for (let i = 1, previous = valueAt(0); i < length; i++) {
@@ -638,7 +647,8 @@
         invalidateData(analyse = true) {
             if (this.wavelet && analyse) this.waveletAnalysisDirty = true;
             if (!this.visible || this.disposed) return;
-            if (analyse && this.wavelet?.snapshot?.result.engine === 'v2' && this.wavelet.backend?.available &&
+            if (analyse && ['v2', 'v3'].includes(this.wavelet?.snapshot?.result.engine) &&
+                (S.pythonWaveletBackend?.available || this.wavelet.backend?.available) &&
                 !this.wavelet.request && !this.isPaused && this.historyOrdinal == null && !this.zoom?.x)
                 this.scheduleWaveletAnalysis();
             if (this.pending != null) return;
@@ -666,9 +676,10 @@
                 this.updateWavelet(Math.max(0, end - this.windowPoints), end);
                 this.invalidateData(false);
             };
-            if (this.wavelet?.snapshot?.result.engine === 'v2' && this.wavelet.backend?.available &&
+            if (['v2', 'v3'].includes(this.wavelet?.snapshot?.result.engine) &&
+                (S.pythonWaveletBackend?.available || this.wavelet.backend?.available) &&
                 !this.wavelet.request && !this.isPaused && this.historyOrdinal == null && !this.zoom?.x) {
-                // A live V2 job reads the appended blocks and posts immediately.
+                // A live V2 or V3 job reads the appended blocks and posts immediately.
                 // Submit that work before the browser starts a new drawing turn.
                 const ticket = this.waveletAnalysisTimer = Symbol();
                 queueMicrotask(() => { if (this.waveletAnalysisTimer === ticket) analyse(); });
@@ -844,12 +855,21 @@
             this.cancelSpectrumRequest();
             const { fftWindow, fftOverlap, fftRemoveDc, pairs } = this.settings;
             const preferredSize = this.fftSize;
-            const inputs = pairs.filter(pair => pair.visible).map(pair => readSpectrumInput(this.frames, pair, start, end,
-                bounds, preferredSize, fftOverlap, this.windowPoints, this.historyOrdinal != null, rate));
+            const frames = this.frames;
+            const allowSnapshots = !synchronous && this.spectrumPool?.historyModule;
+            const inputs = pairs.filter(pair => pair.visible).map(pair => {
+                if (allowSnapshots && !sameNativePacket(frames, pair)) {
+                    const [first, last] = gridRange(frames, start, end, bounds);
+                    const x = frames.fftSnapshot?.(pair.x, first, last, true), y = frames.fftSnapshot?.(pair.y, first, last, true);
+                    if (x && y) return { pair, workspacePair: [x, y], fftSize: preferredSize, rate };
+                }
+                return readSpectrumInput(frames, pair, start, end, bounds,
+                    preferredSize, fftOverlap, this.windowPoints, this.historyOrdinal != null, rate);
+            });
             const gainUnit = this.gainSpectrum ? (this.gainInDb ? this.settings.gainUnit : 'ratio') : null;
             const parameters = fftSize => ({ fftSize, fftWindow, fftOverlap, fftRemoveDc, gainUnit });
             const empty = info => ({ ...info, [this.settings.viewMode]: [] });
-            if (!this.spectrumPool || synchronous || !inputs.some(input => input.blocks >= 2)) {
+            if (!this.spectrumPool || synchronous || !inputs.some(input => input.workspacePair || input.blocks >= 2)) {
                 const results = inputs.map(({ segments, ...info }) => info.blocks < 2 ? empty(info) :
                     { ...info, ...pairSpectrum(segments, parameters(info.fftSize)) });
                 this.publishSpectra(results, key, rate);
@@ -859,10 +879,11 @@
             const abort = typeof AbortController === 'function' ? new AbortController() : null;
             const request = { abort };
             this.spectrumRequest = request;
-            const jobs = inputs.map(({ segments, ...info }) => {
-                if (info.blocks < 2) return empty(info);
+            const jobs = inputs.map(({ segments, workspacePair, ...info }) => {
+                if (!workspacePair && info.blocks < 2) return empty(info);
                 try {
-                    return this.spectrumPool.runTask({ kind: 'pairSpectrum', segments, options: parameters(info.fftSize) }, { signal: abort?.signal })
+                    return this.spectrumPool.runTask({ kind: 'pairSpectrum', segments, workspacePair, rate,
+                        options: parameters(info.fftSize) }, { signal: abort?.signal })
                         .then(result => ({ ...info, ...result }));
                 } catch (error) { return Promise.reject(error); }
             });
@@ -1726,7 +1747,7 @@
             this.cleanups.splice(0).forEach(f => f()); this.traces = null; this.histogram = null; this.hitPoints = null; this.spectra = null;
         }
     }
-    Object.assign(S, { AnalysisPlot, runTrajectoryTask, createTrajectoryTaskSource });
+    Object.assign(S, { AnalysisPlot, runTrajectoryTask, createTrajectoryTaskSource, runWorkspacePairSpectrum });
     if (typeof module !== 'undefined') module.exports = { AnalysisPlot, HistogramWindow, histogramBins, readPairs, trajectory,
-        equalRanges, runTrajectoryTask, createTrajectoryTaskSource };
+        equalRanges, runTrajectoryTask, createTrajectoryTaskSource, runWorkspacePairSpectrum };
 })(globalThis);

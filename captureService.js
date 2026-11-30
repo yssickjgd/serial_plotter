@@ -162,11 +162,12 @@ class CaptureService {
         };
     }
 
-    receiveAudio(channels, timestamp, sampleRate) {
+    receiveAudio(channels, timestamp, sampleRate, timing) {
         const source = this.dataEngine?.pcmSource, count = channels[0]?.length;
         if (this.disposed || this.paused || !source || !count) return;
         const frames = source.frames, bytes = count * channels.length * Float32Array.BYTES_PER_ELEMENT;
-        if (!this.memory.enforce(frames.estimateAppendMemory(count, 0, 0, channels.length))) {
+        const gap = timing?.discontinuity ? Math.min(frames.capacity, Math.max(1, Number(timing.droppedFrames) || 0)) : 0;
+        if (!this.memory.enforce(frames.estimateAppendMemory(count + gap, 0, 0, channels.length))) {
             this.memory.blockedReason = '预算无法容纳麦克风样本块，已安全暂停';
             this.pause(true);
             this._safeNotify(this.onMemoryPressure, { ...this.memoryUsage(), blocked: true });
@@ -174,6 +175,11 @@ class CaptureService {
         }
         source.sampleRate.rate = sampleRate;
         frames.rawSignalCount = channels.length;
+        if (gap) {
+            const missing = new Float32Array(gap).fill(NaN);
+            frames.appendAudio(channels.map(() => missing), timestamp - gap * 1000 / sampleRate, 1000 / sampleRate, this.nextOrder);
+            this.nextOrder += gap;
+        }
         frames.appendAudio(channels, timestamp, 1000 / sampleRate, this.nextOrder);
         this.nextOrder += count;
         this.stats.rxBytes += bytes;

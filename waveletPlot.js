@@ -322,7 +322,7 @@
             const revision = stableHistory ? [frames.generation, frames.revision, frames.storageRevision] : frames.version;
             const magnitudeView = settings.viewMode === 'magnitude';
             const liveBlocks = pcm && this.pool?.available && !paused && !selection && !historical &&
-                (magnitudeView || settings.viewMode === 'phase' && this.backend?.available) && basis === 'morlet' &&
+                (magnitudeView || settings.viewMode === 'phase' && (S.pythonWaveletBackend?.available || this.backend?.available)) && basis === 'morlet' &&
                 !frames.rebuilding && channel < frames.rawChannelCount && count >= 65536 && !timeColumns && !timeStride &&
                 frequencyRows <= 128 && {
                     key: [this.liveStream, frames.generation, channel, edgeExtension].join('/'),
@@ -351,8 +351,11 @@
             if (this.request || this.errorKey === key) return;
             const gridOptions = { rate, basis, first, last, visibleLength: count, minimumHop, timeColumns, timeStride, frequencyRows, frequencyScale };
             const grid = waveletResolutionGrid(gridOptions);
-            const backend = this.backend?.available && liveBlocks &&
-                inputEnd === end && grid.hop === 2 ** Math.ceil(Math.log2(Math.max(1, count / 768))) ? this.backend : null;
+            const alternate = S.pythonWaveletBackend;
+            if (alternate?.client.state === 'offline') return;
+            const selectedBackend = alternate?.available ? alternate : this.backend;
+            const backend = selectedBackend?.available && liveBlocks &&
+                inputEnd === end && grid.hop === 2 ** Math.ceil(Math.log2(Math.max(1, count / 768))) ? selectedBackend : null;
             this.requestedWindow = { ...position, rate, t0, lastTime, frequencyRange: grid.rows ? [grid.minHz, grid.nyquist] : null };
             if (grid.bytes > maxWaveletGridBytes) {
                 this.error = '当前网格需要 ' + Math.ceil(grid.bytes / 1048576) +
