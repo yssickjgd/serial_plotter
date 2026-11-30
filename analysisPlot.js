@@ -26,7 +26,7 @@
         return lo;
     }
     const eventBound = (events, time, inclusive = false) => boundary(events.length,
-        i => inclusive ? eventTime(events[i]) <= time : eventTime(events[i]) < time);
+        i => inclusive ? eventTime(events.at(i)) <= time : eventTime(events.at(i)) < time);
     const { formatDisplayNumber: numberLabel, maxAxisSignificantDigits, readAxisNumberFormat, axisNumberFieldNames,
         formatAxisValue, customAxisNumberFormat, plotSelectionFractions, positiveLogBounds, adaptiveLogScale,
         axisFraction, axisValueAtFraction, layoutAxisTickLabels, formatPlotAxisCoordinate } = typeof module !== 'undefined' ? require('./plotMath') : S;
@@ -87,10 +87,10 @@
             j = Math.max(j, rewindNativeEvents(ys, endY, limit));
         }
         const sections = frames.channelSourceIds ? [] : frames.segments ?? [];
-        let section = boundary(sections.length, index => sections[index].time <= eventTime(xs[i] ?? { timestamp: -Infinity }));
+        let section = boundary(sections.length, index => sections[index].time <= eventTime(xs.at(i) ?? { timestamp: -Infinity }));
         let previous = null, firstPacket = null, lastPacket = null, count = 0, gap = true;
         while (i < endX && j < endY) {
-            const x = xs[i], y = ys[j], order = compareEvents(x, y);
+            const x = xs.at(i), y = ys.at(j), order = compareEvents(x, y);
             if (order) {
                 if (order < 0) i++; else j++;
                 previous = null; gap = true; continue;
@@ -127,11 +127,13 @@
             const time = frames.timestampAt?.(index) ?? index;
             let recovered = false;
             for (const lane of events) {
-                while (lane.cursor < lane.list.length && eventTime(lane.list[lane.cursor]) <= time) {
-                    if (lane.list[lane.cursor].origin?.breakBefore || !finite(lane.list[lane.cursor].value)) gap = true;
+                while (lane.cursor < lane.list.length) {
+                    const event = lane.list.at(lane.cursor);
+                    if (eventTime(event) > time) break;
+                    if (event.origin?.breakBefore || !finite(event.value)) gap = true;
                     lane.cursor++;
                 }
-                const prev = lane.list[lane.cursor - 1];
+                const prev = lane.cursor ? lane.list.at(lane.cursor - 1) : null;
                 if (!prev?.origin || Math.abs(eventTime(prev) - time) > 1e-8) recovered = true;
             }
             if (frames.segments) {
@@ -246,16 +248,11 @@
                 source = frames.events.get(channel);
                 if (!source) { this.reset(); return; }
                 start = eventBound(source, bounds.first); end = eventBound(source, bounds.last, true);
-                // Eviction splices the event array. Locate our former last event and
-                // keep its logical ordinal stable across that splice.
-                if (source === this.source && source[0] !== this.sourceHead && this.tailEvent) {
-                    let i = eventBound(source, eventTime(this.tailEvent));
-                    while (i < source.length && eventTime(source[i]) === eventTime(this.tailEvent) && source[i] !== this.tailEvent) i++;
-                    if (source[i] === this.tailEvent) base = this.end - 1 - i;
-                    else this.reset();
-                } else if (source === this.source) base = this.base;
-                value = i => source[i].origin ? source[i].value : null;
-                this.sourceHead = source[0]; this.tailEvent = source[end - 1];
+                base = source.firstOrdinal;
+                value = i => {
+                    const event = source.at(i);
+                    return event.origin ? event.value : null;
+                };
             } else {
                 [start, end] = gridRange(frames, start, end, bounds);
                 source = frames.columns?.get(channel) && frames.events instanceof Map ?
@@ -279,7 +276,7 @@
                 const bin = v === null ? -3 : finite(v) ? this.bins.classify(v) : -2;
                 this.adjust(bin, 1); this.queue.push(bin);
             }
-            this.source = source; this.generation = generation; this.version = frames.version; this.end = last; this.base = base;
+            this.source = source; this.generation = generation; this.version = frames.version; this.end = last;
         }
         percent(i) { return this.matched ? this.counts[i] * 100 / (this.matched + this.missed) : 0; }
     }
@@ -310,16 +307,20 @@
     // Simplify in two-dimensional display space. Time buckets can connect opposite
     // sides of a fast closed orbit with a chord that the source never traversed.
     function trajectory(frames, pair, start, end, bounds, budget, viewport, aspect = .6, nativeLimit = Infinity) {
+        const read = emit => readTrajectoryPairs(frames, pair, start, end, bounds, emit, nativeLimit);
+        return assembleTrajectory(pair, budget, viewport, aspect, read);
+    }
+    function assembleTrajectory(pair, budget, viewport, aspect, read) {
         let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
         let small = [], segment = 0, seq = 0;
-        readTrajectoryPairs(frames, pair, start, end, bounds, (x, y, time, gap, recovered) => {
+        read((x, y, time, gap, recovered) => {
             if (gap) segment++;
             if (small && small.length === budget) small = null;
             if (small) small.push({ x, y, time, recovered, segment, seq });
             seq++;
             xMin = Math.min(xMin, x); xMax = Math.max(xMax, x);
             yMin = Math.min(yMin, y); yMax = Math.max(yMax, y);
-        }, nativeLimit);
+        });
         const limits = [xMin, xMax, yMin, yMax];
         if (small) return { pair, points: small, samples: small, limits };
         const [xLo, xHi] = finite(viewport?.[0]) ? viewport.slice(0, 2) : extent(xMin, xMax);
@@ -366,7 +367,7 @@
             block.length = 0;
         }
         seq = 0; segment = 0;
-        readTrajectoryPairs(frames, pair, start, end, bounds, (x, y, time, gap, recovered) => {
+        read((x, y, time, gap, recovered) => {
             if (gap || block.length && block.at(-1).recovered !== recovered) flush();
             if (gap) segment++;
             const sx = clamp(fraction(x, xLo, xHi) * pixels, -1e8, 1e8);
@@ -379,12 +380,37 @@
             }
             block.push(sample);
             if (block.length === blockSize) flush();
-        }, nativeLimit);
+        });
         flush();
         if (prior && lastDrawn !== prior) { prior.move = true; points.push(prior); }
         for (const group of [points, samples]) for (const p of group)
             if (typeof p.key === 'number') p.key = Math.round(p.sx) + ',' + Math.round(p.sy);
         return { pair, points, samples, limits };
+    }
+    function runTrajectoryTask({ pairs, columns, times, budget, viewport, aspect }) {
+        const byChannel = new Map(columns);
+        return pairs.map(pair => {
+            const x = byChannel.get(pair.x), y = byChannel.get(pair.y);
+            return assembleTrajectory(pair, budget, viewport, aspect, emit => {
+                if (!x || !y) return;
+                let gap = true;
+                for (let i = 0; i < times.length; i++) {
+                    if (finite(x[i]) && finite(y[i])) {
+                        emit(x[i], y[i], times[i], gap, false);
+                        gap = false;
+                    } else gap = true;
+                }
+            });
+        });
+    }
+    function createTrajectoryTaskSource() {
+        return `(() => {
+            const finite = Number.isFinite;
+            const clamp = ${clamp.toString()};
+            const trajectoryCellSide = ${trajectoryCellSide}, trajectoryCellCount = ${trajectoryCellCount};
+            ${[trajectoryCell, trajectoryEdge, assembleTrajectory, extent, fraction, runTrajectoryTask].join('\n')}
+            return runTrajectoryTask;
+        })()`;
     }
     function extent(lo, hi) {
         if (lo > hi) return [-1, 1];
@@ -568,7 +594,8 @@
                     if (this.zoom.y) this.zoom.y = this.zoom.y.map(value => value * factor);
                     if (this.yZoomBase) this.yZoomBase = this.yZoomBase.map(value => value * factor);
                 } else if (!preserveViewport) { this.zoom = null; this.xZoomBase = null; this.yZoomBase = null; }
-                this.settings = next; this.histogram = null; this.dataKey = null;
+                this.settings = next; this.histogram = null; this.dataKey = this.paintKey = null;
+                this.cancelTrajectory(); this.trajectoryResultKey = this.trajectoryBackend = null; this.traces = null;
                 this.resetSpectrum();
                 if ((samePhaseView || preserveViewport) && this.zoom?.x) this.spectrumAxisSize = axisSize;
                 this.cancelRender();
@@ -581,18 +608,25 @@
         }
         clear() {
             this.wavelet?.clear(); this.waveletDrawSnapshot = null; this.waveletTimeBounds = null;
-            this.histogram = null; this.dataKey = null; this.resetSpectrum();
+            this.cancelTrajectory(); this.trajectoryResultKey = this.trajectoryBackend = null; this.traces = null;
+            this.histogram = null; this.dataKey = this.paintKey = null; this.resetSpectrum();
             this.zoom = null; this.xZoomBase = null; this.yZoomBase = null; this.drag = null; this.pointer = null; this.followLatest();
         }
         invalidateLabels() { this.paintKey = null; this.invalidateData(); }
         setPaused(paused) {
-            if (this.isPaused !== paused) { this.cancelSpectrumRequest(); this.wavelet?.cancel(); }
+            if (this.isPaused !== paused) {
+                this.cancelSpectrumRequest(); this.wavelet?.cancel(); this.cancelTrajectory();
+                if (this.type === 'xy' && !this.spectral) this.dataKey = null;
+            }
             this.isPaused = paused; this.invalidateData();
         }
         setVisible(visible) {
             this.visible = visible;
             if (visible) this.invalidateData();
-            else { this.cancelRender(); this.cancelWaveletAnalysis(); this.cancelSpectrumRequest(); this.wavelet?.cancel(); }
+            else {
+                this.cancelRender(); this.cancelWaveletAnalysis(); this.cancelSpectrumRequest();
+                this.cancelTrajectory(); this.wavelet?.cancel();
+            }
         }
         cancelRender() {
             if (this.pending == null) return;
@@ -619,19 +653,26 @@
                 root.requestAnimationFrame ? root.requestAnimationFrame(render) : setTimeout(render, 16);
         }
         cancelWaveletAnalysis() {
-            clearTimeout(this.waveletAnalysisTimer);
+            if (typeof this.waveletAnalysisTimer !== 'symbol') clearTimeout(this.waveletAnalysisTimer);
             this.waveletAnalysisTimer = null;
         }
         scheduleWaveletAnalysis() {
             if (!this.waveletAnalysisDirty || this.waveletAnalysisTimer != null || this.drag) return;
-            this.waveletAnalysisTimer = setTimeout(() => {
+            const analyse = () => {
                 this.waveletAnalysisTimer = null;
                 if (this.disposed || !this.visible || this.drag) return;
                 this.waveletAnalysisDirty = false;
                 const end = this.analysisEndIndex() + 1;
                 this.updateWavelet(Math.max(0, end - this.windowPoints), end);
                 this.invalidateData(false);
-            }, 0);
+            };
+            if (this.wavelet?.snapshot?.result.engine === 'v2' && this.wavelet.backend?.available &&
+                !this.wavelet.request && !this.isPaused && this.historyOrdinal == null && !this.zoom?.x) {
+                // A live V2 job reads the appended blocks and posts immediately.
+                // Submit that work before the browser starts a new drawing turn.
+                const ticket = this.waveletAnalysisTimer = Symbol();
+                queueMicrotask(() => { if (this.waveletAnalysisTimer === ticket) analyse(); });
+            } else this.waveletAnalysisTimer = setTimeout(analyse, 0);
         }
         updateWavelet(start, end) {
             this.wavelet.update(this.frames, start, end, this.getSpectrumClock, this.settings, this.zoom?.x,
@@ -701,7 +742,7 @@
         }
         extentForXY() {
             let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
-            for (const { limits } of this.traces) {
+            for (const { limits } of this.traces ?? []) {
                 xMin = Math.min(xMin, limits[0]); xMax = Math.max(xMax, limits[1]);
                 yMin = Math.min(yMin, limits[2]); yMax = Math.max(yMax, limits[3]);
             }
@@ -930,6 +971,38 @@
             return [...(x ?? bounds), ...(zoom?.y ?? y)];
         }
         buildTrajectory(...args) { return trajectory(...args); }
+        cancelTrajectory() {
+            const request = this.trajectoryRequest;
+            this.trajectoryRequest = null;
+            if (request) { this.dataKey = null; request.abort.abort(); }
+        }
+        requestTrajectory(frames, pairs, start, end, viewport, key) {
+            const shape = [this.width, this.height, viewport, frames.generation, frames.storageRevision].join('|');
+            if (this.trajectoryRequest && (this.trajectoryRequest.shape !== shape || this.trajectoryRequest.frames !== frames))
+                this.cancelTrajectory();
+            if (this.trajectoryRequest || this.trajectoryResultKey === key) return;
+            const abort = new AbortController(), request = { shape, frames, abort };
+            this.trajectoryRequest = request;
+            const channels = new Set(pairs.flatMap(pair => [pair.x, pair.y]).filter(channel => validChannel(frames, channel)));
+            const columns = [...channels].map(channel => [channel, frames.copyChannel(channel, start, end)]);
+            const times = frames.copyTimestamps(start, end), budget = Math.max(128, this.width * 3);
+            this.spectrumPool.runTask({ kind: 'trajectory', pairs, columns, times, viewport, budget, aspect: this.height / this.width },
+                { signal: abort.signal }).then(traces => {
+                if (this.trajectoryRequest !== request) return;
+                this.trajectoryRequest = null;
+                this.trajectoryResultKey = key;
+                this.trajectoryBackend = this.spectrumPool.available ? 'worker' : 'cpu';
+                this.traces = traces;
+                this.dataKey = this.paintKey = null;
+                this.invalidateData();
+            }).catch(() => {
+                if (this.trajectoryRequest !== request) return;
+                this.trajectoryRequest = null;
+                this.trajectoryUnavailable = true;
+                this.dataKey = null;
+                this.invalidateData();
+            });
+        }
         renderNow(synchronousSpectrum = false, freezeWavelet = false) {
             if (this.disposed) return;
             this.cancelRender();
@@ -957,23 +1030,35 @@
                 [frames.version, start, end, bounds.first, bounds.last];
             const { x: xZoom, y: yZoom } = this.zoom ?? {};
             const key = [...input, width, height, xy && xZoom, xy && yZoom].join('|');
-            if (this.dataKey !== key) {
+            if (this.dataKey !== key || synchronousSpectrum && xy && !spectral && this.trajectoryResultKey !== key) {
+                let repaint = true;
                 if (xy && !spectral) {
                     const viewport = [...(xZoom ?? [s.xAuto ? null : s.xMin, s.xMax]),
                         ...(yZoom ?? [s.yAuto ? null : s.yMin, s.yMax])];
-                    this.traces = s.pairs.filter(p => p.visible).map(p =>
-                        this.buildTrajectory(frames, p, start, end, sameNativePacket(frames, p)
+                    const pairs = s.pairs.filter(p => p.visible);
+                    if (S.workspaceTrajectoryEnabled && this.spectrumPool?.available && !this.trajectoryUnavailable &&
+                        !synchronousSpectrum && !this.isPaused && this.historyOrdinal == null && pairs.length &&
+                        end - start >= 32768 && (end - start) * (1 + 2 * pairs.length) * 8 <= 32 * 1048576 &&
+                        frames.copyTimestamps && frames.forEachFinitePair && !frames.segments) {
+                        this.requestTrajectory(frames, pairs, start, end, viewport, key);
+                        repaint = false;
+                    } else {
+                        this.cancelTrajectory();
+                        this.traces = pairs.map(p => this.buildTrajectory(frames, p, start, end, sameNativePacket(frames, p)
                             ? { last: this.historyOrdinal == null ? Infinity : bounds.last } : bounds,
                         Math.max(128, width * 3), viewport, height / width, this.windowPoints));
+                        this.trajectoryResultKey = key;
+                        this.trajectoryBackend = 'cpu';
+                    }
                 }
                 else if (!xy && !cwt) {
                     this.histogram ??= new HistogramWindow(s);
                     this.histogram.update(frames, start, end, bounds);
                 }
                 this.dataKey = key;
-                this.paintKey = null;
+                if (repaint) this.paintKey = null;
             }
-            const paintKey = [height, this.windowPoints, this.historyOrdinal, xZoom, yZoom].join('|');
+            const paintKey = [width, height, this.windowPoints, this.historyOrdinal, xZoom, yZoom].join('|');
             if (this.paintKey === paintKey) {
                 if (cwt?.snapshot) {
                     this.waveletAxisLiveTime = cwt.snapshot.liveTime;
@@ -1191,6 +1276,10 @@
                     catch { job.cpuDisplayOnly = true; }
                 }
             }
+            if (!painted && snapshot.result.engine === 'v2') {
+                canvas = this.paintV2Heatmap(snapshot, mode, palette, scale);
+                painted = Boolean(canvas);
+            }
             if (!painted) canvas = this.waveletCanvas ??= svg.ownerDocument.createElement('canvas');
             if (painted || wavelet.paintHeatmap(this, snapshot, mode, palette, canvas, scale)) {
                 const bounds = [left, top, width, height].join('|');
@@ -1205,6 +1294,34 @@
                 return;
             }
             this.drawWaveletTiles(group, snapshot, mode, palette, scale);
+        }
+        paintV2Heatmap(snapshot, mode, palette, scale) {
+            if (!S.workspaceHeatmapModule || this.area.width * Math.min(512, this.area.height) <
+                Math.max(131072, 2 * snapshot.result.magnitude.length)) return null;
+            const fallback = () => {
+                this.waveletV2Gpu?.dispose();
+                this.waveletV2Gpu = null;
+                if (!this.disposed) { this.paintKey = null; this.invalidateData(false); }
+            };
+            if (this.waveletV2Gpu === undefined) {
+                this.waveletV2Gpu = null;
+                const canvas = this.svg.ownerDocument.createElement('canvas');
+                import(S.workspaceHeatmapModule).then(module => module.createWorkspaceHeatmap(canvas, fallback)).then(renderer => {
+                    if (this.disposed) renderer?.dispose();
+                    else if (renderer) {
+                        this.waveletV2Gpu = renderer;
+                        this.paintKey = null;
+                        this.invalidateData(false);
+                    }
+                }).catch(fallback);
+            }
+            const gpu = this.waveletV2Gpu;
+            if (!gpu) return null;
+            try {
+                if (gpu.paint(wavelet.heatmapPixelGrid(this, snapshot),
+                    wavelet.heatmapCellColors(snapshot, mode, palette, scale), snapshot.result.columns)) return gpu.canvas;
+            } catch { fallback(); }
+            return null;
         }
         drawWaveletTiles(group, snapshot, mode, palette, scale) {
             const tiles = node(group, 'g', { 'data-wavelet-tiles': '', 'shape-rendering': 'crispEdges' });
@@ -1306,7 +1423,7 @@
             const { area: a, settings: s, svg } = this;
             this.hitPoints = [];
             let legendX = a.left, available = 0;
-            for (const { pair, points, samples } of this.traces) {
+            for (const { pair, points, samples } of this.traces ?? []) {
                 const line = [], solid = [], hollow = [];
                 const name = channelLabel(this.frames, pair.x) + ' / ' + channelLabel(this.frames, pair.y);
                 if (legendX < a.right - 36) {
@@ -1598,15 +1715,18 @@
         dispose() {
             this.viewport.cancel();
             this.wavelet?.clear(); this.waveletDrawSnapshot = null; this.waveletCanvas = null;
+            this.waveletV2Gpu?.dispose(); this.waveletV2Gpu = null;
             try { this.waveletGpuCanvas?.getContext('webgpu')?.unconfigure(); }
             catch { /* A browser that rejected context creation has nothing to unconfigure. */ }
             this.waveletGpuCanvas = null;
             this.waveletLayer = null; this.waveletRamp = null;
             this.disposed = true; this.cancelRender(); this.cancelWaveletAnalysis();
+            this.cancelTrajectory();
             this.cancelSpectrumRequest(); this.observer?.disconnect();
             this.cleanups.splice(0).forEach(f => f()); this.traces = null; this.histogram = null; this.hitPoints = null; this.spectra = null;
         }
     }
-    S.AnalysisPlot = AnalysisPlot;
-    if (typeof module !== 'undefined') module.exports = { AnalysisPlot, HistogramWindow, histogramBins, readPairs, trajectory, equalRanges };
+    Object.assign(S, { AnalysisPlot, runTrajectoryTask, createTrajectoryTaskSource });
+    if (typeof module !== 'undefined') module.exports = { AnalysisPlot, HistogramWindow, histogramBins, readPairs, trajectory,
+        equalRanges, runTrajectoryTask, createTrajectoryTaskSource };
 })(globalThis);

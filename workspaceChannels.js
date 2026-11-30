@@ -20,13 +20,13 @@
         if (previous !== undefined) {
             const end = Math.min(high, low + 16);
             while (low < end) {
-                const event = events[low];
+                const event = events.at(low);
                 if (!(aligned ? sampleTime(event) <= time : event.sealedThrough < time)) return low;
                 low++;
             }
         }
         while (low < high) {
-            const mid = (low + high) >>> 1, event = events[mid];
+            const mid = (low + high) >>> 1, event = events.at(mid);
             if (aligned ? sampleTime(event) <= time : event.sealedThrough < time) low = mid + 1;
             else high = mid;
         }
@@ -35,15 +35,25 @@
 
     // The four-point natural spline can cover an edge interval when both extra
     // samples are on the same side of the bracket.
-    function cubicCorrection(points, interval, x) {
-        const [p0, p1, p2, p3] = points;
+    function splineCoefficients(p0, p1, p2, p3, interval) {
         const h0 = sampleTime(p1) - sampleTime(p0), h1 = sampleTime(p2) - sampleTime(p1), h2 = sampleTime(p3) - sampleTime(p2);
         const slope = (p2.value - p1.value) / h1;
         const r1 = 6 * (slope - (p1.value - p0.value) / h0), r2 = 6 * ((p3.value - p2.value) / h2 - slope);
         const a = 2 * (h0 + h1), b = 2 * (h1 + h2), det = a * b - h1 * h1;
         const second = [0, (b * r1 - h1 * r2) / det, (a * r2 - h1 * r1) / det, 0];
-        const span = [h0, h1, h2][interval], left = 1 - x;
-        return span * span / 6 * ((left ** 3 - left) * second[interval] + (x ** 3 - x) * second[interval + 1]);
+        const span = [h0, h1, h2][interval];
+        return { p0, p1, p2, p3, interval, scale: span * span / 6, leftSecond: second[interval], rightSecond: second[interval + 1] };
+    }
+
+    function cubicCorrection(p0, p1, p2, p3, interval, x, cursor) {
+        let spline = cursor?.spline;
+        // Use the support that passed this row's availability, expiry and boundary checks.
+        if (!spline || spline.interval !== interval || spline.p0 !== p0 || spline.p1 !== p1 || spline.p2 !== p2 || spline.p3 !== p3) {
+            spline = splineCoefficients(p0, p1, p2, p3, interval);
+            if (cursor) cursor.spline = spline;
+        }
+        const left = 1 - x;
+        return spline.scale * ((left ** 3 - left) * spline.leftSecond + (x ** 3 - x) * spline.rightSecond);
     }
 
     const sourceIdPattern = /^(?:primary|serial-[1-9]\d*)$/;
@@ -193,11 +203,11 @@
             let low = 0, high = points.length;
             while (low < high) {
                 const mid = (low + high) >>> 1;
-                if (key(this.origins[points[mid]]) <= value) low = mid + 1; else high = mid;
+                if (key(this.origins.at(points[mid])) <= value) low = mid + 1; else high = mid;
             }
             let previous = null;
             for (let i = points[Math.max(0, low - 1)]; i < this.origins.length; i++) {
-                const entry = this.origins[i];
+                const entry = this.origins.at(i);
                 if (entry.origin?.sourceId !== sourceId) continue;
                 const current = key(entry);
                 if (byByte) {
@@ -222,7 +232,7 @@
             const ttl = this.expiry[channel] * 1000;
             const usable = i => {
                 if (i < 0 || i >= available) return null;
-                const point = list[i], delta = sampleTime(point) - time;
+                const point = list.at(i), delta = sampleTime(point) - time;
                 if (deadline !== Infinity && point.sealedThrough >= time && !(point.origin?.captureTime <= deadline)) return null;
                 return Number.isFinite(point.value) && (!ttl || Math.abs(delta) < ttl) ? point : null;
             };
@@ -242,23 +252,23 @@
             const linear = (1 - x) * left.value + x * right.value;
             if (method === 'quadratic' || method === 'spline') {
                 const neighbor = (index, step) => {
-                    const stamp = sampleTime(list[index]);
+                    const stamp = sampleTime(list.at(index));
                     for (let next = index + step; ; next += step) {
                         const point = usable(next);
-                        if (!point || list[step < 0 ? next + 1 : next].origin?.breakBefore) return null;
+                        if (!point || list.at(step < 0 ? next + 1 : next).origin?.breakBefore) return null;
                         if (sampleTime(point) !== stamp) return { point, index: next };
                     }
                 };
                 const before = neighbor(low - 1, -1), after = neighbor(low, 1);
                 if (method === 'spline') {
                     let cubic = NaN;
-                    if (before && after) cubic = cubicCorrection([before.point, left, right, after.point], 1, x);
+                    if (before && after) cubic = cubicCorrection(before.point, left, right, after.point, 1, x, cursor);
                     else if (before) {
                         const earlier = neighbor(before.index, -1);
-                        if (earlier) cubic = cubicCorrection([earlier.point, before.point, left, right], 2, x);
+                        if (earlier) cubic = cubicCorrection(earlier.point, before.point, left, right, 2, x, cursor);
                     } else if (after) {
                         const later = neighbor(after.index, 1);
-                        if (later) cubic = cubicCorrection([left, right, after.point, later.point], 0, x);
+                        if (later) cubic = cubicCorrection(left, right, after.point, later.point, 0, x, cursor);
                     }
                     if (Number.isFinite(linear + cubic)) return estimate(linear + cubic);
                 }
@@ -271,7 +281,7 @@
             }
             return Number.isFinite(linear) ? estimate(linear) : null;
         }
-        _eventValue(channel, time) { return this._estimate(channel, time)?.value ?? NaN; }
+        _eventValue(channel, time, cursor) { return this._estimate(channel, time, false, cursor)?.value ?? NaN; }
         _event(channel, time, readHistory = false) {
             return readHistory ? this._historyEvent(channel, time) : this._estimate(channel, time);
         }
@@ -297,6 +307,20 @@
             for (let offset = 0; offset < values.length; offset++)
                 values[offset] = this._historyEvent(channel, this.timestampAt(first + offset), cursor)?.value ?? NaN;
             return values;
+        }
+
+        fftSnapshot(channel, start, end) {
+            const events = this.events.get(channel) ?? [];
+            const first = Math.max(0, start), length = Math.max(0, Math.min(end, this.length) - first);
+            // A sparse source is cheaper to send as events than as expanded synchronized samples.
+            if (channel < 0 || channel >= this.rawChannelCount || length < 16384 ||
+                events.length > Math.min(32768, length / 8)) return null;
+            return { length, head: this.head + first, segments: this.segments.map(({ first, time, step }) => ({ first, time, step })),
+                method: this.sampleMethods?.[channel], expiry: this.expiry[channel], waitMs: this.waitMs,
+                events: Array.from(events, ({ timestamp, traceTime, value, sealedThrough, origin }) => ({
+                    timestamp, traceTime, value, sealedThrough,
+                    origin: origin && { breakBefore: origin.breakBefore, captureTime: origin.captureTime }
+                })) };
         }
 
         clear() {
@@ -339,7 +363,7 @@
         _readRawTrace(channel, first, last) {
             const entries = this.events.get(channel) ?? [];
             let low = 0, high = entries.length;
-            while (low < high) { const mid = (low + high) >>> 1; if (sampleTime(entries[mid]) < first) low = mid + 1; else high = mid; }
+            while (low < high) { const mid = (low + high) >>> 1; if (sampleTime(entries.at(mid)) < first) low = mid + 1; else high = mid; }
             const start = low, end = eventBoundary(entries, last, entries.length, true, start);
             const times = new Array(end - start), values = new Array(end - start), expiry = this.expiry[channel] * 1000;
             let recoveredIndices, syntheticStart = false, length = 0;
@@ -387,17 +411,18 @@
                 if (end > from + 1 && (end - 1 - from) % stride) appendRecovered(timeAt(end - 1));
                 return true;
             };
-            if (!entries[start]?.origin?.missingBefore) syntheticStart = boundary(entries[start - 1], entries[start], first);
-            let previousTime = start ? sampleTime(entries[start - 1]) : NaN;
+            let previous = start ? entries.at(start - 1) : undefined;
+            if (!entries.at(start)?.origin?.missingBefore) syntheticStart = boundary(previous, entries.at(start), first);
+            let previousTime = previous ? sampleTime(previous) : NaN;
             for (let i = start; i < end; i++) {
-                const entry = entries[i], time = sampleTime(entry), origin = entry.origin;
-                const repaired = origin?.missingBefore && fillMissing(entries[i - 1], entry);
+                const entry = entries.at(i), time = sampleTime(entry), origin = entry.origin;
+                const repaired = origin?.missingBefore && fillMissing(previous, entry);
                 if (!repaired && length && (origin?.breakBefore || expiry > 0 && time - previousTime >= expiry)) append(time, NaN);
                 append(time, entry.value);
-                previousTime = time;
+                previousTime = time; previous = entry;
             }
-            fillMissing(entries[end - 1], entries[end]);
-            const syntheticEnd = last !== first && times[length - 1] !== last && boundary(entries[end - 1], entries[end], last);
+            fillMissing(previous, entries.at(end));
+            const syntheticEnd = last !== first && times[length - 1] !== last && boundary(previous, entries.at(end), last);
             times.length = values.length = length;
             return { times, values, recoveredIndices, syntheticStart, syntheticEnd };
         }
@@ -538,9 +563,10 @@
             if (frames.estimatedMemoryBytes > budget) {
                 // A read batch can contain many real samples with the same timestamp.
                 const eventLimit = Math.max(1, Math.floor(budget / Math.max(1, frames.events.size) / 256));
-                for (const events of frames.events.values()) if (events.length > eventLimit) events.splice(0, events.length - eventLimit);
                 const limit = Math.max(1, Math.floor(budget / 512));
-                if (frames.origins.length > limit) frames.origins.splice(0, frames.origins.length - limit);
+                let dropped = frames.origins.discardFirst(frames.origins.length - limit);
+                for (const events of frames.events.values()) dropped += events.discardFirst(events.length - eventLimit);
+                if (dropped) frames.version++;
             }
         }
         updateChannelDefinitions(definitions, options) {
@@ -560,7 +586,7 @@
             }
             const frames = this.numericSource.frames, capacity = frames.capacity, version = frames.version;
             let added;
-            // Evict in batches so each source event does not shift a large retained array.
+            // Reclaim once after the batch instead of checking retention for each event.
             frames.capacity += Math.min(1024, events.length);
             try {
                 for (const { time, values, origin } of events) {
@@ -783,13 +809,13 @@
                             ? cursor.timing.sampleRate : cursor.source.sampleRate?.rate,
                         fixedSampleRate: !lane.protocol && cursor.timing.mode === 'fixed' ? cursor.timing.sampleRate : undefined,
                         breakBefore: cursor.retentionGap || sample.breakBefore || time !== sample.time, byteOffset,
-                        endByte: frames.frameAt(index, { copyBytes: false })?.endByte
+                        endByte: frames.rawEndByteAt(index)
                     } });
                     cursor.retentionGap = false;
                 }
                 return cursor.pending[0];
             };
-            let nextTime = Infinity, due = Infinity;
+            let nextTime = Infinity, due = Infinity, newestReceipt = -Infinity;
             for (let read = 0; read <= limit; read++) {
                 let lane = null;
                 nextTime = Infinity;
@@ -799,10 +825,12 @@
                 }
                 due = lane ? lane.cursor.pending[0].receivedAt : Infinity;
                 if (scanLimited || !lane || due > cutoff || read === limit) break;
-                events.push(lane.cursor.pending.shift());
+                const sample = lane.cursor.pending.shift();
+                events.push(sample);
+                newestReceipt = Math.max(newestReceipt, sample.receivedAt);
             }
             const newest = events.at(-1);
-            if (newest) this.latestReceipt = Math.max(this.latestReceipt ?? -Infinity, ...events.map(event => event.receivedAt));
+            if (newest) this.latestReceipt = Math.max(this.latestReceipt ?? -Infinity, newestReceipt);
             const latestTime = Math.max(this.lastEventTime, newest?.time ?? -Infinity);
             const more = scanLimited || Number.isFinite(nextTime) && due <= cutoff;
             const remaining = more ? this.waitMs : Math.min(this.waitMs, Math.max(0, (this.latestReceipt ?? cutoff) + this.waitMs - cutoff));
@@ -822,7 +850,33 @@
         dispose() { this.disposed = true; this.clear(); }
     }
 
-    const api = { normalizeWorkspaceChannels, planWorkspaceChannels, WorkspaceChannelCapture };
+    function expandWorkspaceFftSamples(snapshot) {
+        const frames = {
+            ...workspaceSamplingMethods, head: snapshot.head, length: snapshot.length, segments: snapshot.segments,
+            rawChannelCount: 1, events: new Map([[0, snapshot.events]]), expiry: [snapshot.expiry],
+            sampleMethods: [snapshot.method], waitMs: snapshot.waitMs
+        };
+        return frames.copyChannel(0);
+    }
+
+    const workspaceSamplingMethods = {
+        timestampAt: S.SynchronizedFrames.prototype.timestampAt,
+        _estimate: WorkspaceSynchronizedFrames.prototype._estimate,
+        _historyEvent: WorkspaceSynchronizedFrames.prototype._historyEvent,
+        copyChannel: WorkspaceSynchronizedFrames.prototype.copyChannel
+    };
+    function createWorkspaceFftSampleSource() {
+        const methods = Object.values(workspaceSamplingMethods).map(method => method.toString()).join(',\n');
+        return `(() => {
+            const sampleTime = ${sampleTime.toString()};
+            ${[eventBoundary, splineCoefficients, cubicCorrection].map(method => method.toString()).join('\n')}
+            const workspaceSamplingMethods = { ${methods} };
+            return ${expandWorkspaceFftSamples.toString()};
+        })()`;
+    }
+
+    const api = { normalizeWorkspaceChannels, planWorkspaceChannels, WorkspaceChannelCapture,
+        expandWorkspaceFftSamples, createWorkspaceFftSampleSource };
     root.SerialPlotter ??= {}; Object.assign(root.SerialPlotter, api);
     if (typeof module !== 'undefined') module.exports = api;
 })(globalThis);

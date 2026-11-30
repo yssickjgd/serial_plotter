@@ -32,16 +32,43 @@
         }
         return { faces, axes };
     }
-    function occluded(point, depth, faces) {
-        const [x, y] = point;
+    function markOccludedSegments(midpoints, segments, faces) {
+        if (!faces.length) return;
+        const first = midpoints[0].point, last = midpoints.at(-1).point;
+        const dimension = Math.abs(last[0] - first[0]) >= Math.abs(last[1] - first[1]) ? 0 : 1;
+        const ordered = [...midpoints].sort((a, b) => a.point[dimension] - b.point[dimension]);
+        const min = ordered[0].point[dimension], max = ordered.at(-1).point[dimension];
+        const other = 1 - dimension;
+        const otherValues = midpoints.map(sample => sample.point[other]);
+        const otherMin = Math.min(...otherValues), otherMax = Math.max(...otherValues);
+        const bound = 2 * dimension, otherBound = 2 * other;
+        // Screen-space bounds reduce the triangle tests without changing the sampled axis mask.
+        let remaining = ordered.length;
         for (const face of faces) {
-            const { bounds, points: [a, b, c], denominator, depths } = face;
-            if (x < bounds[0] || x > bounds[1] || y < bounds[2] || y > bounds[3] || Math.abs(denominator) < 1e-10) continue;
-            const u = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / denominator;
-            const v = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / denominator;
-            if (u >= 0 && v >= 0 && u + v <= 1 && u * depths[0] + v * depths[1] + (1 - u - v) * depths[2] > depth + 1e-6) return true;
+            const { bounds, denominator } = face;
+            if (bounds[bound] > max || bounds[bound + 1] < min || bounds[otherBound] > otherMax ||
+                bounds[otherBound + 1] < otherMin || Math.abs(denominator) < 1e-10) continue;
+            let low = 0, high = ordered.length;
+            while (low < high) {
+                const mid = (low + high) >>> 1;
+                if (ordered[mid].point[dimension] < bounds[bound]) low = mid + 1;
+                else high = mid;
+            }
+            const { points: [a, b, c], depths } = face;
+            for (let i = low; i < ordered.length; i++) {
+                const sample = ordered[i];
+                if (sample.point[dimension] > bounds[bound + 1]) break;
+                const segment = segments[sample.index];
+                if (segment.hidden || sample.point[other] < bounds[otherBound] || sample.point[other] > bounds[otherBound + 1]) continue;
+                const [x, y] = sample.point;
+                const u = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / denominator;
+                const v = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / denominator;
+                if (u >= 0 && v >= 0 && u + v <= 1 && u * depths[0] + v * depths[1] + (1 - u - v) * depths[2] > sample.depth + 1e-6) {
+                    segment.hidden = true;
+                    if (--remaining === 0) return;
+                }
+            }
         }
-        return false;
     }
     function projectScene(scene, camera, width, height) {
         const { azimuth: a, elevation: e } = M.cameraAngles(camera.direction);
@@ -49,24 +76,39 @@
         const right = [-Math.sin(a), Math.cos(a), 0], up = [-Math.sin(e) * Math.cos(a), -Math.sin(e) * Math.sin(a), Math.cos(e)];
         const factor = Math.max(1, Math.min(width, height)) * 0.18 * camera.scale;
         const point = v => [width / 2 + dot(v, right) * factor, height / 2 - dot(v, up) * factor];
-        const faces = scene.faces.filter(face => dot(face.normal, direction) > 1e-10)
-            .map(face => {
-                const points = face.vertices.map(point), depths = face.vertices.map(vertex => dot(vertex, direction));
-                const [a, b, c] = points, intensity = 0.5 + 0.5 * dot(face.normal, direction);
-                return { ...face, points, depths, depth: depths.reduce((sum, value) => sum + value, 0) / 3,
-                    color: face.color ?? `rgb(${[195, 209, 223].map(value => Math.round(value * intensity)).join(',')})`,
-                    bounds: [Math.min(...points.map(p => p[0])), Math.max(...points.map(p => p[0])),
-                        Math.min(...points.map(p => p[1])), Math.max(...points.map(p => p[1]))],
-                    denominator: (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]) };
-            })
-            .sort((a, b) => a.depth - b.depth);
+        const vertices = new Map(), faces = [];
+        const projectVertex = vertex => {
+            let projection = vertices.get(vertex);
+            if (!projection) {
+                projection = { point: point(vertex), depth: dot(vertex, direction) };
+                vertices.set(vertex, projection);
+            }
+            return projection;
+        };
+        for (const face of scene.faces) {
+            const facing = dot(face.normal, direction);
+            if (!(facing > 1e-10)) continue;
+            const [u, v, w] = face.vertices.map(projectVertex);
+            const a = u.point, b = v.point, c = w.point, intensity = 0.5 + 0.5 * facing;
+            faces.push({ ...face, points: [a, b, c], depths: [u.depth, v.depth, w.depth],
+                depth: (0 + u.depth + v.depth + w.depth) / 3,
+                color: face.color ?? `rgb(${Math.round(195 * intensity)},${Math.round(209 * intensity)},${Math.round(223 * intensity)})`,
+                bounds: [Math.min(a[0], b[0], c[0]), Math.max(a[0], b[0], c[0]),
+                    Math.min(a[1], b[1], c[1]), Math.max(a[1], b[1], c[1])],
+                denominator: (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]) });
+        }
+        faces.sort((a, b) => a.depth - b.depth);
         const axes = scene.axes.map(axis => {
-            const segments = [];
+            const segments = [], midpoints = [];
+            let start = point(scale(axis.end, 0));
             for (let i = 0; i < 40; i++) {
                 const middle = scale(axis.end, (i + 0.5) / 40);
-                segments.push({ points: [point(scale(axis.end, i / 40)), point(scale(axis.end, (i + 1) / 40))],
-                    hidden: occluded(point(middle), dot(middle, direction), faces) });
+                const end = point(scale(axis.end, (i + 1) / 40));
+                segments.push({ points: [start, end], hidden: false });
+                midpoints.push({ index: i, point: point(middle), depth: dot(middle, direction) });
+                start = end;
             }
+            markOccludedSegments(midpoints, segments, faces);
             return { ...axis, points: [point([0, 0, 0]), point(axis.end)], segments,
                 labelPoint: point(scale(axis.end, 1.1)), depth: dot(axis.end, direction) };
         }).sort((a, b) => a.depth - b.depth);

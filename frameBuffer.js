@@ -283,6 +283,22 @@ class FrameBuffer {
         return result;
     }
 
+    /** Copy the timestamp column in the same order as copyChannel. */
+    copyTimestamps(start, end) {
+        start = Math.max(0, Math.min(this.length, Math.floor(start)));
+        end = Math.max(start, Math.min(this.length, Math.floor(end)));
+        const result = new Float64Array(end - start);
+        for (let offset = 0; offset < result.length;) {
+            const slot = (this.head + start + offset) % this.storageCapacity;
+            const within = slot % this.chunkSize;
+            const count = Math.min(result.length - offset, this.chunkSize - within, this.storageCapacity - slot);
+            const values = this.frames[Math.floor(slot / this.chunkSize)].timestamps;
+            result.set(values.subarray(within, within + count), offset);
+            offset += count;
+        }
+        return result;
+    }
+
     /** Read two columns and their timestamps synchronously in chronological order. */
     forEachFinitePair(xChannel, yChannel, start, end, emit) {
         this.forEachFinitePairInColumns(this.values[xChannel], this.values[yChannel], start, end, emit);
@@ -382,6 +398,13 @@ class FrameBuffer {
         if (index < 0 || index >= this.length) return undefined;
         const slot = (this.head + index) % this.storageCapacity;
         return this.frames[Math.floor(slot / this.chunkSize)].byteOffsets[slot % this.chunkSize];
+    }
+
+    rawEndByteAt(index) {
+        if (index < 0 || index >= this.length) return undefined;
+        const slot = (this.head + index) % this.storageCapacity;
+        const chunk = this.frames[Math.floor(slot / this.chunkSize)], offset = slot % this.chunkSize;
+        return this.rawMode ? chunk.byteOffsets[offset] + chunk.rawRecords[offset].length : chunk.endBytes[offset];
     }
 
     streamEndedAt(index) {

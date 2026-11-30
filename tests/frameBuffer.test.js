@@ -159,6 +159,17 @@ test('numeric source byte offsets survive buffer wrap and resizing', () => {
     assert.equal(frames.rawByteOffsetAt(1), 16);
 });
 
+test('byte range end is available for sample and raw frames without constructing frame objects', () => {
+    const frames = new FrameBuffer(1, 2);
+    frames.append([1], Uint8Array.of(1, 2), '', 1, 0, { byteOffset: 10, endByte: 12 });
+    assert.equal(frames.rawEndByteAt(0), 12);
+    frames.clear();
+    frames.setRawMode(true);
+    frames.appendRaw(Uint8Array.of(7, 8, 9), '', 2, 1, { byteOffset: 40 });
+    assert.equal(frames.rawEndByteAt(0), 43);
+    assert.equal(frames.rawEndByteAt(1), undefined);
+});
+
 test('raw stream boundary metadata survives wrap, resizing and atomic adoption without copying bytes to inspect it', () => {
     const frames = new FrameBuffer(1, 2);
     frames.appendRaw(Uint8Array.of(255), '', 1, 1000, { byteOffset: 0, streamStartByte: 0, streamEnded: true });

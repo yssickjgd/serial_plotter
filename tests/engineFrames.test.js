@@ -2,6 +2,44 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { SynchronizedFrames } = require('../engineFrames');
 
+test('synchronized retention releases whole event blocks, preserving predecessor identity and packet positions', () => {
+    const frames = new SynchronizedFrames(1, 4800);
+    frames.retainedPredecessors = 4;
+    frames.start(0);
+    for (let i = 0; i < 4100; i++) frames.recordValues(i, [[0, i * 2]], { order: i + 1 });
+    frames.advance(4099);
+    const events = frames.events.get(0), firstRetained = events.at(2046), lastRetained = events.at(-1);
+    const middleBlock = events.blocks?.get(2);
+    assert.ok(middleBlock, 'retained events are addressable in independently reclaimed blocks');
+    assert.equal(frames.discardOldest(2049), 2049);
+    assert.equal(events.blocks.has(0), false);
+    assert.equal(events.blocks.get(2), middleBlock);
+    assert.equal(events.blocks.get(1)[0], undefined, 'evicted prefix references are released even within a block');
+    assert.equal(events.firstOrdinal, 2046);
+    assert.equal(events.at(0), firstRetained);
+    assert.equal(events.at(-1), lastRetained);
+    assert.equal(frames.getValue(0, 0), 4098);
+    assert.equal(frames.frameAt(0).order, 2050);
+    frames.recordValues(4100, [[0, 8200]], { order: 4101 });
+    frames.advance(4100);
+    assert.equal(events.at(-1).sampleOrdinal, 4101);
+    assert.equal(frames.getValue(0, frames.length - 1), 8200);
+});
+
+test('dropping every published row preserves the latest event for future grid ticks', () => {
+    const frames = new SynchronizedFrames(1, 16);
+    frames.start(0);
+    frames.recordValues(0, [[0, 1]], { order: 1 });
+    frames.recordValues(1, [[0, 2]], { order: 2 });
+    frames.advance(1);
+    const events = frames.events.get(0), latest = events.at(-1);
+    assert.equal(frames.discardOldest(2), 2);
+    assert.equal(events.length, 2);
+    assert.equal(events.at(-1), latest);
+    frames.advance(2);
+    assert.equal(frames.getValue(0, 0), 2);
+});
+
 test('native protocol analysis preserves sub-tick packet time without revising published grid samples', () => {
     const { readPairs, HistogramWindow } = require('../analysisPlot');
     const { AnalysisSettings } = require('../analysisSettings');

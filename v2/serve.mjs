@@ -9,9 +9,11 @@ const workspaceAssets = new Set(['index.html', ...Array.from(
     readFileSync(path.join(root, 'index.html'), 'utf8').matchAll(/(?:src|href)="([\w-]+\.(?:js|css))"/g), item => item[1])]);
 const types = { '.html':'text/html', '.js':'text/javascript', '.mjs':'text/javascript', '.css':'text/css' };
 const port = Number(process.argv[2] ?? 8765);
-createServer((req,res) => {
+const server = createServer((req,res) => {
     const url = new URL(req.url,'http://127.0.0.1');
-    if (url.pathname === '/workspace') {
+    const workspaceEntry = ['/workspace', '/workspace/', '/workspace/index.html'].includes(url.pathname);
+    if (workspaceEntry && (url.pathname === '/workspace' || !url.searchParams.has('engine'))) {
+        if (!url.searchParams.has('engine')) url.searchParams.set('engine', 'v2');
         res.writeHead(302, { Location: '/workspace/' + url.search }).end();
         return;
     }
@@ -27,4 +29,5 @@ createServer((req,res) => {
     const stream = createReadStream(file);
     stream.on('error', () => res.writeHead(404).end());
     stream.on('open', () => { res.writeHead(200,{ 'Content-Type':types[ext]+'; charset=utf-8' }); stream.pipe(res); });
-}).listen(port,'127.0.0.1',() => process.stdout.write(`http://127.0.0.1:${port}/\n`));
+});
+server.listen(port,'127.0.0.1',() => process.stdout.write(`http://127.0.0.1:${server.address().port}/\n`));

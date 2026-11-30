@@ -56,11 +56,12 @@ function compactKernel(bank, rate, frequency, band) {
         tail += 2 * Math.sqrt(real[i] ** 2 + imag[i] ** 2) / size;
     if (tail > tailTolerance) return null;
     const re = new Float64Array(2 * radius + 1), im = new Float64Array(re.length);
+    let dcReal = 0, dcImag = 0;
     for (let i = -radius; i <= radius; i++) {
-        re[i + radius] = real[Math.abs(i)] / size;
-        im[i + radius] = Math.sign(i) * imag[Math.abs(i)] / size;
+        dcReal += re[i + radius] = real[Math.abs(i)] / size;
+        dcImag += im[i + radius] = Math.sign(i) * imag[Math.abs(i)] / size;
     }
-    return { radius, re, im };
+    return { radius, re, im, dcReal, dcImag };
 }
 
 export class StreamingMorletTransform {
@@ -70,12 +71,13 @@ export class StreamingMorletTransform {
     tiles = new WeakMap();
 
     beginWindow(window, revision) {
-        const { inputFirst, payloadFirst, first, epoch } = window;
+        const { inputFirst, payloadFirst, first, epoch, removeDc = false } = window;
         const values = this.input.read(window, revision);
-        if (this.revision !== revision || this.epoch !== epoch || inputFirst === payloadFirst)
+        if (this.revision !== revision || this.epoch !== epoch || this.removeDc !== removeDc || inputFirst === payloadFirst)
             this.tiles = new WeakMap();
         this.revision = revision;
         this.epoch = epoch;
+        this.removeDc = removeDc;
         this.inputFirst = inputFirst;
         this.first = first;
         this.stats = { reused: 0, computed: 0, boundary: 0, exact: 0, rows: 0, parallelBands: 0 };
@@ -112,15 +114,16 @@ export class StreamingMorletTransform {
         }
         for (let row = 0; row < kernels.length; row++) {
             if (!kernels[row] || grid.rows[row]) continue;
+            const first = new Float64Array(columns), second = new Float64Array(columns);
             grid.rows[row] = { ...kernels[row], ordinals: new Float64Array(columns).fill(-1),
-                magnitudes: new Float64Array(columns), phases: new Float64Array(columns) };
+                ...(this.removeDc ? { real: first, imaginary: second } : { magnitudes: first, phases: second }) };
         }
         this.stats.rows = Math.max(this.stats.rows, grid.rows.filter(Boolean).length);
         return grid.rows;
     }
 
     write(tile, { padded, paddedStart, paddedEnd, start, end, offset, hop,
-        visibleStart, firstColumn, lastColumn, row, radius, result }) {
+        visibleStart, firstColumn, lastColumn, row, radius, result, dc }) {
         const { re, im, ordinals, magnitudes, phases } = tile;
         const { columns, magnitude, phase, reference } = result;
         const kernelRadius = tile.radius, firstGridIndex = Math.floor(this.first / hop);
@@ -128,27 +131,45 @@ export class StreamingMorletTransform {
             const sample = visibleStart + col * hop, ordinal = this.inputFirst + sample;
             const slot = (firstGridIndex + col) % columns;
             const stable = sample - kernelRadius >= start && sample + kernelRadius < end;
+            const recenter = stable && dc;
+            const cached = stable && ordinals[slot] === ordinal;
             let value, angle;
-            if (stable && ordinals[slot] === ordinal) {
+            if (cached && !recenter) {
                 value = magnitudes[slot]; angle = phases[slot];
                 this.stats.reused++;
             } else {
-                const base = offset + sample - start - kernelRadius;
-                const low = Math.max(0, paddedStart - base), high = Math.min(re.length, paddedEnd - base);
+                // The center sample is a stable anchor. Using it keeps the small
+                // variations of a large-DC signal in the cached complex coefficient.
+                const anchor = recenter ? dc.values[sample] : 0;
                 let real = 0, imag = 0;
-                for (let tap = low; tap < high; tap++) {
-                    const point = padded[base + tap];
-                    real += point * re[tap];
-                    imag += point * im[tap];
+                if (cached) {
+                    real = tile.real[slot]; imag = tile.imaginary[slot];
+                    this.stats.reused++;
+                } else {
+                    const base = offset + sample - start - kernelRadius;
+                    const low = Math.max(0, paddedStart - base), high = Math.min(re.length, paddedEnd - base);
+                    const input = recenter ? dc.values : padded, firstTap = recenter ? sample - kernelRadius : base;
+                    for (let tap = low; tap < high; tap++) {
+                        const point = input[firstTap + tap] - anchor;
+                        real += point * re[tap];
+                        imag += point * im[tap];
+                    }
+                    this.stats.computed++;
+                    if (recenter) {
+                        tile.real[slot] = real; tile.imaginary[slot] = imag;
+                    } else if (!stable) this.stats.boundary++;
+                }
+                if (recenter) {
+                    const shift = anchor - dc.reference - dc.delta;
+                    real += shift * tile.dcReal;
+                    imag += shift * tile.dcImag;
                 }
                 value = Math.hypot(real, imag);
                 angle = value > 0 ? Math.atan2(imag, real) : NaN;
-                this.stats.computed++;
-                if (stable) {
+                if (stable && !cached) {
                     ordinals[slot] = ordinal;
-                    magnitudes[slot] = value;
-                    phases[slot] = angle;
-                } else this.stats.boundary++;
+                    if (!recenter) { magnitudes[slot] = value; phases[slot] = angle; }
+                }
             }
             if (!Number.isFinite(value)) continue;
             const cell = row * columns + col;

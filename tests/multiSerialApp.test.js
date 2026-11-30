@@ -1197,7 +1197,7 @@ test('visible-only capture skips hidden data for both sources and resumes with f
         const events = f.wave.source.frames.events.get(index);
         assert.equal(events.at(-1).value, 130 + index, 'the global waveform resumes at the new sample');
         assert.equal(events.at(-1).origin.alignedTime, now - 1500, 'only the interval after the grace period is folded');
-        assert.equal(events.some(entry => entry.value === 222), false);
+        assert.equal(Array.from(events).some(entry => entry.value === 222), false);
     }
 
     f.pressP();
@@ -1289,7 +1289,7 @@ test('source alignment reports unread frames evicted before the cursor caught up
     assert.equal(workspace.cursors.get('primary').evictedUnread, 1600);
     assert.equal(workspace.cursors.get('serial-2').evictedUnread, 1600);
     for (const list of workspace.numericSource.frames.events.values())
-        assert.ok(list.some(event => event.origin?.breakBefore), 'the retained suffix starts a new trace segment');
+        assert.ok(Array.from(list).some(event => event.origin?.breakBefore), 'the retained suffix starts a new trace segment');
     assert.match(f.get('sidebar-timebase-state').textContent, /1[,， ]?600/);
     assert.match(f.get('channel-timebase-state').textContent, /1[,， ]?600/);
     assert.equal(workspace.numericSource.frames.liveTimeBounds(1000).last, f.start + 2700);

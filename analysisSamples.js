@@ -9,14 +9,14 @@
         let lo = 0, hi = events.length;
         while (lo < hi) {
             const mid = (lo + hi) >>> 1;
-            if (eventTime(events[mid]) <= time) lo = mid + 1;
+            if (eventTime(events.at(mid)) <= time) lo = mid + 1;
             else hi = mid;
         }
         return lo;
     }
     function rewindNativeEvents(events, end, count) {
         let i = end;
-        while (i > 0 && count > 0) if (events[--i].origin) count--;
+        while (i > 0 && count > 0) if (events.at(--i).origin) count--;
         return i;
     }
     function nativeEventRate(first, last, count) {

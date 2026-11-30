@@ -971,6 +971,7 @@ class Plotter {
                 const channel = this.channels[idx];
                 inputs.push({ idx, options: { channel: idx, start: range.start, end: range.end,
                     removeDc: this.removeDcForFft, windowType: this.fftWindow,
+                    transform: channel.gainEnabled || channel.offsetEnabled,
                     gain: channel.gainEnabled ? channel.gain : 1,
                     offset: channel.offsetEnabled ? channel.offset : 0 } });
             }

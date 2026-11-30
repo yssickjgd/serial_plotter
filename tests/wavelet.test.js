@@ -127,6 +127,37 @@ test('all wavelet extensions isolate each finite run and leave missing samples b
     }
 });
 
+test('coefficient colors for WebGPU match the Canvas palette, including weak phase and missing cells', () => {
+    const { heatmapCellColors, heatmapPixelGrid, paintHeatmap, waveletPalette } = require('../waveletPlot');
+    const result = {
+        frequencies: Float64Array.of(1, 3), columns: 3, first: 0, hop: 1,
+        runs: [{ start: 0, end: 3, from: 0, until: 3 }], peak: 2,
+        magnitude: Float64Array.of(1, 1e-6, NaN, 2, 0.25, 1.3),
+        phase: Float64Array.of(0, 0.5, NaN, 1.4, -0.3, -1.7), sign: Int8Array.of(1, 1, 0, -1, 1, -1)
+    };
+    const plot = { area: { width: 9, height: 6 }, range: [0, 3, 1, 3], yAt: t => 1 + 2 * t };
+    const snapshot = { result, rate: 1, t0: 0 };
+    const scale = { min: 0, max: 2 };
+    for (const mode of ['magnitude', 'phase', 'signed']) {
+        let pixels;
+        const canvas = { getContext: () => ({
+            createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+            putImageData: (image) => { pixels = new Uint32Array(image.data.buffer); }
+        }) };
+        const palette = waveletPalette('#00ffff', mode);
+        const colors = heatmapCellColors(snapshot, mode, palette, scale);
+        const grid = heatmapPixelGrid(plot, snapshot);
+        assert.equal(paintHeatmap(plot, snapshot, mode, palette, canvas, scale), true);
+        const expected = Uint32Array.from(pixels, (_value, index) => {
+            const row = grid.rows[Math.floor(index / grid.width)], column = grid.columns[index % grid.width];
+            return row < 0 || column < 0 ? 0 : colors[row * result.columns + column];
+        });
+        assert.deepEqual(pixels, expected);
+        assert.equal(colors[2], 0);
+        if (mode === 'phase') assert.equal(colors[1], 0);
+    }
+});
+
 test('a missing input between downsampled columns stays blank in hover and SVG tiles', () => {
     const { waveletCell, heatmapPaths, waveletPalette } = require('../waveletPlot');
     const values = new Float64Array(1024).fill(1);

@@ -150,12 +150,20 @@ function createHistoryTaskProcessor(task, dependencies) {
         };
     }
     if (task?.kind === 'fft') {
-        if (!(task.values instanceof Float64Array))
+        if (!task.workspaceSamples && !(task.values instanceof Float64Array))
             throw new TypeError('FFT values must be a Float64Array');
         let result;
         return {
             step() {
-                const spectrum = dependencies.prepareFrequencySeries(task.values,
+                const values = task.workspaceSamples ? dependencies.expandWorkspaceFftSamples(task.workspaceSamples) : task.values;
+                if (task.workspaceSamples && task.transform) {
+                    const gain = Number(task.gain), offset = Number(task.offset);
+                    for (let i = 0; i < values.length; i++) {
+                        const value = values[i] * gain + offset;
+                        values[i] = Number.isFinite(value) ? value : NaN;
+                    }
+                }
+                const spectrum = dependencies.prepareFrequencySeries(values,
                     task.removeDc === true, task.windowType, dependencies.packedForward);
                 const mags = spectrum.mags instanceof Float64Array ? spectrum.mags : new Float64Array(spectrum.mags);
                 const phases = spectrum.phases instanceof Float64Array ? spectrum.phases : new Float64Array(spectrum.phases ?? []);
@@ -171,6 +179,13 @@ function createHistoryTaskProcessor(task, dependencies) {
         };
     }
     if (task?.kind === 'wavelet') return dependencies.createWaveletProcessor(task, task.waveletRows);
+    if (task?.kind === 'trajectory') {
+        let result;
+        return {
+            step() { result = dependencies.runTrajectoryTask(task); return true; },
+            result() { return result; }
+        };
+    }
     if (task?.kind === 'pairSpectrum') {
         let result;
         return {
@@ -321,7 +336,11 @@ function historyWorkerDependencies() {
     const hex = typeof module !== 'undefined' ? require('./captureExport') : globalThis.SerialPlotter;
     const bytes = typeof module !== 'undefined' ? require('./byteUtils') : globalThis.SerialPlotter;
     const { formatDisplayNumber } = typeof module !== 'undefined' ? require('./plotMath') : globalThis.SerialPlotter;
+    const workspace = typeof module !== 'undefined' ? require('./workspaceChannels') : globalThis.SerialPlotter;
+    const analysis = typeof module !== 'undefined' ? require('./analysisPlot') : globalThis.SerialPlotter;
     return { ...codec, ...numeric, ...layout, ...spectrum, unwrapPhaseDegrees: phase.unwrapPhaseDegrees,
+        expandWorkspaceFftSamples: workspace.expandWorkspaceFftSamples, createWorkspaceFftSampleSource: workspace.createWorkspaceFftSampleSource,
+        runTrajectoryTask: analysis.runTrajectoryTask, createTrajectoryTaskSource: analysis.createTrajectoryTaskSource,
         pairSpectrum: pairs.pairSpectrum, createPairSpectrumSource: pairs.createPairSpectrumSource, gpu,
         createWaveletProcessor: wavelet.createWaveletProcessor, createWaveletSource: wavelet.createWaveletSource,
         formatCsvExportRow: csv.formatCsvExportRow, formatHexExportRecord: hex.formatHexExportRecord, ByteUtils: bytes.ByteUtils,
@@ -342,6 +361,8 @@ function buildHistoryWorkerSource(dependencies = historyWorkerDependencies(), ff
             .map(name => dependencies[name].toString()).join('\n') + '\n' +
         `const pairSpectrum = ${dependencies.createPairSpectrumSource()};\n` +
         `const createWaveletProcessor = ${dependencies.createWaveletSource()};\n` +
+        `const expandWorkspaceFftSamples = ${dependencies.createWorkspaceFftSampleSource?.() ?? 'null'};\n` +
+        `const runTrajectoryTask = ${dependencies.createTrajectoryTaskSource?.() ?? 'null'};\n` +
         dependencies.decodeNumericPayload.toString() + '\n' +
         functions.map(name => dependencies[name].toString()).join('\n') + '\n' +
         `const Protocol = (${dependencies.Protocol.createFactorySource()})(globalThis,
@@ -367,13 +388,14 @@ function buildHistoryWorkerSource(dependencies = historyWorkerDependencies(), ff
         ` : '') +
         createHistoryTaskProcessor.toString() + `\nself.onmessage = async ({ data }) => {
             try {
+                const fftLength = data.task.workspaceSamples?.length ?? data.task.values?.length;
                 const packedForward = ${fftModule ?
-                    "data.task.kind === 'fft' && data.task.values.length >= 4096 && data.task.values.length <= 2097152 ? await loadPackedFft() : null"
+                    "data.task.kind === 'fft' && fftLength >= 4096 && fftLength <= 2097152 ? await loadPackedFft() : null"
                     : 'null'};
                 const processor = createHistoryTaskProcessor(data.task,
                     { TextCharacterCounter, MappedTextDecoder, textCells, appendCompactTokens,
                         TYPE_LENGTH: HISTORY_TYPE_LENGTH, decodeNumericPayload, prepareFrequencySeries, unwrapPhaseDegrees, packedForward,
-                        pairSpectrum, createWaveletProcessor,
+                        pairSpectrum, createWaveletProcessor, expandWorkspaceFftSamples, runTrajectoryTask,
                         Protocol, createMonitorSearchProcessor, scanTimestampRange, formatCsvExportRow, formatHexExportRecord });
                 if (data.reportProgress) {
                     while (!processor.step(${protocolStreamProgressBytes}))
@@ -425,7 +447,7 @@ function historyAbortError() {
 }
 
 function isLiveSpectrumTask(task) {
-    return task.kind === 'fft' || task.kind === 'pairSpectrum' || task.kind === 'wavelet';
+    return task.kind === 'fft' || task.kind === 'pairSpectrum' || task.kind === 'wavelet' || task.kind === 'trajectory';
 }
 
 class HistoryWorkerPool {
@@ -495,11 +517,15 @@ class HistoryWorkerPool {
             this.fftSources.set(source, cache);
         }
         const key = JSON.stringify([options.channel, options.start, options.end,
-            options.removeDc, options.windowType, options.gain, options.offset]);
+            options.removeDc, options.windowType, options.gain, options.offset, options.transform]);
         if (cache.entries.has(key)) return cache.entries.get(key);
         let promise;
         try {
-            promise = this.runTask({ kind: 'fft', values: readValues(),
+            const workspaceSamples = this.fftModule && this.available
+                ? source.fftSnapshot?.(options.channel, options.start, options.end) : null;
+            promise = this.runTask({ kind: 'fft',
+                ...(workspaceSamples ? { workspaceSamples, transform: options.transform, gain: options.gain, offset: options.offset }
+                    : { values: readValues() }),
                 removeDc: options.removeDc, windowType: options.windowType });
         } catch (error) { return Promise.reject(error); }
         cache.entries.set(key, promise);
@@ -546,7 +572,8 @@ class HistoryWorkerPool {
     /** Stream checks can report intermediate byte offsets. The result means the full input was checked. */
     runTask(task, { onProgress, signal } = {}) {
         if (this.disposed || signal?.aborted) return Promise.reject(historyAbortError());
-        if (['fft', 'time-scan', 'csv-export', 'wavelet'].includes(task?.kind) && !(task.values instanceof Float64Array))
+        if (['fft', 'time-scan', 'csv-export', 'wavelet'].includes(task?.kind) && !(task.values instanceof Float64Array) &&
+            !(task.kind === 'fft' && task.workspaceSamples))
             return Promise.reject(new TypeError(task.kind === 'fft' ? 'FFT values must be a Float64Array' : '历史采样必须是双精度浮点数数组'));
         if (task?.kind === 'pairSpectrum' && (!Array.isArray(task.segments) || task.segments.some(segment =>
             !(segment?.x instanceof Float64Array) || !(segment.y instanceof Float64Array) || segment.x.length !== segment.y.length)))
@@ -555,7 +582,10 @@ class HistoryWorkerPool {
             try { validateProtocolHistoryTask(task); }
             catch (error) { return Promise.reject(error); }
         }
-        if (!['fft', 'pairSpectrum', 'time-scan', 'csv-export', 'hex-export', 'protocol-decode', 'monitor-search', 'wavelet'].includes(task?.kind) &&
+        if (task?.kind === 'trajectory' && (!(task.times instanceof Float64Array) || !Array.isArray(task.columns) ||
+            task.columns.some(([, values]) => !(values instanceof Float64Array) || values.length !== task.times.length)))
+            return Promise.reject(new TypeError('Lissajous 输入需要等长的双精度列'));
+        if (!['fft', 'pairSpectrum', 'time-scan', 'csv-export', 'hex-export', 'protocol-decode', 'monitor-search', 'wavelet', 'trajectory'].includes(task?.kind) &&
             !(task?.bytes instanceof Uint8Array))
             return Promise.reject(new TypeError('History task bytes must be a Uint8Array'));
         if (task.kind === 'hex-assemble' && (!Array.isArray(task.parts) ||
@@ -854,10 +884,15 @@ class HistoryWorkerPool {
                     const kind = job.task.kind, samples = ['fft', 'time-scan', 'csv-export', 'wavelet'].includes(kind);
                     const protocol = kind === 'protocol-decode', search = kind === 'monitor-search', hex = kind === 'hex-export';
                     const pair = kind === 'pairSpectrum';
-                    const data = samples ? new Float64Array(job.task.values)
-                        : protocol || search || hex || pair ? null : new Uint8Array(job.task.bytes);
-                    const task = samples ? { ...job.task, values: data } : data ? { ...job.task, bytes: data } : { ...job.task };
+                    const data = samples ? job.task.workspaceSamples ? null : new Float64Array(job.task.values)
+                        : protocol || search || hex || pair || kind === 'trajectory' ? null : new Uint8Array(job.task.bytes);
+                    const task = data ? { ...job.task, [samples ? 'values' : 'bytes']: data } : { ...job.task };
                     const transfer = data ? [data.buffer] : [];
+                    if (kind === 'trajectory') task.columns = task.columns.map(([channel, column]) => {
+                        const copy = column.slice();
+                        transfer.push(copy.buffer);
+                        return [channel, copy];
+                    });
                     if (pair) {
                         // One packed buffer preserves subview boundaries and leaves the source usable for fallback.
                         const values = new Float64Array(task.segments.reduce((total, { x, y }) => total + x.length + y.length, 0));

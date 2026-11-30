@@ -64,6 +64,22 @@ test('bulk synchronized reads retain individual values without per-sample random
     }
 });
 
+test('dense spline reads reuse the same coefficients only while their support stays valid', () => {
+    const capture = new WorkspaceChannelCapture({ mappings: [channel('primary', 1)],
+        sampleRate: 48000, methods: { primary: 'spline' }, holdMs: 2 }, 512);
+    capture.ingest([0, 1, 2, 3, 4].map(time => ({ time, values: [[0, time ** 2]], origin: {} })));
+    const frames = capture.numericSource.frames, cursor = {};
+    for (const time of [1.25, 1.5, 1.75, 2.25, 2.5]) {
+        assert.deepEqual(frames._estimate(0, time, false, cursor), frames._estimate(0, time));
+        if (time === 1.25) assert.ok(cursor.spline);
+    }
+    const coefficients = cursor.spline;
+    frames._estimate(0, 2.75, false, cursor);
+    assert.equal(cursor.spline, coefficients);
+    const expected = Array.from({ length: frames.length }, (_, index) => frames.getValue(0, index));
+    assert.deepEqual([...frames.copyChannel(0)], expected);
+});
+
 test('widgets with the same global view share raw trace snapshots until the next capture update', () => {
     const capture = new WorkspaceChannelCapture({ mappings: [channel('primary', 1)] }, 128);
     const events = time => ({ time, values: [[0, time]], origin: {} });
@@ -164,6 +180,29 @@ test('400 Hz samples drive 1000 Hz formulas with independently selected interpol
         assert.equal(c.numericSource.frames.getValue(1, 4), expected * 2);
         assert.deepEqual(c.numericSource.frames.rawTraceAt(0, 0, c.numericSource.frames.length).times, [0, 2.5, 5, 7.5]);
     }
+});
+
+test('formula batches reuse forward-read cursors independently per input and preserve their committed values', () => {
+    const capture = new WorkspaceChannelCapture({ mappings: [channel('primary', 1), channel('serial-2', 1)],
+        methods: { primary: 'spline', 'serial-2': 'linear' }, sampleRate: 4000, holdMs: 20,
+        channelDefinitions: [{ number: 3, type: 'formula', expression: 'CH1 + CH2' }] }, 128);
+    const frames = capture.numericSource.frames, cursors = [new Set(), new Set()];
+    const estimate = frames._estimate.bind(frames);
+    frames._estimate = function (channel, time, late, cursor) {
+        cursors[channel].add(cursor);
+        const value = estimate(channel, time, late, cursor);
+        assert.deepEqual(value, estimate(channel, time, late));
+        return value;
+    };
+    const origins = [{ sourceId: 'primary' }, { sourceId: 'serial-2' }];
+    capture.ingest(Array.from({ length: 12 }, (_, i) => ({
+        time: Math.floor(i / 2), values: [[i % 2, i ** 2]], origin: origins[i % 2]
+    })));
+    assert.equal(cursors[0].size, 1);
+    assert.equal(cursors[1].size, 1);
+    assert.ok([...cursors[0]][0] && [...cursors[1]][0]);
+    assert.notEqual([...cursors[0]][0], [...cursors[1]][0]);
+    assert.equal(frames.getValue(2, 0), 1);
 });
 
 test('late source samples fill their original curve positions without revising finalized formula rows', () => {

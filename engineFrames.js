@@ -1,6 +1,61 @@
 /** A fixed-rate numeric view backed by change events rather than repeated held samples. */
 (function(root) {
     const deps = typeof module !== 'undefined' ? { ...require('./channelOperations'), ...require('./plotMath') } : root.SerialPlotter;
+    const eventBlockSize = 1024;
+
+    // Event cursors use offsets into retained history. Whole blocks fall out
+    // independently, so advancing the retention window never moves its suffix.
+    class EventHistory {
+        constructor() {
+            this.blocks = new Map();
+            this.firstOrdinal = 0;
+            this.nextOrdinal = 0;
+        }
+        get length() { return this.nextOrdinal - this.firstOrdinal; }
+        at(index) {
+            const ordinal = index < 0 ? this.nextOrdinal + index : this.firstOrdinal + index;
+            if (!(ordinal >= this.firstOrdinal && ordinal < this.nextOrdinal)) return undefined;
+            return this.blocks.get(Math.floor(ordinal / eventBlockSize))[ordinal % eventBlockSize];
+        }
+        push(value) {
+            const ordinal = this.nextOrdinal++, key = Math.floor(ordinal / eventBlockSize);
+            let block = this.blocks.get(key);
+            if (!block) { block = []; this.blocks.set(key, block); }
+            block[ordinal % eventBlockSize] = value;
+        }
+        *[Symbol.iterator]() {
+            for (let ordinal = this.firstOrdinal; ordinal < this.nextOrdinal;) {
+                const block = this.blocks.get(Math.floor(ordinal / eventBlockSize));
+                for (let index = ordinal % eventBlockSize; index < block.length && ordinal < this.nextOrdinal; index++, ordinal++)
+                    yield block[index];
+            }
+        }
+        *entries() {
+            let index = 0;
+            for (const event of this) yield [index++, event];
+        }
+        discardFirst(count) {
+            count = Math.min(this.length, Math.max(0, count));
+            if (!count) return 0;
+            const first = this.firstOrdinal, next = first + count;
+            const firstBlock = Math.floor(first / eventBlockSize), nextBlock = Math.floor(next / eventBlockSize);
+            for (let key = firstBlock; key < nextBlock; key++) this.blocks.delete(key);
+            if (next === this.nextOrdinal) this.blocks.delete(nextBlock);
+            else this.blocks.get(nextBlock).fill(undefined, firstBlock === nextBlock ? first % eventBlockSize : 0, next % eventBlockSize);
+            this.firstOrdinal = next;
+            return count;
+        }
+        discardThrough(time, predecessors) {
+            if (this.length <= predecessors || !(this.at(predecessors).timestamp <= time)) return;
+            let low = predecessors + 1, high = this.length;
+            while (low < high) {
+                const mid = (low + high) >>> 1;
+                if (this.at(mid).timestamp <= time) low = mid + 1; else high = mid;
+            }
+            this.discardFirst(low - predecessors);
+        }
+    }
+
     class SynchronizedFrames {
         constructor(channelCount, capacity, { sampleRate = 1000, expiry = {}, definitions = [], names = [], symbolVersion, resolveFrame = () => null,
             yieldControl = () => new Promise(resolve => setTimeout(resolve, 0)), onChange = () => {}, onProgress = () => {} } = {}) {
@@ -15,7 +70,7 @@
         clear() {
             this.generation++; this.rebuilding = false; this.progress = null; this.replayColumns = null; this.replayEngine = null;
             this.pendingAffected = new Set();
-            this.events = new Map(); this.origins = []; this.segments = []; this.columns = new Map(); this.length = 0;
+            this.events = new Map(); this.origins = new EventHistory(); this.segments = []; this.columns = new Map(); this.length = 0;
             this.head = 0; this.next = 0; this.active = null; this.version = (this.version ?? 0) + 1;
             this.timestampsMonotonic = true; this.lastTimestamp = -Infinity; this.latestNativeTime = -Infinity;
             this.firstTimestamp = NaN; this.formulaInputEngine = null; this.formulaInputs = null;
@@ -66,7 +121,8 @@
             if (origin !== null) this.origins.push({ timestamp, origin });
             for (const [channel, value] of values) {
                 if (!Number.isInteger(channel) || channel < 0 || channel >= this.rawChannelCount) throw new RangeError('字段映射超出原始通道目录');
-                const events = this.events.get(channel) ?? [];
+                let events = this.events.get(channel);
+                if (!events) { events = new EventHistory(); this.events.set(channel, events); }
                 const previous = events.at(-1);
                 const sampleOrdinal = (previous?.sampleOrdinal ?? 0) + Number(Boolean(origin));
                 let sampleSection = previous?.sampleSection;
@@ -79,7 +135,6 @@
                     sampleSection = { first, time, fixedRate: origin.fixedSampleRate };
                 }
                 events.push({ timestamp, traceTime, value: Number.isFinite(value) ? value : NaN, origin, sampleOrdinal, sampleSection });
-                this.events.set(channel, events);
             }
         }
         advance(timestamp, inclusive = true, maxWorkMs = Infinity) {
@@ -90,10 +145,14 @@
             if (this.definitions.some(d => d.type === 'formula')) {
                 const rawInputs = this.useFormulaInputsOnly ? this._formulaInputs(this.engine) : null;
                 const samples = rawInputs ? new Float64Array(this.rawChannelCount).fill(NaN) : null;
+                const cursors = rawInputs?.map(() => ({}));
                 const deadline = maxWorkMs === Infinity ? Infinity : performance.now() + maxWorkMs;
                 for (let tick = segment.count; tick < count; tick++) {
                     const time = segment.time + tick * step;
-                    if (samples) for (const channel of rawInputs) samples[channel] = this._eventValue(channel, time);
+                    if (samples) for (let i = 0; i < rawInputs.length; i++) {
+                        const channel = rawInputs[i];
+                        samples[channel] = this._eventValue(channel, time, cursors[i]);
+                    }
                     const values = samples ?? Array.from({ length: this.rawChannelCount }, (_, channel) => this._eventValue(channel, time));
                     const result = this.engine.push(values), index = segment.first + tick;
                     for (const d of this.definitions) if (d.type === 'formula') {
@@ -126,8 +185,8 @@
         _event(channel, timestamp) {
             const events = this.events.get(channel); if (!events?.length) return null;
             let low = 0, high = events.length;
-            while (low < high) { const mid = (low + high) >>> 1; if (events[mid].timestamp <= timestamp) low = mid + 1; else high = mid; }
-            return events[low - 1] ?? null;
+            while (low < high) { const mid = (low + high) >>> 1; if (events.at(mid).timestamp <= timestamp) low = mid + 1; else high = mid; }
+            return low ? events.at(low - 1) : null;
         }
         _eventValue(channel, time) {
             let low = 0, high = this.expiryRules.length;
@@ -280,8 +339,8 @@
         }
         _origin(index) {
             const time = this.timestampAt(index); let low = 0, high = this.origins.length;
-            while (low < high) { const mid = (low + high) >>> 1; if (this.origins[mid].timestamp <= time) low = mid + 1; else high = mid; }
-            return this.origins[low - 1]?.origin ?? {};
+            while (low < high) { const mid = (low + high) >>> 1; if (this.origins.at(mid).timestamp <= time) low = mid + 1; else high = mid; }
+            return (low ? this.origins.at(low - 1).origin : null) ?? {};
         }
         frameAt(index) {
             if (index < 0 || index >= this.length) return null;
@@ -419,13 +478,8 @@
             this.head += count; this.length -= count;
             while (this.segments.length > 1 && this.segments[1].first <= this.head) this.segments.shift();
             const time = this.timestampAt(0);
-            let origins = 0; while (origins < this.origins.length - 1 && this.origins[origins + 1].timestamp <= time) origins++;
-            if (origins) this.origins.splice(0, origins);
-            for (const events of this.events.values()) {
-                let remove = 0; while (remove < events.length - 1 && events[remove + 1].timestamp <= time) remove++;
-                remove = Math.max(0, remove - ((this.retainedPredecessors ?? 1) - 1));
-                if (remove) events.splice(0, remove);
-            }
+            this.origins.discardThrough(time, 1);
+            for (const events of this.events.values()) events.discardThrough(time, this.retainedPredecessors ?? 1);
             for (const column of this.columns.values()) for (const key of column.keys())
                 if ((key + 1) * this.chunkSize <= this.head) column.delete(key);
             for (const epochs of this.provenanceEpochs.values()) while (epochs.length > 1 && epochs[1].first <= this.head) epochs.shift();

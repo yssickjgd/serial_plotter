@@ -2,6 +2,28 @@ const rate = 48000, count = rate*5, history = 300000, packet = 1024;
 const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
 const point = i => .7*Math.sin(i*.052)+.22*Math.cos(i*.447)+.05*Math.sin(i*2.1)+(i%41017===0?.6:0);
 const tape = (first, length) => Float32Array.from({length},(_,i)=>point(first+i));
+function workerPacedInput(first, deliver) {
+    const source = `
+        const point = ${point.toString()};
+        const first = ${first}, rate = ${rate}, packet = ${packet};
+        let next = first;
+        const start = performance.now();
+        setInterval(() => {
+            const until = first + (performance.now() - start) * rate / 1000;
+            while (next <= until) {
+                const ordinal = next;
+                const samples = Float32Array.from({length:packet}, (_, i) => point(ordinal + i));
+                next += packet;
+                postMessage({ordinal, samples}, [samples.buffer]);
+            }
+        }, 4);
+    `;
+    const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+    const worker = new Worker(url);
+    URL.revokeObjectURL(url);
+    worker.onmessage = ({ data }) => deliver(data.ordinal, data.samples);
+    return () => worker.terminate();
+}
 const quantile = (values,p) => {
     const ordered = [...values].sort((a,b)=>a-b);
     return ordered[Math.max(0,Math.ceil(ordered.length*p)-1)] ?? null;
@@ -256,7 +278,7 @@ async function verifyWorkspaceWaveLayouts(app) {
     return { headerResize:true, results };
 }
 
-function mainView(useV2, overview, xyVariant, waveVariant) {
+function mainView(useV2, overview, xyVariant, waveVariant, removeDc) {
     const app = SerialPlotter.application;
     const el = id => document.getElementById(id);
     const set = (id,value) => {
@@ -266,7 +288,7 @@ function mainView(useV2, overview, xyVariant, waveVariant) {
     set('max-points','300000');
     el('serial-manager-open').click(); el('serial-source-add').click();
     set('conn-type','microphone'); el('serial-manager-close').click();
-    let widget = app.widgets.create({type:'wavelet',settings:{connectionSource:'serial-2',channel:0},
+    let widget = app.widgets.create({type:'wavelet',settings:{connectionSource:'serial-2',channel:0,removeDc},
         rect:{x:0,y:0,width:850,height:410}});
     set('wavelet-window','5');
     if (overview) {
@@ -295,7 +317,7 @@ function mainView(useV2, overview, xyVariant, waveVariant) {
     const companions = overview ? workspaceOverviewProfile(app, widget) : null;
     const waveProfile = waveVariant ? workspaceWaveProfile(app) : null;
     const lissajous = xyVariant ? lissajousProfile([...app.widgets.widgets.values()].find(w=>w.type==='xy').view,
-        xyVariant === 'xy-reference') : null;
+        xyVariant.endsWith('-reference')) : null;
     view.renderNow = function(...args) {
         const before = this.completedDraws;
         const started = performance.now();
@@ -317,6 +339,7 @@ function mainView(useV2, overview, xyVariant, waveVariant) {
         get ready() { return view.waveletDrawSnapshot?.windowCount===count; },
         get warm() {
             const result = this.result;
+            if (removeDc && !useV2) return Boolean(result?.columns);
             return result?.incremental?.rows >= 41 && (!useV2 || result.engine === 'v2');
         },
         get canvasSize() { return [view.width,view.height]; },
@@ -328,6 +351,41 @@ function mainView(useV2, overview, xyVariant, waveVariant) {
         verifyWaveLayout:() => verifyWorkspaceWaveLayouts(app),
         set onPaint(fn) { listeners.onPaint = fn; },
         get exactTask() { return view.waveletDrawSnapshot?.exactTask; },
+        get trajectoryResult() {
+            const xy = [...app.widgets.widgets.values()].find(w => w.type === 'xy')?.view;
+            return { vertices: xy?.traces?.[0]?.points.length ?? 0, backend: xy?.trajectoryBackend };
+        },
+        get heatmapBackend() {
+            return view.waveletLayer?.canvas && view.waveletLayer.canvas === view.waveletV2Gpu?.canvas ? 'WebGPU' : 'Canvas 2D';
+        },
+        async verifyHeatmap() {
+            const snapshot = view.waveletDrawSnapshot;
+            const { createWorkspaceHeatmap } = await import('./workspaceHeatmap.mjs');
+            const canvas = document.createElement('canvas'), reference = document.createElement('canvas');
+            const copy = document.createElement('canvas'), context = copy.getContext('2d', { willReadFrequently: true });
+            const renderer = await createWorkspaceHeatmap(canvas, () => {});
+            if (!renderer) throw Error('WebGPU is unavailable for comparison');
+            const wavelet = SerialPlotter.WaveletPlot;
+            const grid = wavelet.heatmapPixelGrid(view, snapshot);
+            let tested = 0;
+            try {
+                for (const mode of ['magnitude', 'phase']) {
+                    const palette = wavelet.waveletPalette('#00ffff', mode), scale = wavelet.heatmapColorScale(view, snapshot, mode === 'phase');
+                    wavelet.paintHeatmap(view, snapshot, mode, palette, reference, scale);
+                    const expected = reference.getContext('2d').getImageData(0, 0, grid.width, grid.height).data;
+                    const values = wavelet.heatmapCellColors(snapshot, mode, palette, scale);
+                    if (!renderer.paint(grid, values, snapshot.result.columns)) throw Error('WebGPU draw failed');
+                    const image = await createImageBitmap(canvas);
+                    copy.width = grid.width; copy.height = grid.height;
+                    context.drawImage(image, 0, 0);
+                    image.close();
+                    const actual = context.getImageData(0, 0, grid.width, grid.height).data;
+                    if (actual.some((byte, index) => byte !== expected[index])) throw Error('WebGPU displayed pixels differ from Canvas');
+                    tested += grid.width * grid.height;
+                }
+            } finally { renderer.dispose(); }
+            return { tested };
+        },
         async verifyLifecycle() {
             const before = source.nextOrder;
             el('btn-pause').click();
@@ -376,7 +434,7 @@ function mainView(useV2, overview, xyVariant, waveVariant) {
                     backend:w.view._fftCache.values().next().value?.fftBackend ?? 'legacy',
                     bins:w.view._fftCache.values().next().value?.mags.length ?? 0 }));
         },
-        backend:useV2 ? 'V2 compute / workspace Canvas 2D' : 'main Canvas 2D'
+        get backend() { return useV2 ? 'V2 compute / workspace ' + this.heatmapBackend : 'main Canvas 2D'; }
     };
 }
 
@@ -406,26 +464,34 @@ async function v2View(plotSize) {
     };
 }
 
-export async function run(variant, plotSize, overview = false) {
+export async function run(variant, plotSize, overview = false, removeDc = false) {
     const xyVariant = variant.startsWith('xy-') ? variant : null;
     const waveVariant = variant.startsWith('wave-');
-    const original = waveVariant || xyVariant || variant === 'main' || variant === 'workspace-v2';
+    const heatmap = variant === 'workspace-gpu' || variant === 'workspace-canvas';
+    const original = waveVariant || xyVariant || variant === 'main' || variant.startsWith('workspace-');
     const useWorkspaceV2 = original && variant !== 'main';
-    const view = original ? mainView(useWorkspaceV2,overview,xyVariant,waveVariant) : await v2View(plotSize);
+    const view = original ? mainView(useWorkspaceV2,overview,xyVariant,waveVariant,removeDc) : await v2View(plotSize);
     if (!original && (view.backend !== 'WebGPU' || view.gpu.fallback)) throw Error('Hardware WebGPU unavailable');
     let next = history, acknowledged = history, failed;
     await view.ingest(0,tape(0,history));
     const start = performance.now();
-    const timer = setInterval(() => {
+    const deliver = (first, samples) => {
+        try {
+            Promise.resolve(view.ingest(first,samples))
+                .then(() => { acknowledged = Math.max(acknowledged,first+packet); }, error => { failed = error; });
+        } catch (error) { failed = error; }
+    };
+    const trajectoryWorker = variant.startsWith('workspace-trajectory-');
+    const timer = trajectoryWorker ? null : setInterval(() => {
         try {
             const target = start + (next-history)*1000/rate;
             if (performance.now()+1 < target) return;
             const first = next;
             next += packet;
-            Promise.resolve(view.ingest(first,tape(first,packet)))
-                .then(() => { acknowledged = Math.max(acknowledged,first+packet); }, error => { failed = error; });
+            deliver(first,tape(first,packet));
         } catch (error) { failed = error; }
     }, 5);
+    const stopFeed = timer === null ? workerPacedInput(history, deliver) : () => clearInterval(timer);
     try {
         const warmUntil = performance.now()+8000;
         while (!view.ready || !view.warm || performance.now()<warmUntil) {
@@ -487,6 +553,17 @@ export async function run(variant, plotSize, overview = false) {
                     throw Error('Overview spectrum widgets did not publish: ' + JSON.stringify(output.spectrumWidgets));
             }
         }
+        if (heatmap) {
+            output.heatmap = view.heatmapBackend;
+            if (output.heatmap !== (variant === 'workspace-gpu' ? 'WebGPU' : 'Canvas 2D'))
+                throw Error('Unexpected workspace heatmap path: ' + output.heatmap);
+        }
+        if (trajectoryWorker) {
+            output.trajectory = view.trajectoryResult;
+            const expected = variant.endsWith('-worker') ? 'worker' : 'cpu';
+            if (!output.trajectory.vertices || output.trajectory.backend !== expected)
+                throw Error('The expected Lissajous backend did not publish a trajectory');
+        }
         const rows = view.result.frequencies.length, columns = view.result.columns;
         if (rows !== 96 || columns !== 469) throw Error('The steady-state grid differs');
         output.rows = rows; output.columns = columns;
@@ -516,12 +593,12 @@ export async function run(variant, plotSize, overview = false) {
         view.check?.();
         if (!overview && latency.length < 25) throw Error('Too few interaction frames');
         if (steadyXY) {
-            clearInterval(timer);
+            stopFeed();
             output.lissajous.stages = view.lissajous.calibrate(steadyXY);
             output.lissajous.verification = view.lissajous.verify();
         }
         if (variant === 'v2-stream' || variant === 'v2-previous' || useWorkspaceV2) {
-            clearInterval(timer);
+            stopFeed();
             const actual = workspaceResult?.result ?? view.result;
             const { MorletTransform } = await import('./dsp/morlet.mjs');
             const reference = new MorletTransform().calculate(workspaceResult?.exactTask ?? {
@@ -544,6 +621,7 @@ export async function run(variant, plotSize, overview = false) {
             output.coefficients = { cells:actual.magnitude.length, maxMagnitude, maxPhase };
         }
         if (waveVariant) output.waveVerification = await view.verifyWaveLayout();
+        if (variant === 'workspace-gpu') output.pixelParity = await view.verifyHeatmap();
         if (variant === 'workspace-v2') {
             if (workspaceResult.result.engine !== 'v2') throw Error('The workspace did not paint a V2 result');
             output.lifecycle = await view.verifyLifecycle();
@@ -552,5 +630,5 @@ export async function run(variant, plotSize, overview = false) {
         return { ...output, interactionFrames:frames.length ? frames.length+1 : latency.length,
             interactionSamples:latency.length, interactionFrameMedian:quantile(frames,.5),
             interactionFrameP95:quantile(frames,.95), eventToDrawP95:quantile(latency,.95) };
-    } finally { clearInterval(timer); }
+    } finally { stopFeed(); }
 }

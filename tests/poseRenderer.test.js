@@ -41,6 +41,54 @@ test('aircraft projection fits the default view, orders visible surfaces and rej
     assert.ok(R.projectScene(invalid, s.camera, 100, 100).axes.every(axis => axis.points.flat().every(Number.isFinite)));
 });
 
+test('projection reuses the coordinates and depth of vertices shared by different faces', () => {
+    const settings = C.defaults(), scene = R.buildScene(settings, identity);
+    const projected = R.projectScene(scene, settings.camera, 640, 300), vertices = new Map();
+    let reused = 0;
+    for (const face of projected.faces) for (const [index, vertex] of face.vertices.entries()) {
+        if (vertices.has(vertex)) {
+            const entry = vertices.get(vertex);
+            assert.equal(face.points[index], entry.point);
+            assert.equal(face.depths[index], entry.depth);
+            reused++;
+        } else vertices.set(vertex, { point: face.points[index], depth: face.depths[index] });
+    }
+    assert.ok(reused > 100);
+});
+
+test('projected axis masking matches exhaustive triangle tests, including edge-on cameras', () => {
+    const settings = C.defaults(), width = 640, height = 300;
+    let hiddenCount = 0, visibleCount = 0;
+    const dot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0);
+    for (const [azimuth, elevation] of [[0, 0], [0, Math.PI / 2], [1.3, -0.6], [-2.5, 0.95]]) {
+        const camera = { ...settings.camera, direction: M.cameraDirection(azimuth, elevation) };
+        const { azimuth: a, elevation: e } = M.cameraAngles(camera.direction);
+        const direction = M.cameraDirection(a, e);
+        const right = [-Math.sin(a), Math.cos(a), 0], up = [-Math.sin(e) * Math.cos(a), -Math.sin(e) * Math.sin(a), Math.cos(e)];
+        const factor = height * 0.18 * camera.scale;
+        for (const pose of [identity, M.fromEuler([1.2, -0.65, 0.35])]) {
+            const { faces, axes } = R.projectScene(R.buildScene(settings, pose), camera, width, height);
+            for (const axis of axes) for (const [index, segment] of axis.segments.entries()) {
+                const middle = axis.end.map(component => component * ((index + 0.5) / axis.segments.length));
+                const x = width / 2 + dot(middle, right) * factor;
+                const y = height / 2 - dot(middle, up) * factor;
+                const depth = dot(middle, direction);
+                const hidden = faces.some(({ bounds, points: [p, q, r], denominator, depths }) => {
+                    if (x < bounds[0] || x > bounds[1] || y < bounds[2] || y > bounds[3] || Math.abs(denominator) < 1e-10) return false;
+                    const u = ((q[1] - r[1]) * (x - r[0]) + (r[0] - q[0]) * (y - r[1])) / denominator;
+                    const v = ((r[1] - p[1]) * (x - r[0]) + (p[0] - r[0]) * (y - r[1])) / denominator;
+                    return u >= 0 && v >= 0 && u + v <= 1 &&
+                        u * depths[0] + v * depths[1] + (1 - u - v) * depths[2] > depth + 1e-6;
+                });
+                assert.equal(segment.hidden, hidden);
+                if (hidden) hiddenCount++;
+                else visibleCount++;
+            }
+        }
+    }
+    assert.ok(hiddenCount > 0 && visibleCount > 0);
+});
+
 test('axis names are hidden by default and can be shown per frame without changing axis geometry', () => {
     const labels = [], ctx = {
         clearRect() {}, fillRect() {}, fill() {}, closePath() {}, strokeText() {},

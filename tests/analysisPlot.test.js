@@ -674,7 +674,7 @@ test('native histogram uses packet identity across array eviction and identical 
     ws.ingest(samples);
     h.update(frames, 0, frames.length, { first: 1, last: 3 });
     assert.deepEqual([...h.counts], [3, 3]);
-    frames.events.get(0).splice(0, 3);
+    frames.events.get(0).discardFirst(3);
     ws.ingest([event(4, 8, [[0, 1]])]);
     h.update(frames, 1, frames.length, { first: 2, last: 4 });
     assert.deepEqual([...h.counts], [2, 3]);
@@ -706,6 +706,28 @@ test('XY simplification preserves both-axis excursions, ordering and disconnecti
     assert.equal(trace[0].segment + 1, trace.at(-1).segment);
     assert.deepEqual(equalRanges([-1, 1, -1, 1], 200, 100), [-2, 2, -1, 1]);
 });
+test('live trajectory requests coalesce data updates and ignore a cancelled view', async () => {
+    const calls = [], frames = { isSignal: () => true, channelCount: 1, generation: 1,
+        copyChannel: () => Float64Array.of(2, 5), copyTimestamps: () => Float64Array.of(0, 1) };
+    const view = { width: 640, height: 360, invalidateData() {},
+        cancelTrajectory: AnalysisPlot.prototype.cancelTrajectory,
+        spectrumPool: { runTask: (task, { signal }) => new Promise(resolve => calls.push({ task, signal, resolve })) } };
+    const pairs = [{ x: 0, y: 0, color: '#ff0000' }], request = key => {
+        AnalysisPlot.prototype.requestTrajectory.call(view, frames, pairs, 0, 2, null, key);
+    };
+    request('old'); request('new');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].task.columns.length, 1);
+    view.cancelTrajectory();
+    assert.equal(calls[0].signal.aborted, true);
+    request('current');
+    calls[0].resolve(['old']);
+    calls[1].resolve(['current']);
+    await Promise.resolve();
+    assert.deepEqual(view.traces, ['current']);
+    assert.equal(view.trajectoryResultKey, 'current');
+});
+
 test('dense overlapping XY orbits keep their original contour without introducing chords', () => {
     const circle = Array.from({ length: 8 }, (_, i) => [Math.cos(i * Math.PI / 4), Math.sin(i * Math.PI / 4)]);
     const frames = framesWith(Array.from({ length: 5000 }, (_, i) => circle[i % 8]));

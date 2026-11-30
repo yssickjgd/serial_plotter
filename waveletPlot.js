@@ -31,32 +31,34 @@
 
     function nativeWaveletInput(events, points, time, selectedTime) {
         let stop = nativeEventEnd(events, time);
-        const retainedFrom = events.length ? events[0].sampleOrdinal - Number(Boolean(events[0].origin)) : 0;
+        const first = events.at(0);
+        const retainedFrom = first ? first.sampleOrdinal - Number(Boolean(first.origin)) : 0;
         if (finite(selectedTime)) {
             // Find the rate section containing this time without scanning all retained packets.
-            stop = Math.max(1, firstIndex(events.length, i => (events[i].sampleSection?.time ?? 0) > selectedTime));
+            stop = Math.min(events.length, Math.max(1, firstIndex(events.length, i => (events.at(i).sampleSection?.time ?? 0) > selectedTime)));
         }
-        while (stop && !events[stop - 1].origin) stop--;
-        const packet = events[stop - 1];
-        if (!packet) return null;
+        while (stop && !events.at(stop - 1).origin) stop--;
+        if (!stop) return null;
+        const packet = events.at(stop - 1);
         const section = packet.sampleSection, end = packet.sampleOrdinal;
         const from = Math.max(retainedFrom, section?.first ?? 0), start = Math.max(from, end - points);
-        const sectionEnd = firstIndex(events.length, i => events[i].sampleSection !== section, stop);
-        const until = events[sectionEnd - 1].sampleOrdinal;
-        const lower = sample => firstIndex(events.length, i => events[i].sampleOrdinal > sample);
-        const rate = section?.fixedRate || nativeEventRate(events[lower(start)], packet, end - start);
+        const sectionEnd = firstIndex(events.length, i => events.at(i).sampleSection !== section, stop);
+        const until = events.at(sectionEnd - 1).sampleOrdinal;
+        const lower = sample => firstIndex(events.length, i => events.at(i).sampleOrdinal > sample);
+        const rate = section?.fixedRate || nativeEventRate(events.at(lower(start)), packet, end - start);
         const timeAt = sample => (section?.time ?? 0) + (sample - (section?.first ?? 0)) / rate;
-        const firstSection = events[0].sampleSection;
+        const firstSection = first.sampleSection;
         const firstTime = (firstSection?.time ?? 0) + (retainedFrom - (firstSection?.first ?? 0)) /
-            (firstSection?.fixedRate || events[0].origin?.sampleRate || rate);
+            (firstSection?.fixedRate || first.origin?.sampleRate || rate);
         return { start, end, from, until, rate, firstTime, timeAt, time: timeAt(end - 1),
             indexAt: seconds => (section?.first ?? 0) + (seconds - (section?.time ?? 0)) * rate,
-            timestampAt(index) { const event = events[lower(index)]; return event?.traceTime ?? event?.timestamp; },
+            timestampAt(index) { const event = events.at(lower(index)); return event?.traceTime ?? event?.timestamp; },
             read(first, last) {
                 const values = new Float64Array(last - first).fill(NaN), cuts = [];
                 let previous = null, gap = false;
-                for (let i = lower(first); i < events.length && events[i].sampleOrdinal <= last; i++) {
-                    const { origin, value, sampleOrdinal } = events[i];
+                for (let i = lower(first); i < events.length; i++) {
+                    const { origin, value, sampleOrdinal } = events.at(i);
+                    if (sampleOrdinal > last) break;
                     if (!origin) { gap = true; continue; }
                     const index = sampleOrdinal - first - 1;
                     if (previous && (gap || origin.breakBefore || origin.missingBefore || origin.epoch !== previous.epoch ||
@@ -67,6 +69,38 @@
                 }
                 return { values, cuts };
             } };
+    }
+
+    const pcmSnapshotBlockSize = 4096;
+    function snapshotPcm(cache, frames, channel, ordinal, start, end) {
+        const first = ordinal + start, last = ordinal + end;
+        const firstKey = Math.floor(first / pcmSnapshotBlockSize), lastKey = Math.floor((last - 1) / pcmSnapshotBlockSize);
+        for (const key of cache.keys()) if (key < firstKey || key > lastKey) cache.delete(key);
+        const parts = [];
+        for (let key = firstKey; key <= lastKey; key++) {
+            const base = key * pcmSnapshotBlockSize;
+            const begin = Math.max(first, base), until = Math.min(last, base + pcmSnapshotBlockSize);
+            let block = cache.get(key);
+            if (!block || begin < block.first || begin > block.end) {
+                block = { first: begin, end: begin, data: new Float64Array(pcmSnapshotBlockSize) };
+                cache.set(key, block);
+            }
+            if (until > block.end) {
+                block.data.set(frames.copyChannel(channel, block.end - ordinal, until - ordinal), block.end - base);
+                block.end = until;
+            }
+            parts.push({ offset: begin - first, values: block.data.subarray(begin - base, until - base) });
+        }
+        // Snapshots pin only their chosen ranges. Appending to a partially filled
+        // block writes beyond these views even when the acquisition ring wraps.
+        return { length: last - first, read(start) {
+            const values = new Float64Array(last - first - start);
+            for (const part of parts) {
+                const skip = Math.max(0, start - part.offset);
+                if (skip < part.values.length) values.set(part.values.subarray(skip), part.offset + skip - start);
+            }
+            return values;
+        } };
     }
 
     // Amplitude and phase are obtained from the same transform. Share only in-flight
@@ -84,7 +118,9 @@
             const options = { signal: abort?.signal };
             const promise = backend ? backend.run(task, options).then(result => {
                 if (options.signal?.aborted) throw options.signal.reason;
-                return result ?? pool.runTask(task, options);
+                if (result) return result;
+                const { key, first, magnitude } = task.liveBlocks;
+                return pool.runTask({ ...task, liveBlocks: task.removeDc || !magnitude ? undefined : { key, first } }, options);
             }) : pool.runTask(task, options);
             job = { promise, abort, task, users: 0 };
             jobs.set(key, job);
@@ -138,6 +174,7 @@
             this.snapshot = null;
             this.fullSnapshot = null;
             this.sourceEvents = null;
+            this.pcmCache = null;
             this.error = '';
             this.errorKey = null;
             this.resolutionKey = null;
@@ -283,12 +320,14 @@
             const stableHistory = (selection && !finite(followFrom) || historical) && !frames.rebuilding &&
                 finite(frames.generation) && (events || frames.raw || frames.segments);
             const revision = stableHistory ? [frames.generation, frames.revision, frames.storageRevision] : frames.version;
+            const magnitudeView = settings.viewMode === 'magnitude';
             const liveBlocks = pcm && this.pool?.available && !paused && !selection && !historical &&
-                settings.viewMode === 'magnitude' && basis === 'morlet' && !removeDc &&
+                (magnitudeView || settings.viewMode === 'phase' && this.backend?.available) && basis === 'morlet' &&
                 !frames.rebuilding && channel < frames.rawChannelCount && count >= 65536 && !timeColumns && !timeStride &&
                 frequencyRows <= 128 && {
                     key: [this.liveStream, frames.generation, channel, edgeExtension].join('/'),
-                    first: ordinal + inputStart
+                    first: ordinal + inputStart,
+                    magnitude: magnitudeView
                 };
             const key = [revision, ordinal + start, ordinal + end, ordinal + inputStart, ordinal + inputEnd,
                 channel, basis, edgeExtension, removeDc, rate, t0, first, last, minimumHop,
@@ -312,7 +351,7 @@
             if (this.request || this.errorKey === key) return;
             const gridOptions = { rate, basis, first, last, visibleLength: count, minimumHop, timeColumns, timeStride, frequencyRows, frequencyScale };
             const grid = waveletResolutionGrid(gridOptions);
-            const backend = this.backend?.available && liveBlocks && !frequencyRows && frequencyScale === 'log' &&
+            const backend = this.backend?.available && liveBlocks &&
                 inputEnd === end && grid.hop === 2 ** Math.ceil(Math.log2(Math.max(1, count / 768))) ? this.backend : null;
             this.requestedWindow = { ...position, rate, t0, lastTime, frequencyRange: grid.rows ? [grid.minHz, grid.nyquist] : null };
             if (grid.bytes > maxWaveletGridBytes) {
@@ -326,13 +365,22 @@
             const needMagnitudes = !!selection && !wholeWindow || !!croppedY || settings.yAuto === false;
             const phaseSummary = settings.viewMode === 'phase' && !needMagnitudes;
             const makeTask = () => {
+                const task = { kind: 'wavelet', ...gridOptions, edgeExtension, removeDc, visibleStart: start - inputStart,
+                    ...(liveBlocks && (backend || magnitudeView && !removeDc) && { liveBlocks }),
+                    residentColors: !this.cpuDisplayOnly, needMagnitudes, phaseSummary,
+                    previousPhasePeak: phaseSummary ? this.snapshot?.result.peak : undefined };
+                if (backend && !input && frames.values && Number.isSafeInteger(ordinal) && frames.copyChannel) {
+                    let cache = this.pcmCache;
+                    if (!cache || cache.frames !== frames || cache.storage !== frames.values || cache.channel !== channel)
+                        this.pcmCache = cache = { frames, storage: frames.values, channel, blocks: new Map() };
+                    const samples = snapshotPcm(cache.blocks, frames, channel, ordinal, inputStart, inputEnd);
+                    let full;
+                    return { ...task, liveBlocks: { ...liveBlocks, samples }, get values() { return full ??= samples.read(0); } };
+                }
                 const samples = input ? input.read(inputStart, inputEnd) : {
                     values: frames.copyChannel?.(channel, inputStart, inputEnd) ??
                         Float64Array.from({ length: inputEnd - inputStart }, (_, i) => frames.getValue(channel, inputStart + i)) };
-                return { kind: 'wavelet', ...samples, ...gridOptions, edgeExtension, removeDc, visibleStart: start - inputStart,
-                    ...(liveBlocks && { liveBlocks }),
-                    residentColors: !this.cpuDisplayOnly, needMagnitudes, phaseSummary,
-                    previousPhasePeak: phaseSummary ? this.snapshot?.result.peak : undefined };
+                return { ...task, ...samples };
             };
             const snapshot = { key, rate, t0, lastTime, resolutionKey: this.resolutionKey, ...position,
                 coverage: [t0 + first / rate, t0 + last / rate] };
@@ -668,6 +716,19 @@
         pixelPalettes.set(palette, colors);
         return colors;
     }
+    function heatmapCellColors(snapshot, mode, palette, scale) {
+        const cached = snapshot.cellColors;
+        if (cached?.mode === mode && cached.palette === palette && cached.min === scale.min && cached.max === scale.max)
+            return cached.values;
+        const { result } = snapshot, colors = packedPalette(palette);
+        const values = new Uint32Array(result.columns * result.frequencies.length);
+        for (let i = 0; i < values.length; i++) {
+            const color = cellIndex(result, i, mode, scale);
+            if (color >= 0) values[i] = colors[color];
+        }
+        snapshot.cellColors = { mode, palette, min: scale.min, max: scale.max, values };
+        return values;
+    }
     function paintHeatmap(plot, snapshot, mode, palette, canvas, scale) {
         const ctx = canvas.getContext?.('2d');
         if (!ctx?.createImageData || !ctx.putImageData) return false;
@@ -765,6 +826,6 @@
         }
     }
     S.WaveletPlot = { WaveletWindow, selectedTimeRange, maxWaveletWindowPoints, waveletPalette, heatmapColorScale, hasWaveletCoefficients,
-        heatmapPaths, heatmapReferenceAreas, paintHeatmap, heatmapPixelGrid, packedPalette, waveletCell, waveletCsv };
+        heatmapPaths, heatmapReferenceAreas, paintHeatmap, heatmapPixelGrid, heatmapCellColors, packedPalette, waveletCell, waveletCsv };
     if (typeof module !== 'undefined') module.exports = S.WaveletPlot;
 })(globalThis);

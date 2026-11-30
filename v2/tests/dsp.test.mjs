@@ -28,6 +28,30 @@ test('one-sided Hann spectrum agrees with main for a window beyond 65536 samples
     assert.ok(found.amplitude.every((value, i) => Math.abs(value - expected.mags[i]) < 1e-9));
 });
 
+test('Morlet matches the explicit row count on linear and logarithmic grids with the same endpoints', () => {
+    const solver = new MorletTransform();
+    const values = Float64Array.from({ length: 9216 }, (_, i) => 5 + Math.sin(i * .47) + Math.cos(i * .016));
+    for (const frequencyScale of ['log', 'linear', 'log']) {
+        const options = { basis: 'morlet', values, frequencyRows: 24, frequencyScale, rate: 48000,
+            visibleStart: 1024, visibleLength: 8192, cuts: [8400], removeDc: true };
+        const ref = createWaveletProcessor(options);
+        ref.step(Infinity);
+        const expected = ref.result(), actual = solver.calculate(options);
+        assert.deepEqual(actual.frequencies, expected.frequencies);
+        assert.deepEqual(actual.reference, expected.reference);
+        assert.deepEqual(actual.runs, expected.runs);
+        for (let i = 0; i < actual.magnitude.length; i++) {
+            assert.equal(Number.isFinite(actual.magnitude[i]), Number.isFinite(expected.magnitude[i]));
+            if (!Number.isFinite(expected.magnitude[i])) continue;
+            assert.ok(Math.abs(actual.magnitude[i] - expected.magnitude[i]) / expected.peak < 1e-8);
+            if (expected.magnitude[i] > expected.peak * 1e-4) {
+                const delta = actual.phase[i] - expected.phase[i];
+                assert.ok(Math.abs(Math.atan2(Math.sin(delta), Math.cos(delta))) < 1e-5);
+            }
+        }
+    }
+});
+
 test('Morlet 48 kHz, 5 s, exact folded coefficients match main, including omitted and reference cells', t => {
     const solver = new MorletTransform();
     const tone = Float64Array.from({ length: 300000 }, (_, i) => .8 * Math.sin(i * .053) +

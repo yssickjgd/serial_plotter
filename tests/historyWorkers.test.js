@@ -669,6 +669,25 @@ test('FFT worker fallback remains asynchronous on systems without spare worker c
     assert.equal(pool.workerCount, 0);
 });
 
+test('trajectory worker preserves paired vertices, marker identity, timestamps and hard gaps', async t => {
+    const { FrameBuffer } = require('../frameBuffer');
+    const { trajectory } = require('../analysisPlot');
+    const { HistoryWorkerPool } = loadPool();
+    const pool = new HistoryWorkerPool({ hardwareConcurrency: 4, workerFactory: nodeWorkerFactory() });
+    t.after(() => pool.dispose());
+    const x = Float64Array.from({ length: 1024 }, (_, i) => i % 137 ? Math.sin(i / 7) : NaN);
+    const y = Float64Array.from(x, (value, i) => value * Math.cos(i / 7));
+    const frames = new FrameBuffer(2, 1050);
+    frames.appendAudio([x, y], 123, 1 / 48, 0);
+    const pairs = [{ x: 0, y: 1, color: '#ff0000' }, { x: 0, y: 0, color: '#00ff00' }];
+    const first = 2, last = 1022, budget = 200, viewport = [-1, 1, -1, 1], aspect = .3;
+    const expected = pairs.map(pair => trajectory(frames, pair, first, last, null, budget, viewport, aspect));
+    const actual = await pool.runTask({ kind: 'trajectory', pairs, budget, viewport, aspect,
+        columns: [[0, x.subarray(first, last)], [1, y.subarray(first, last)]],
+        times: Float64Array.from({ length: last - first }, (_, i) => frames.timestampAt(first + i)) });
+    assert.deepEqual(actual, expected);
+});
+
 test('pair spectrum jobs preserve shared sample views and compute signed phase across separate runs', async t => {
     const { HistoryWorkerPool } = loadPool();
     const x = Float64Array.from({ length: 25 }, (_, i) => [101, 100, 99, 100][i % 4]);
@@ -782,6 +801,33 @@ test('workspace V2 FFT keeps the source snapshot, windows, gap values and phase 
     const expected = await legacy.runTask(task);
     const actual = await workspace.runTask(task);
     assert.equal(actual.dominantBin, expected.dominantBin, 'a tied spectrum keeps the existing dominant-bin choice');
+});
+
+test('workspace V2 expands sparse synchronized FFT samples in the worker with the same gaps and calibration', async t => {
+    const { WorkspaceChannelCapture, expandWorkspaceFftSamples } = require('../workspaceChannels');
+    const { HistoryWorkerPool } = loadPool();
+    const fftModule = pathToFileURL(path.resolve(__dirname, '../v2/dsp/fft.mjs')).href;
+    const pool = new HistoryWorkerPool({ hardwareConcurrency: 4, workerFactory: nodeWorkerFactory(), fftModule });
+    t.after(() => pool.dispose());
+    const capture = new WorkspaceChannelCapture({ sampleRate: 48000, holdMs: 2, waitMs: 1, methods: { primary: 'spline' },
+        mappings: [{ sourceId: 'primary', channelId: 'raw:1', number: 1, name: 'Signal', color: '#123456' }] }, 20000);
+    capture.ingest(Array.from({ length: 500 }, (_, i) => {
+        const time = i + +(i >= 280) * 18;
+        return { time, values: [[0, Math.sin(i / 10)]], origin: { breakBefore: i === 280 } };
+    }));
+    const frames = capture.numericSource.frames, start = 100, end = frames.length - 2;
+    const expected = frames.copyChannel(0, start, end);
+    const snapshot = frames.fftSnapshot(0, start, end);
+    assert.ok(snapshot);
+    assert.ok(expected.some(Number.isFinite) && expected.some(Number.isNaN));
+    assert.deepEqual(expandWorkspaceFftSamples(snapshot), expected);
+    const gain = -1.5, offset = 0.25;
+    const windowType = 'hann', removeDc = true;
+    const spectrum = await pool.runTask({ kind: 'fft', values: expected.map(value => value * gain + offset), windowType, removeDc });
+    const sparseSpectrum = await pool.requestFft(frames, { channel: 0, start, end, gain, offset, transform: true, windowType, removeDc },
+        () => assert.fail('sparse FFT input should be expanded off the main thread'));
+    assert.equal(sparseSpectrum.fftBackend, 'v2');
+    assert.deepEqual(sparseSpectrum, spectrum);
 });
 
 test('workspace FFT falls back when its module cannot load', async t => {

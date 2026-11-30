@@ -133,3 +133,50 @@ test('streaming Morlet reuses settled cells and agrees with the whole window acr
     assert.ok(blank > 0 && edge > 0);
     t.diagnostic(JSON.stringify({ cells, blank, edge, maxMagnitude, maxPhase, highWater }));
 });
+
+test('DC-removed streaming tiles remain valid as the window mean changes', t => {
+    const exact = new MorletTransform(), stream = new StreamingMorletTransform();
+    const rate = 48000, visibleLength = 65536, history = 74000, stride = 1024;
+    const tape = Float64Array.from({ length: history + 62 * stride }, (_, i) =>
+        1e10 + 4 * Math.sin(i * .012) + .6 * Math.cos(i * 1.143) + i / 4300 + (i % 4211 === 0 ? 2 : 0));
+    tape.fill(NaN, history + 57 * stride + 200, history + 57 * stride + 794);
+    const breakAt = history + 58 * stride + 240;
+    let reused = 0, cells = 0, missing = 0, reference = 0, maxMagnitude = 0, maxPhase = 0;
+    for (let n = 0; n <= 61; n++) {
+        const end = history + n * stride, inputFirst = end - history, first = end - visibleLength;
+        const payloadFirst = n > 0 ? end - stride : inputFirst;
+        const edgeExtension = n === 60 ? 'hold' : n === 61 ? 'zero' : 'mirror';
+        const removeDc = n !== 59;
+        const cuts = breakAt < end ? [breakAt - inputFirst] : [];
+        const window = { rate, visibleLength, inputFirst, payloadFirst, first, end, epoch: 1,
+            visibleStart: first - inputFirst, values: tape.subarray(payloadFirst, end), edgeExtension, removeDc, cuts };
+        const actual = stream.calculate(window, 1);
+        if (removeDc) reused = Math.max(reused, actual.streaming.reused);
+        if ([59, 60].includes(n)) assert.equal(actual.streaming.reused, 0, 'changing DC mode resets cached tiles');
+        if ([0, 48, 57, 58, 60, 61].includes(n)) {
+            const expected = exact.calculate({ ...window, values: tape.subarray(inputFirst, end) });
+            assert.deepEqual(actual.reference, expected.reference);
+            assert.deepEqual(actual.runs, expected.runs);
+            for (let i = 0; i < actual.magnitude.length; i++) {
+                const expectedValue = expected.magnitude[i], value = actual.magnitude[i];
+                cells++; reference += expected.reference[i];
+                assert.equal(Number.isFinite(value), Number.isFinite(expectedValue));
+                if (!Number.isFinite(expectedValue)) { missing++; continue; }
+                const amplitudeError = Math.abs(value - expectedValue) / expected.peak;
+                maxMagnitude = Math.max(maxMagnitude, amplitudeError);
+                assert.ok(amplitudeError < 1e-8, `relative magnitude error ${amplitudeError} at window ${n} cell ${i}`);
+                if (expectedValue > 1e-4 * expected.peak) {
+                    const delta = actual.phase[i] - expected.phase[i];
+                    const phaseError = Math.abs(Math.atan2(Math.sin(delta), Math.cos(delta)));
+                    maxPhase = Math.max(maxPhase, phaseError);
+                    const weightedError = phaseError * (expectedValue / expected.peak);
+                    assert.ok(weightedError < 1e-8 && phaseError < 1e-4,
+                        `phase error ${phaseError} at window ${n} cell ${i}`);
+                }
+            }
+        }
+    }
+    t.diagnostic(JSON.stringify({ reused, cells, missing, reference, maxMagnitude, maxPhase }));
+    assert.ok(reused > 512 * 20, 'DC-removed windows must reuse more than twenty rows of stable coefficients');
+    assert.ok(missing > 0 && reference > 0);
+});

@@ -14,16 +14,18 @@
         run(task, { signal } = {}) {
             if (!this.available || this.job || signal?.aborted) return Promise.resolve(null);
             const grid = waveletResolutionGrid(task);
-            const { first: inputFirst, key } = task.liveBlocks;
-            const end = inputFirst + task.values.length;
-            const stream = [key, task.rate, task.visibleLength].join('/');
+            const { first: inputFirst, key, samples } = task.liveBlocks;
+            const end = inputFirst + (samples?.length ?? task.values.length);
+            const stream = [key, task.rate, task.visibleLength, Boolean(task.removeDc), grid.frequencyScale, grid.rows].join('/');
             const retained = this.previous?.stream === stream ? this.previous.end : 0;
             const payloadFirst = retained > inputFirst && retained < end ? retained : inputFirst;
             // Only transfer the delta. The original task is still used for exact CSV export.
-            const values = task.values.slice(payloadFirst - inputFirst);
+            const offset = payloadFirst - inputFirst;
+            const values = samples ? samples.read(offset) : task.values.slice(offset);
             const window = { values, inputFirst, payloadFirst, first: inputFirst + task.visibleStart,
                 end, rate: task.rate, visibleStart: task.visibleStart, visibleLength: task.visibleLength,
-                cuts: task.cuts, edgeExtension: task.edgeExtension, epoch: 0,
+                cuts: task.cuts, edgeExtension: task.edgeExtension, removeDc: Boolean(task.removeDc),
+                frequencyScale: grid.frequencyScale, frequencyRows: grid.rows, epoch: 0,
                 capacity: task.visibleLength + waveletContextSamples(task.visibleLength) };
             return new Promise(resolve => {
                 const id = ++this.nextId;
@@ -92,5 +94,8 @@
         const url = new URL('v2/dspWorker.mjs', root.document.baseURI);
         S.workspaceWaveletBackend = new WorkspaceWaveletBackend(() => new Worker(url, { type: 'module' }));
         S.workspaceFftModule = new URL('v2/dsp/fft.mjs', root.document.baseURI).href;
+        S.workspaceTrajectoryEnabled = new URLSearchParams(root.location.search).get('trajectory') !== 'cpu';
+        if (root.navigator?.gpu && new URLSearchParams(root.location.search).get('heatmap') === 'webgpu')
+            S.workspaceHeatmapModule = new URL('v2/workspaceHeatmap.mjs', root.document.baseURI).href;
     }
 })(globalThis);

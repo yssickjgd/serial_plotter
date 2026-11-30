@@ -11,6 +11,8 @@ const directory = fileURLToPath(new URL('../', import.meta.url));
 const compareXY = process.argv.includes('--xy');
 const profileWave = process.argv.includes('--wave-profile');
 const compareWave = profileWave || process.argv.includes('--wave');
+const compareHeatmap = process.argv.includes('--heatmap');
+const compareTrajectoryWorker = process.argv.includes('--trajectory-worker');
 const waveReferences = new Map();
 if (compareWave) for (const file of ['plotter.js','plotViewport.js']) {
     waveReferences.set('/'+file,execFileSync('git',['show','5a0397c:'+file],{cwd:directory,encoding:'utf8'}));
@@ -53,8 +55,14 @@ const origin = 'http://127.0.0.1:'+server.address().port;
 const browser = process.env.CHROME_PATH || (process.platform === 'win32'
     ? path.join(process.env.ProgramFiles,'Google','Chrome','Application','chrome.exe') : 'google-chrome');
 const quick = process.argv.includes('--quick');
-const overview = compareXY || compareWave || process.argv.includes('--overview');
-const order = profileWave ? ['wave-reference'] : compareWave ?
+const removeDc = process.argv.includes('--remove-dc');
+if (removeDc && !process.argv.includes('--workspace')) throw Error('--remove-dc requires --workspace');
+const overview = compareTrajectoryWorker || compareXY || compareWave || process.argv.includes('--overview');
+const order = compareTrajectoryWorker ? (quick ? ['workspace-trajectory-cpu','workspace-trajectory-worker'] :
+    ['workspace-trajectory-cpu','workspace-trajectory-worker','workspace-trajectory-worker','workspace-trajectory-cpu']) :
+    compareHeatmap ? (quick ? ['workspace-canvas','workspace-gpu'] :
+    ['workspace-canvas','workspace-gpu','workspace-gpu','workspace-canvas']) :
+    profileWave ? ['wave-reference'] : compareWave ?
     (quick ? ['wave-reference','wave-optimized'] : ['wave-reference','wave-optimized','wave-optimized','wave-reference']) :
     compareXY ?
     (quick ? ['xy-reference','xy-optimized'] : ['xy-reference','xy-optimized','xy-optimized','xy-reference']) :
@@ -109,12 +117,14 @@ async function measure(variant, plotSize) {
             if (response.exceptionDetails) throw Error(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
             return response.result.value;
         };
-        const originalWorkspace = compareXY || compareWave || variant === 'main' || variant === 'workspace-v2';
+        const originalWorkspace = compareXY || compareWave || variant === 'main' || variant.startsWith('workspace-');
         const route = originalWorkspace ? '/' + (variant !== 'main' ? '?engine=v2' : '') : '/v2/index.html?bench' +
             (variant === 'v2-full' ? '&fullWavelet' : '') + (variant === 'v2-previous' ? '&singleBandWorker' : '');
-        await call('Page.navigate',{url:origin+route+(variant === 'wave-reference' ? '&wave-reference' : '')});
+        const flags = variant === 'wave-reference' ? '&wave-reference' : variant === 'workspace-gpu' ? '&heatmap=webgpu' :
+            variant.startsWith('xy-') || variant === 'workspace-trajectory-cpu' ? '&trajectory=cpu' : '';
+        await call('Page.navigate',{url:origin+route+flags});
         await waitFor(() => evalBrowser(originalWorkspace ? 'Boolean(globalThis.SerialPlotter?.application)' : 'Boolean(globalThis.v2?.ready)'));
-        return await evalBrowser(`import('/v2/benchProbe.mjs').then(probe=>probe.run(${JSON.stringify(variant)},${JSON.stringify(plotSize)},${overview}))`);
+        return await evalBrowser(`import('/v2/benchProbe.mjs').then(probe=>probe.run(${JSON.stringify(variant)},${JSON.stringify(plotSize)},${overview},${removeDc}))`);
     } finally {
         if (ws?.readyState === WebSocket.OPEN && child.exitCode === null) {
             ws.send(JSON.stringify({id:100000,method:'Browser.close'}));
