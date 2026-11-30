@@ -1,13 +1,13 @@
 /** Own view instances and bind the one property inspector to the selected widget. */
 class WidgetController {
     constructor({ document, service, globals, workspace, onChange = () => {}, onRulesChange = () => {}, onActivate = () => {},
-        onBeforeChannelRenumber = () => {}, onChannelMetadataChange = () => {}, getConnections = () => [],
-        getPrimaryConnectionName = () => '主连接', getWorkspaceCapture = () => null, getSourcePlotTimeline = () => null,
+        onBeforeChannelRenumber = () => {}, onChannelMetadataChange = () => {},
+        getConnections = () => [{ id: 'primary', name: '主连接', capture: service }],
+        getWorkspaceCapture = () => null, getSourcePlotTimeline = () => null,
         onTextPreparation = null, projectReceiveTime = null }) {
         this.document = document;
         this.service = service;
         this.getConnections = getConnections;
-        this.getPrimaryConnectionName = getPrimaryConnectionName;
         this.getWorkspaceCapture = getWorkspaceCapture;
         this.getSourcePlotTimeline = getSourcePlotTimeline;
         this.projectReceiveTime = projectReceiveTime;
@@ -411,6 +411,19 @@ class WidgetController {
         }
     }
 
+    refreshConnectionChoices() {
+        const widget = this.active;
+        const connections = [...this.getConnections()];
+        if (this._supportsWorkspace(widget?.type) && this.getWorkspaceCapture()?.mappings.length)
+            connections.push({ id: 'workspace', name: '全局通道（多来源）' });
+        const connection = this.element('widget-connection-source');
+        this.element('widget-connection-source-wrap').hidden = !widget || connections.length === 1;
+        connection.replaceChildren(...connections.map(choice => {
+            const option = this.document.createElement('option'); option.value = choice.id; option.textContent = choice.name; return option;
+        }));
+        if (widget) connection.value = widget.settings.connectionSource;
+    }
+
     activate(id) {
         const nextId = this.widgets.has(id) ? id : null;
         if (nextId !== this.activeId) this._commitTitle();
@@ -422,15 +435,7 @@ class WidgetController {
         this.element('widget-title-tools').hidden = !widget;
         this.element('monitor-settings-tabs').hidden = !widget;
         const sourceWrap = this.element('widget-engine-source-wrap'), sourceSelect = this.element('widget-engine-source');
-        const connections = [{ id: 'primary', name: this.getPrimaryConnectionName() }, ...this.getConnections()];
-        if (this._supportsWorkspace(widget?.type) && this.getWorkspaceCapture()?.mappings.length)
-            connections.push({ id: 'workspace', name: '全局通道（多来源）' });
-        const connection = this.element('widget-connection-source');
-        this.element('widget-connection-source-wrap').hidden = !widget || connections.length === 1;
-        connection.replaceChildren(...connections.map(choice => {
-            const option = this.document.createElement('option'); option.value = choice.id; option.textContent = choice.name; return option;
-        }));
-        if (widget) connection.value = widget.settings.connectionSource;
+        this.refreshConnectionChoices();
         const choices = widget?.capture.dataEngine?.choices() ?? [];
         sourceWrap.hidden = !widget || widget.type === 'byte' || !choices.length;
         sourceSelect.replaceChildren(...choices.map(choice => {

@@ -344,6 +344,73 @@ test('secondary channel management edits and remaps its own catalog and persists
     assert.equal(copy.numericSource.frames.getValue(2, 0), 10);
 });
 
+test('dragged source order refreshes every source picker and drives explicit global remapping', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    addSerial(f);
+    f.selectConnection('serial-2', 'engine-parsing');
+    f.change('engine-mode', 'Data_Array');
+    assert.equal(await f.app.engineView.apply(), true);
+    addSerial(f, { 'conn-type': 'microphone' });
+    f.click('serial-manager-close');
+    f.click('workspace-channel-auto-map');
+
+    const workspace = f.app.workspaceChannels, controller = f.app.widgets;
+    const originalOrder = ['primary', 'serial-2', 'serial-3'];
+    const mappings = () => Array.from(workspace.mappings, entry => entry.sourceId);
+    assert.deepEqual(mappings(), originalOrder);
+    controller.addChannel('formula', workspace);
+    await controller.updateChannelDefinition({ ...workspace.dataEngine.globals.channelDefinitions[0],
+        expression: 'CH1 - CH2' }, {}, workspace);
+    const wave = controller.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    controller.setChannelVisible(0, true);
+    f.change('export-source', 'serial-3');
+    f.change('send-connection-source', 'serial-2');
+    f.change('sidebar-alignment-source', 'serial-2');
+    f.change('sidebar-sampling-source', 'serial-3');
+
+    f.click('serial-manager-open');
+    const nav = f.get('serial-source-nav');
+    const primary = nav.children[0], transfer = { setData() {} };
+    for (const source of [...nav.children].slice(1)) {
+        source.querySelector('.serial-source-choice').dispatchEvent({ type: 'dragstart', dataTransfer: transfer });
+        primary.dispatchEvent({ type: 'dragover', clientY: 1, dataTransfer: transfer });
+        primary.dispatchEvent({ type: 'drop', dataTransfer: transfer });
+    }
+    const order = ['serial-2', 'serial-3', 'primary'];
+    assert.deepEqual(nav.children.map(row => row.dataset.sourceId), order);
+    const checkOrder = view => {
+        const options = id => view.get(id).options.map(option => option.value);
+        assert.deepEqual(options('sidebar-alignment-source'), order);
+        assert.deepEqual(options('sidebar-sampling-source'), order);
+        assert.deepEqual(options('widget-connection-source').slice(0, 3), order);
+        assert.deepEqual(options('send-connection-source'), ['serial-2', 'primary']);
+        assert.deepEqual(options('export-source'), ['serial-2', 'serial-3', 'base']);
+    };
+    checkOrder(f);
+    for (const [id, value] of Object.entries({ 'widget-connection-source': 'workspace',
+        'export-source': 'serial-3', 'send-connection-source': 'serial-2',
+        'sidebar-alignment-source': 'serial-2', 'sidebar-sampling-source': 'serial-3' }))
+        assert.equal(f.get(id).value, value);
+    const ranges = () => f.get('workspace-channel-ranges').children.map(row => row.textContent.split(' · '));
+    const [first, second, third] = ranges();
+    assert.deepEqual([first[1], second[1], third[1]], ['CH00002', 'CH00003', 'CH00001']);
+    assert.deepEqual(mappings(), originalOrder, 'dragging must not change assigned channels');
+    assert.equal(workspace.dataEngine.globals.channelDefinitions[0].expression, 'CH00001 - CH00002');
+
+    f.click('serial-manager-close');
+    f.click('workspace-channel-auto-map');
+    assert.deepEqual(mappings(), order);
+    assert.deepEqual(ranges(), [[first[0], 'CH00001'], [second[0], 'CH00002'], [third[0], 'CH00003']]);
+    const definition = workspace.dataEngine.globals.channelDefinitions[0];
+    assert.equal(definition.number, 4);
+    assert.equal(definition.expression, 'CH00003 - CH00001');
+    assert.equal(wave.view.getChannelMeta()[2].visible, true);
+
+    const restored = bootApplication(f.app.getConfig()); t.after(() => restored.app.dispose());
+    restored.app.widgets.activate(wave.id);
+    checkOrder(restored);
+});
+
 test('global channel mapping packs two transports and exposes the same synchronized wave and CSV source', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const updatePrimary = async () => {

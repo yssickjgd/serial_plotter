@@ -409,9 +409,12 @@ async function startSerialPlotterApplication() {
         connected: false, pending: false, error: '', bindingMessage: '', settings: primaryConnectionSettings() };
     dataEngine.setAudioInput(globals.connType === 'microphone', primarySource.settings.microphoneChannels);
     let connectionBusy = false;
-    function primaryConnectionName() { return primarySource.settings.name; }
+    function orderedConnections() {
+        const { order } = connectionView.navigationSettings();
+        return order.map(id => id === 'primary' ? primarySource : connectionSources.get(id));
+    }
     function connectionChoices() {
-        return [...connectionSources.values()].map(source => ({ id: source.settings.id, name: source.settings.name, capture: source.capture }));
+        return orderedConnections().map(({ settings: { id, name }, capture }) => ({ id, name, capture }));
     }
     function hasCaptureSource(source) {
         return service.sources.has(source) || [...connectionSources.values()].some(item => item.capture.sources.has(source));
@@ -633,8 +636,7 @@ async function startSerialPlotterApplication() {
         });
     }
     function refreshAlignmentSources(renderPanels = true) {
-        const { order } = connectionView.navigationSettings();
-        const sources = order.map(id => id === 'primary' ? primarySource : connectionSources.get(id));
+        const sources = orderedConnections();
         for (const { picker } of sidebarPanels) {
             const saved = picker.value;
             picker.replaceChildren(...sources.map(({ settings }) => {
@@ -659,7 +661,13 @@ async function startSerialPlotterApplication() {
     const connectionView = new S.SerialSourceView(el('serial-source-list'), {
         dialog: el('serial-config-dialog'),
         onNavigationChange(change) {
-            if (change === 'order') refreshAlignmentSources(false);
+            if (change === 'order') {
+                refreshAlignmentSources(false);
+                renderWorkspaceChannelRanges();
+                widgets.refreshConnectionChoices();
+                renderSendConnections();
+                syncExportSources();
+            }
             saveSoon();
         },
         onDialogChange(open) {
@@ -910,19 +918,25 @@ async function startSerialPlotterApplication() {
     }
     function allConnections() { return [primarySource, ...connectionSources.values()]; }
 
-    function renderWorkspaceChannels() {
-        if (!workspaceChannelView) return;
+    function renderWorkspaceChannelRanges() {
         const ranges = new Map();
         for (const [index, entry] of workspaceChannels.mappings.entries()) {
             if (!ranges.has(entry.sourceId)) ranges.set(entry.sourceId, [index, index]);
             else ranges.get(entry.sourceId)[1] = index;
         }
-        el('workspace-channel-ranges').replaceChildren(...[...ranges].map(([id, [first, last]]) => {
+        el('workspace-channel-ranges').replaceChildren(...orderedConnections().flatMap(({ settings: { id, name } }) => {
+            const range = ranges.get(id);
+            if (!range) return [];
+            const [first, last] = range;
             const row = document.createElement('p');
-            const name = id === 'primary' ? primaryConnectionName() : connectionSources.get(id)?.settings.name ?? id;
             row.textContent = name + ' · ' + S.formatChannelId(first) + (last === first ? '' : '–' + S.formatChannelId(last));
-            return row;
+            return [row];
         }));
+    }
+
+    function renderWorkspaceChannels() {
+        if (!workspaceChannelView) return;
+        renderWorkspaceChannelRanges();
         el('workspace-sample-rate').value = String(workspaceChannels.sampleRate);
         el('workspace-wait-ms').value = String(workspaceChannels.waitMs);
         el('workspace-hold-ms').value = String(workspaceChannels.holdMs);
@@ -948,7 +962,7 @@ async function startSerialPlotterApplication() {
     listen(el('workspace-channel-auto-map'), 'click', () => {
         try {
             const mappings = [], legacy = [];
-            for (const { settings, capture } of allConnections()) {
+            for (const { settings, capture } of orderedConnections()) {
                 const engine = capture.dataEngine, local = engine.globals;
                 if (engine.mode === 'Raw_Data') continue;
                 for (const entry of widgets.getChannelRegistry(capture).getChannels()) if (entry.type === 'raw' &&
@@ -1460,7 +1474,7 @@ async function startSerialPlotterApplication() {
         onActivate: id => widgets?.activate(id), onResize: id => widgets?.resize(id),
         onDelete: id => widgets?.requestRemove(id), onDrop: ({ type, rect }) => widgets?.create({ type, rect }),
         onLayoutChange: saveSoon, onScrollChange: saveSoon });
-    widgets = new S.WidgetController({ document, service, globals, workspace, getConnections: connectionChoices, getPrimaryConnectionName: primaryConnectionName,
+    widgets = new S.WidgetController({ document, service, globals, workspace, getConnections: connectionChoices,
         getWorkspaceCapture: () => workspaceChannels, projectReceiveTime: projectVisibleReceiveTime, getSourcePlotTimeline: source => sourcePlotTimelines.get(source),
         onTextPreparation: (widget, fraction, done, total) => setTaskProgress(widget,
             fraction === null || !total ? null : '正在准备字节流文本 · ' + widget.title, fraction,
@@ -1574,10 +1588,10 @@ async function startSerialPlotterApplication() {
     } });
 
     function exportSources() {
-        const title = primaryConnectionName() + ' · 原始记录';
-        const items = [{ id: 'base', title, source: service.baseSource, aliases: ['base'], associated: [] }];
-        for (const { settings, capture } of connectionSources.values())
-            items.push({ id: settings.id, title: settings.name + ' · 原始记录', source: capture.baseSource, capture, aliases: [settings.id], associated: [] });
+        const items = orderedConnections().map(({ settings, capture }) => {
+            const id = settings.id === 'primary' ? 'base' : settings.id;
+            return { id, title: settings.name + ' · 原始记录', source: capture.baseSource, capture, aliases: [id], associated: [] };
+        });
         for (const widget of widgets.widgets.values()) {
             if (widget.type !== 'byte' || widget.source.kind !== 'raw') continue;
             let item = items.find(entry => entry.source === widget.source);
@@ -1950,7 +1964,7 @@ async function startSerialPlotterApplication() {
     let commandView = null, sendTab = 'regular';
     function renderSendConnections() {
         const select = el('send-connection-source');
-        const items = allConnections().filter(source => source.settings.mode !== 'microphone').map(source => ({
+        const items = orderedConnections().filter(source => source.settings.mode !== 'microphone').map(source => ({
             id: source.settings.id, name: source.settings.name, connected: source.connected
         }));
         if (!items.some(item => item.id === sendConnectionId)) sendConnectionId = items[0]?.id ?? 'primary';
