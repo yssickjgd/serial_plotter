@@ -139,7 +139,7 @@ SerialPlotter 是一个无需后端框架的浏览器端工具，适合调试单
 git clone https://github.com/yssickjgd/serial_plotter
 ```
 
-然后，在浏览器中打开仓库内的 `index.html` 即可。前端无需构建或安装依赖；TCP/UDP 模式仍需启动本地 Bridge。
+在 V3 分支中，直接打开仓库内的 `index.html` 会进入 Web 试用版。Python 后端的启动和登录见 [V3 使用说明](backend/README.md)。使用旧版 Node.js Bridge 时打开 `bridge.html`。
 
 ### 4.3 启用 TCP/UDP 网络功能
 
@@ -154,7 +154,7 @@ git clone https://github.com/yssickjgd/serial_plotter
 - Windows：双击 `start-bridge.bat`。
 - Linux：在终端执行 `sh ./start-bridge.sh`。
 
-脚本会切换到仓库目录，在缺少依赖时执行 `npm install --no-save`，Bridge 成功启动后会自动打开本目录的 `index.html`。没有桌面环境时，可在终端单独运行 `node bridge.js`。再次运行脚本时，新进程会让同一工程中支持接替的旧 Bridge 释放连接并正常退出，再开始监听。旧版 Bridge 首次升级需先手动关闭。设备连接中断后，重新打开网页中的连接并使用新终端显示的访问码。按 Ctrl+C 可手动停止服务。也可手动执行 `npm install` 和 `npm start`。
+脚本会切换到仓库目录，在缺少依赖时执行 `npm install --no-save`。Bridge 成功启动后会通过 `bridge.html` 打开旧版工作区。没有桌面环境时，可在终端单独运行 `node bridge.js`。再次运行脚本时，新进程会让同一工程中支持接替的旧 Bridge 释放连接并正常退出，再开始监听。旧版 Bridge 首次升级需先手动关闭。设备连接中断后，重新打开网页中的连接并使用新终端显示的访问码。按 Ctrl+C 可手动停止服务。也可手动执行 `npm install` 和 `npm start`。
 
 默认会启动本地 WebSocket Bridge，仅监听 `ws://127.0.0.1:8081`。TCP Server 与 UDP 的设备监听端口仍按页面配置工作。
 
