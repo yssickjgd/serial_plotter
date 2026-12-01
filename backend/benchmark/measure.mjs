@@ -51,6 +51,7 @@ export async function runInBrowser(options) {
     let workerError;
     let frameHandle, observer;
     const render = watch.renderNow, request = app.python.request;
+    const analysisTiming = app.python.onAnalysisTiming;
     try {
         await new Promise((resolve, reject) => {
             worker.onmessage = ({ data }) => { if (data.ready) resolve(); };
@@ -66,6 +67,12 @@ export async function runInBrowser(options) {
         const measureEnds = measureStarts + seconds * 1000;
         const inputEpoch = performance.timeOrigin + inputStarts;
         const active = time => time >= measureStarts && time < measureEnds;
+        const analysisJobs = new Map();
+        app.python.onAnalysisTiming = entry => {
+            if (!active(entry.started)) return;
+            if (!analysisJobs.has(entry.kind)) analysisJobs.set(entry.kind, []);
+            analysisJobs.get(entry.kind).push(entry);
+        };
         const newestOrdinal = time => Math.min(sourceBlocks,
             Math.max(0, Math.floor((time - inputStarts) / period))) * pcmBlock - 1;
         let deliveredPcm = 0;
@@ -174,6 +181,9 @@ export async function runInBrowser(options) {
                 requestBytes: summary(requestBytes), requestTransitMs: summary(requestTransitMs),
                 serverHandlingMs: summary(serverHandlingMs), replyTransitMs: summary(replyTransitMs), paintMs: summary(paintMs) },
             animationIntervalMs: summary(frameGaps), longTaskMs: summary(longTasks), fftDraws,
+            analysisJobs: Object.fromEntries([...analysisJobs].map(([kind, entries]) => [kind,
+                Object.fromEntries(['encodeMs', 'totalMs', 'computeMs', 'inputBytes', 'outputBytes']
+                    .map(field => [field, summary(entries.map(entry => entry[field]))]))])),
             visibleWidgets: visible(), widgetNames, workspaceZoom: app.workspace.zoom,
             synchronizedRows: app.workspaceChannels.numericSource.frames.length,
             sources: counters().map((value, index) => ({
@@ -190,5 +200,6 @@ export async function runInBrowser(options) {
         observer?.disconnect();
         watch.renderNow = render;
         app.python.request = request;
+        app.python.onAnalysisTiming = analysisTiming;
     }
 }

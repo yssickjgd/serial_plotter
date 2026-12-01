@@ -522,16 +522,21 @@ class HistoryWorkerPool {
             this.fftSources.set(source, cache);
         }
         const key = JSON.stringify([options.channel, options.start, options.end,
-            options.removeDc, options.windowType, options.gain, options.offset, options.transform]);
+            options.removeDc, options.windowType, options.gain, options.offset, options.transform, options.spectrumView,
+            options.includeSummary]);
         if (cache.entries.has(key)) return cache.entries.get(key);
         let promise;
         try {
-            const workspaceSamples = this.fftModule && this.available
+            const workspaceRead = this.backend?.session && this.backend.supportsAnalysis({ kind: 'workspace-sync' })
+                ? source.backendFrequencyRead?.([options.channel], options.start, options.end) : null;
+            const workspaceSamples = !workspaceRead && this.fftModule && this.available
                 ? source.fftSnapshot?.(options.channel, options.start, options.end) : null;
             promise = this.runTask({ kind: 'fft',
-                ...(workspaceSamples ? { workspaceSamples, transform: options.transform, gain: options.gain, offset: options.offset }
+                ...(workspaceRead || workspaceSamples ? { workspaceRead: workspaceRead || undefined, workspaceSamples,
+                    transform: options.transform, gain: options.gain, offset: options.offset }
                     : { values: readValues() }),
-                removeDc: options.removeDc, windowType: options.windowType });
+                removeDc: options.removeDc, windowType: options.windowType,
+                summaryOnly: options.summaryOnly, spectrumView: options.spectrumView, includeSummary: options.includeSummary });
         } catch (error) { return Promise.reject(error); }
         cache.entries.set(key, promise);
         this.fftCacheEntries.set(promise, { cache, key, bytes: 0 });
@@ -577,20 +582,24 @@ class HistoryWorkerPool {
     /** Stream checks can report intermediate byte offsets. The result means the full input was checked. */
     runTask(task, { onProgress, signal } = {}) {
         if (this.disposed || signal?.aborted) return Promise.reject(historyAbortError());
-        if (['fft', 'time-scan', 'csv-export', 'wavelet'].includes(task?.kind) && !(task.values instanceof Float64Array) &&
-            !(task.kind === 'fft' && task.workspaceSamples))
+        if (['fft', 'time-scan', 'csv-export', 'wavelet', 'histogram'].includes(task?.kind) && !(task.values instanceof Float64Array) &&
+            !(task.kind === 'fft' && (task.workspaceSamples || task.workspaceRead)))
             return Promise.reject(new TypeError(task.kind === 'fft' ? 'FFT values must be a Float64Array' : '历史采样必须是双精度浮点数数组'));
-        if (task?.kind === 'pairSpectrum' && !task.workspacePair && (!Array.isArray(task.segments) || task.segments.some(segment =>
+        if (task?.kind === 'pairSpectrum' && !task.workspacePair && !task.workspaceRead &&
+            (!Array.isArray(task.segments) || task.segments.some(segment =>
             !(segment?.x instanceof Float64Array) || !(segment.y instanceof Float64Array) || segment.x.length !== segment.y.length)))
             return Promise.reject(new TypeError('双通道频谱的每个分段需要两个等长的双精度浮点数组'));
         if (task?.kind === 'protocol-decode') {
             try { validateProtocolHistoryTask(task); }
             catch (error) { return Promise.reject(error); }
         }
-        if (task?.kind === 'trajectory' && (!(task.times instanceof Float64Array) || !Array.isArray(task.columns) ||
+        if (task?.kind === 'trajectory' && !task.paired && (!(task.times instanceof Float64Array) || !Array.isArray(task.columns) ||
             task.columns.some(([, values]) => !(values instanceof Float64Array) || values.length !== task.times.length)))
             return Promise.reject(new TypeError('Lissajous 输入需要等长的双精度列'));
-        if (!['fft', 'pairSpectrum', 'time-scan', 'csv-export', 'hex-export', 'protocol-decode', 'monitor-search', 'wavelet', 'trajectory'].includes(task?.kind) &&
+        if (task?.kind === 'trajectory' && task.paired && (!Array.isArray(task.paired) ||
+            task.paired.some(([, values]) => !(values instanceof Float64Array) || values.length % 5)))
+            return Promise.reject(new TypeError('Lissajous 配对输入无效'));
+        if (!['fft', 'pairSpectrum', 'time-scan', 'csv-export', 'hex-export', 'protocol-decode', 'monitor-search', 'wavelet', 'trajectory', 'histogram'].includes(task?.kind) &&
             !(task?.bytes instanceof Uint8Array))
             return Promise.reject(new TypeError('History task bytes must be a Uint8Array'));
         if (task.kind === 'hex-assemble' && (!Array.isArray(task.parts) ||
@@ -600,6 +609,14 @@ class HistoryWorkerPool {
             (!Array.isArray(parts) || parts.some(part => !(part?.bytes instanceof Uint8Array)))))
             return Promise.reject(new TypeError('History text context bytes must be Uint8Arrays'));
         const options = { onProgress, signal };
+        if (this.backend?.session && this.backend.supportsAnalysis(task)) {
+            const work = this.backend.runAnalysis(task, options);
+            return task.kind !== 'protocol-decode' ? work : work.catch(error => {
+                if (!['protocol-schema-unsupported', 'protocol-wire-limit'].includes(error.code) ||
+                    this.disposed || signal?.aborted) throw error;
+                return this._queueTask(task, options);
+            });
+        }
         const parallel = task.kind === 'wavelet' && this._tryParallelWavelet(task, signal);
         return parallel || this._queueTask(task, options);
     }

@@ -332,7 +332,7 @@ async function searchHistoryInWorkers(pool, frames, options, {
 } = {}) {
     const channels = options.kind === 'number' && !options.schema ? new MonitorSearchSession(frames, options).numericChannels : null;
     const length = frames.length, jobs = new Map(), matches = [];
-    const concurrency = pool.workerLimit ?? pool.maxWorkers;
+    const concurrency = Math.max(1, pool.workerLimit ?? pool.maxWorkers);
     let position = 0, processed = 0, resultOrder = 0, nextJob = 0, workStarted = performance.now();
     const completed = new Map();
     while (position < length || jobs.size) {

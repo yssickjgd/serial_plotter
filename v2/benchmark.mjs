@@ -118,7 +118,7 @@ async function measure(variant, plotSize) {
             return response.result.value;
         };
         const originalWorkspace = compareXY || compareWave || variant === 'main' || variant.startsWith('workspace-');
-        const route = originalWorkspace ? '/' + (variant !== 'main' ? '?engine=v2' : '') : '/v2/index.html?bench' +
+        const route = originalWorkspace ? '/' + (variant !== 'main' ? '?engine=v2' : '?engine=legacy') : '/v2/index.html?bench' +
             (variant === 'v2-full' ? '&fullWavelet' : '') + (variant === 'v2-previous' ? '&singleBandWorker' : '');
         const flags = variant === 'wave-reference' ? '&wave-reference' : variant === 'workspace-gpu' ? '&heatmap=webgpu' :
             variant.startsWith('xy-') || variant === 'workspace-trajectory-cpu' ? '&trajectory=cpu' : '';

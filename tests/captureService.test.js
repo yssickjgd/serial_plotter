@@ -424,6 +424,42 @@ test('character counting catches arrivals during the historical scan exactly onc
     assert.deepEqual([counts.total, counts.failed], [3, 0]);
 });
 
+test('bound text counts route small history and live stream boundaries to backend without committing after clear', async t => {
+    const { createHistoryTaskProcessor } = require('../historyWorkers');
+    const { TextCharacterCounter } = require('../textCodec');
+    const s = service({ workerOptions: { hardwareConcurrency: 1 } });
+    t.after(() => s.dispose());
+    const calls = [];
+    let hold, started;
+    s.workerPool.backend = { session: 'text-session', state: 'bound', supportsAnalysis: task => task.kind === 'text-count',
+        async runAnalysis(task) {
+            calls.push(task);
+            if (hold) await new Promise(resolve => { started = resolve; });
+            const work = createHistoryTaskProcessor(task, { TextCharacterCounter });
+            while (!work.step(Infinity)) {}
+            return work.result();
+        } };
+    s.receive(Uint8Array.of(0xe4));
+    const counts = s.getTextStats(s.baseSource, 'utf-8');
+    s.receive(Uint8Array.of(0xb8, 0xad, 65)); s.endStream();
+    await counts.ready;
+    assert.ok(calls.some(task => task.bytes.length === 1 && task.bytes[0] === 0xe4));
+    assert.deepEqual([counts.total, counts.failed], [2, 0]);
+    s.receive(Uint8Array.of(0xe4)); s.pause(true); s.pause(false);
+    s.receive(Uint8Array.of(0xb8, 0xad)); s.endStream();
+    await counts.liveCounter.advance(true);
+    assert.deepEqual([counts.total, counts.failed], [5, 3]);
+    hold = true;
+    s.receive(Uint8Array.of(66));
+    const pending = counts.liveCounter.advance(true);
+    assert.equal(typeof started, 'function');
+    s.clear();
+    started();
+    await pending;
+    assert.equal(s.textStats.size, 0);
+    assert.deepEqual([counts.total, counts.failed], [5, 3]);
+});
+
 test('large numeric raw and text replays use one worker budget and preserve results', async t => {
     const { Worker } = require('node:worker_threads');
     const workerOptions = { hardwareConcurrency: 4, workerFactory: source => {
@@ -527,4 +563,46 @@ test('numeric catchup retains malformed-frame errors and the stream-ending tail'
     assert.equal(s.numericSource.parser.failCount, 1);
     assert.ok(s.numericSource.errors.some(error => error.type === 'footer'));
     assert.deepEqual(s.numericSource.errors.flatMap(error => [...error.bytes]), [0xab, 2, 0]);
+});
+
+test('bound capture repairs stale projections in archive order before its pause boundary', async t => {
+    const { createRawReplay } = require('../backend/raw_kernel.cjs');
+    const rawKernel = createRawReplay();
+    let unblock;
+    const gate = new Promise(resolve => { unblock = resolve; });
+    const batches = [];
+    const backend = { session: 'bound', async runAnalysis(task) {
+        if (task.kind.startsWith('raw-replay')) return rawKernel.run(task);
+        assert.equal(task.kind, 'array-frame-replay');
+        batches.push(task.parts.flatMap(({ bytes }) => [...bytes]));
+        await gate;
+        return task.parts.map(({ bytes, first }) => {
+            const data = new Uint8Array(bytes.length * 12), rows = new DataView(data.buffer);
+            for (let i = 0; i < bytes.length; i++) {
+                rows.setInt32(i * 12, i, true);
+                rows.setInt32(i * 12 + 4, 1, true);
+            }
+            return { sequence: first, rows: data, values: Float64Array.from(bytes),
+                base: 0, consumed: bytes.length, failures: 0, timeout: false };
+        });
+    } };
+    const s = service();
+    t.after(() => { unblock(); s.dispose(); });
+    s.setBackendProjection(backend);
+    let localCalls = 0;
+    s.numericSource.parser.processBuffer = () => { localCalls++; };
+    for (const [offset, value] of [21, 22, 23].entries())
+        s.receive(Uint8Array.of(value), { backendCapture: true, transportSequence: 50 + offset, arrival: offset / 10, timestamp: 100 + offset });
+    s.pause(true, { timestamp: 105, arrival: 5 });
+    s.receive(Uint8Array.of(255), { backendCapture: true, transportSequence: 53 });
+    const drained = s.waitForBackendProjections();
+    assert.deepEqual(s.numericSource.frames.channelSlice(0), []);
+    unblock();
+    await drained;
+    assert.deepEqual(batches, [[21], [22, 23]]);
+    assert.deepEqual(s.numericSource.frames.channelSlice(0), [21, 22, 23]);
+    assert.deepEqual(bytes(s.baseSource), [[21, 22, 23]]);
+    assert.equal(s.baseSource.frames.streamEndedAt(0), true);
+    assert.equal(localCalls, 0);
+    assert.equal(s.history.byteLength, 3);
 });

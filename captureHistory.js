@@ -4,6 +4,8 @@ const historyDependencies = typeof module !== 'undefined'
     : globalThis.SerialPlotter;
 const captureHistoryStates = new WeakMap();
 const captureHistoryErrorCallbacks = new WeakSet();
+let rawHistorySequence = 0;
+const rawReplayBatchBytes = 65536;
 
 class CaptureHistory {
     constructor({ maxBytes = Infinity } = {}) {
@@ -149,11 +151,25 @@ class CaptureHistory {
 }
 
 /** Replay bounded slices; stopByte can freeze a snapshot while reception continues. */
-async function replayCaptureHistory(history, format, capacity, {
+async function replayCaptureHistory(history, format, capacity, options = {}) {
+    const { frameRaw } = options;
+    if (!frameRaw || (format.captureMode || 'number') === 'number')
+        return replayCaptureSlices(history, format, capacity, options);
+    const stream = `raw-history-${++rawHistorySequence}`;
+    const rawRemote = { request: async task => frameRaw({ ...task, stream }), started: false };
+    try {
+        return await replayCaptureSlices(history, format, capacity, { ...options, rawRemote });
+    } finally {
+        if (rawRemote.started) await rawRemote.request({ kind: 'raw-replay-close' }).catch(() => {});
+    }
+}
+
+async function replayCaptureSlices(history, format, capacity, {
     onProgress = () => {}, onBytes = () => {}, onBoundary = () => {}, onGap = () => {}, onStorage = () => {}, isCancelled = () => false,
     yieldControl = () => new Promise(resolve => globalThis.setTimeout(resolve, 0)),
     maxSliceBytes = 16384, flushPending = true, resumeTimers = false, previousResult = null,
     stopByte = Infinity, startByte = history.startByte, preserveCallbacks = false, decodeBatch = null, assembleRawBatch = null,
+    frameArray = null, rawRemote = null,
     maxDecodeFrames = 2048, maxDecodeBytes = 131072, maxPendingDecodes = 1
 } = {}) {
     if (!(history instanceof CaptureHistory)) throw new TypeError('Expected a CaptureHistory');
@@ -218,7 +234,7 @@ async function replayCaptureHistory(history, format, capacity, {
         captureHistoryErrorCallbacks.add(recordError);
     }
     const batchedDecode = numeric && !!decodeBatch && !previousResult && !preserveCallbacks;
-    const batchedRaw = format.captureMode === 'hex' && !format.arrayFraming && !format.protocolFraming &&
+    const batchedRaw = !rawRemote && format.captureMode === 'hex' && !format.arrayFraming && !format.protocolFraming &&
         !!assembleRawBatch && !previousResult && !preserveCallbacks;
     const batchedFrames = batchedDecode || batchedRaw;
     let decodeRecords = [], decodeBytes = 0, pendingDecodes = [];
@@ -291,6 +307,69 @@ async function replayCaptureHistory(history, format, capacity, {
     let index = state.head;
     let batchBytes = 0, batchStarted = performance.now();
     let lastBoundaryByte = previousResult?.lastBoundaryByte ?? -Infinity;
+    let arrayParts = [], lastArrayArrival = previousResult?.lastArrayArrival;
+    const backendArray = numeric && frameArray;
+    const arrayFormat = backendArray && { header: [...parser.headerBytes], footer: [...parser.footerBytes],
+        channels: wireChannels, type: parser.dataType, littleEndian: parser.littleEndian,
+        checksum: parser.enableChecksum, idleTimeoutMs: format.idleTimeoutMs ?? 0 };
+    const consumeArray = async () => {
+        if (!arrayParts.length) return;
+        const parts = arrayParts;
+        arrayParts = [];
+        const result = await frameArray({ kind: 'array-frame-replay', format: arrayFormat,
+            pending: parser.buffer.subarray(parser.readOffset, parser.writeOffset), arrival: lastArrayArrival,
+            parts: parts.map(({ bytes, metadata }) => ({ bytes, first: metadata.byteOffset, arrival: metadata.arrival })) });
+        if (isCancelled() || state.generation !== generation) return;
+        if (result.length !== parts.length) throw new Error('后端历史分帧返回数量无效');
+        for (let i = 0; i < result.length; i++) {
+            const { bytes, metadata } = parts[i], packet = result[i], rows = packet.rows;
+            if (packet.sequence !== metadata.byteOffset || rows.byteLength % 12)
+                throw new Error('后端历史分帧返回位置无效');
+            const projection = { ...packet, rows: new DataView(rows.buffer, rows.byteOffset, rows.byteLength) };
+            if (!parser.acceptBackendData(bytes, metadata, projection, packet.sequence))
+                throw new Error('后端历史分帧结果无法与保留字节对应');
+        }
+        lastArrayArrival = parts.at(-1).metadata.arrival;
+    };
+    const markRawStreamEnded = byteOffset => {
+        const last = frames.length - 1;
+        if (!numeric && last >= 0 && frames.rawByteOffsetAt(last) + frames.rawBytesAt(last).length <= byteOffset)
+            frames.markStreamEnded(last);
+    };
+    let rawActions = [], rawBytes = 0;
+    if (rawRemote) {
+        rawRemote.started = true;
+        await rawRemote.request({ kind: 'raw-replay-open', state: previousResult?.parser.replayState(), format: {
+            boundary: parser.boundary, idleGapSeconds: parser.idleGapSeconds, encoding: parser.encoding,
+            maxFrameBytes: parser.maxFrameBytes, arrayFraming: parser.arrayFraming,
+            protocolFraming: parser.protocolScanner?.protocol.schema
+        } });
+    }
+    const consumeRaw = async (snapshot = false) => {
+        if (!rawActions.length && !snapshot) return;
+        const actions = rawActions;
+        rawActions = []; rawBytes = 0;
+        const result = await rawRemote.request({ kind: 'raw-replay-batch', actions, snapshot });
+        if (isCancelled() || state.generation !== generation) return;
+        let started = performance.now();
+        for (const record of result.records) {
+            if (record.boundary !== undefined) {
+                markRawStreamEnded(record.boundary);
+                if (record.checkpoint) onBoundary(record.checkpoint);
+            } else {
+                const { bytes, metadata } = record;
+                if (metadata.byteOffset >= state.startByte && parser.onFrameParsed)
+                    parser._notify(parser.onFrameParsed, bytes, RawFrameParser.formatTime(metadata.timestamp),
+                        metadata.timestamp, metadata);
+            }
+            if (performance.now() - started >= 8) {
+                await yieldControl(); started = performance.now();
+                if (isCancelled() || state.generation !== generation) return;
+            }
+        }
+        parser.frameCount = result.frameCount;
+        if (snapshot) parser.restoreReplayState(result.state);
+    };
     const nextBoundary = () => {
         let low = state.boundaryHead, high = state.boundaries.length;
         while (low < high) {
@@ -300,17 +379,20 @@ async function replayCaptureHistory(history, format, capacity, {
         }
         return state.boundaries[low];
     };
-    const flushStream = (byteOffset, stamp = {}) => {
+    const flushStream = (byteOffset, stamp = {}, checkpoint = false) => {
+        if (rawRemote) {
+            rawActions.push({ boundary: byteOffset, ...(checkpoint && { checkpoint: { ...stamp } }) });
+            return;
+        }
         parser.idleTimeout?.expireAt(stamp.arrival);
         parser.flushPending();
+        lastArrayArrival = undefined;
         const pendingFrame = batchedRaw && (decodeRecords.at(-1) || pendingDecodes.at(-1)?.records.at(-1));
         if (pendingFrame && pendingFrame.metadata.endByte <= byteOffset) {
             pendingFrame.metadata.streamEnded = true;
             return;
         }
-        const last = frames.length - 1;
-        if (!numeric && last >= 0 && frames.rawByteOffsetAt(last) + frames.rawBytesAt(last).length <= byteOffset)
-            frames.markStreamEnded(last);
+        markRawStreamEnded(byteOffset);
     };
     while (true) {
         if (isCancelled() || state.generation !== generation ||
@@ -318,6 +400,8 @@ async function replayCaptureHistory(history, format, capacity, {
         // Pruning is permitted while replay yields; seek from the retained archive when needed.
         if (cursor < state.startByte) {
             cursor = state.startByte;
+            arrayParts = []; lastArrayArrival = undefined;
+            rawActions = rawRemote ? [{ reset: true }] : []; rawBytes = 0;
             parser.reset(); parser.frameCount = 0; parser.failCount = 0;
             frames.clear(); errors.length = 0; errorHead = 0; errorBytes = 0;
             decodeRecords = []; decodeBytes = 0; pendingDecodes = [];
@@ -327,8 +411,9 @@ async function replayCaptureHistory(history, format, capacity, {
         }
         let checkpoint = nextBoundary();
         while (checkpoint && checkpoint.byteOffset <= cursor) {
-            flushStream(checkpoint.byteOffset, checkpoint);
-            onBoundary({ ...checkpoint });
+            if (backendArray) await consumeArray();
+            flushStream(checkpoint.byteOffset, checkpoint, true);
+            if (!rawRemote) onBoundary({ ...checkpoint });
             lastBoundaryByte = checkpoint.byteOffset;
             checkpoint = nextBoundary();
         }
@@ -340,13 +425,16 @@ async function replayCaptureHistory(history, format, capacity, {
         const chunk = state.chunks[index];
         if (!chunk) break;
         const length = Math.min(maxSliceBytes - batchBytes, chunk.endByte - cursor, targetEnd() - cursor,
+            rawRemote ? rawReplayBatchBytes - rawBytes : Infinity,
             checkpoint ? checkpoint.byteOffset - cursor : Infinity);
         const bytes = chunk.bytes.subarray(cursor - chunk.startByte, cursor - chunk.startByte + length);
         const metadata = { timestamp: chunk.timestamp, arrival: chunk.arrival, order: chunk.order,
             streamStartByte: chunk.streamStartByte,
             byteOffset: cursor, sourceStartByte: chunk.sourceStartByte, sourceEndByte: chunk.sourceEndByte };
         onBytes(bytes.slice(), metadata);
-        parser.appendData(bytes, metadata);
+        if (backendArray) arrayParts.push({ bytes, metadata });
+        else if (rawRemote) { rawActions.push({ bytes, metadata }); rawBytes += length; }
+        else parser.appendData(bytes, metadata);
         cursor += length; processedBytes += length;
         batchBytes += length;
         if (cursor === chunk.endByte) index++;
@@ -354,8 +442,11 @@ async function replayCaptureHistory(history, format, capacity, {
             !await consumeDecoded(maxPendingDecodes - 1)) { cancelled = true; break; }
         const atTarget = cursor === targetEnd();
         const timeBudgetReached = performance.now() - batchStarted >= 8;
-        if (batchBytes >= maxSliceBytes || timeBudgetReached || atTarget) {
-            progress();
+        const rawBatchReady = rawBytes >= rawReplayBatchBytes || rawActions.length >= 512;
+        if (batchBytes >= maxSliceBytes || arrayParts.length >= 1024 || timeBudgetReached || atTarget || rawBatchReady) {
+            if (backendArray) await consumeArray();
+            if (rawRemote && (rawBatchReady || atTarget)) await consumeRaw();
+            if (!rawActions.length) progress();
             // Fill independent worker jobs until the time budget, keeping each input slice small.
             // Live catchup hands off in this turn rather than admitting another tail at the end.
             if (!(preserveCallbacks && atTarget) && (!batchedFrames || timeBudgetReached || atTarget)) {
@@ -365,6 +456,7 @@ async function replayCaptureHistory(history, format, capacity, {
             batchBytes = 0;
         }
     }
+    if (backendArray && !cancelled) await consumeArray();
     if (batchedFrames && !cancelled) {
         dispatchDecode();
         if (!await consumeDecoded(0)) cancelled = true;
@@ -391,18 +483,22 @@ async function replayCaptureHistory(history, format, capacity, {
     if (!cancelled) {
         let checkpoint = nextBoundary();
         while (checkpoint && checkpoint.byteOffset <= cursor) {
-            flushStream(checkpoint.byteOffset, checkpoint);
-            onBoundary({ ...checkpoint });
+            flushStream(checkpoint.byteOffset, checkpoint, true);
+            if (!rawRemote) onBoundary({ ...checkpoint });
             lastBoundaryByte = checkpoint.byteOffset;
             checkpoint = nextBoundary();
         }
     }
-    if (!cancelled && resumeTimers) parser.resumeTimers();
     const revision = state.revision;
+    if (rawRemote && !cancelled) {
+        await consumeRaw(true);
+        cancelled = isCancelled() || state.generation !== generation;
+    }
+    if (!cancelled && resumeTimers) parser.resumeTimers();
     progress();
     return { frames, parser, errors: errors.slice(errorHead), frameCount: parser.frameCount,
         failCount: parser.failCount, pendingBytes: numeric ? parser.writeOffset - parser.readOffset : parser.length,
-        processedBytes, endByte: cursor, cancelled, revision, generation, lastBoundaryByte };
+        processedBytes, endByte: cursor, cancelled, revision, generation, lastBoundaryByte, lastArrayArrival };
 }
 
 if (typeof module !== 'undefined') module.exports = { CaptureHistory, replayCaptureHistory };

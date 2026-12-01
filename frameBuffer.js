@@ -196,7 +196,7 @@ class FrameBuffer {
 
     appendRaw(bytes, time = '', order = 0, timestamp = NaN,
         { incomplete = false, byteOffset, endByte, streamEnded = false, streamStartByte = 0,
-            segmented = false, endReason, kind = 'rx' } = {}) {
+            segmented = false, endReason, kind = 'rx', protocolSuccess } = {}) {
         this.setRawMode(true);
         if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
         this.retainedByteLength += bytes.length - (this.length === this.capacity ? this.rawBytesAt(0).length : 0);
@@ -229,6 +229,10 @@ class FrameBuffer {
         chunk.kinds[offset] = kind;
         chunk.streamEnded[offset] = streamEnded === true ? 1 : 0;
         chunk.streamStartBytes[offset] = streamStartByte;
+        if (protocolSuccess !== undefined || chunk.protocolSuccess) {
+            chunk.protocolSuccess ??= new Uint8Array(this.chunkSize);
+            chunk.protocolSuccess[offset] = protocolSuccess === undefined ? 0 : protocolSuccess ? 1 : 2;
+        }
         chunk.byteOffsets[offset] = byteOffset ?? this.rawBytesWritten;
         this.rawBytesWritten = endByte ?? chunk.byteOffsets[offset] + bytes.length;
         this.appendedFrames++;
@@ -342,7 +346,8 @@ class FrameBuffer {
             timestamp: chunk.timestamps[offset], kind: chunk.kinds[offset], incomplete: chunk.incomplete[offset] === 1,
             segmented: chunk.segmented[offset] === 1, endReason: chunk.endReasons[offset],
             byteOffset: chunk.byteOffsets[offset], endByte: chunk.byteOffsets[offset] + chunk.rawRecords[offset].length,
-            streamEnded: chunk.streamEnded[offset] === 1, streamStartByte: chunk.streamStartBytes[offset]
+            streamEnded: chunk.streamEnded[offset] === 1, streamStartByte: chunk.streamStartBytes[offset],
+            ...(chunk.protocolSuccess?.[offset] && { protocolSuccess: chunk.protocolSuccess[offset] === 1 })
         };
         const byteStart = offset * chunk.stride;
         return {
@@ -372,6 +377,13 @@ class FrameBuffer {
         if (index < 0 || index >= this.length) return NaN;
         const slot = (this.head + index) % this.storageCapacity;
         return this.frames[Math.floor(slot / this.chunkSize)].orders[slot % this.chunkSize];
+    }
+
+    protocolSuccessAt(index) {
+        if (!this.rawMode || index < 0 || index >= this.length) return undefined;
+        const slot = (this.head + index) % this.storageCapacity;
+        const status = this.frames[Math.floor(slot / this.chunkSize)].protocolSuccess?.[slot % this.chunkSize];
+        return status ? status === 1 : undefined;
     }
 
     indexAtOrAfterOrder(order) {

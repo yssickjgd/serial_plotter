@@ -1,6 +1,7 @@
 /** Shared numeric read view. Extra columns never duplicate original bytes or samples. */
 const computedChannelApi = typeof module !== 'undefined' ? require('./channelOperations') : globalThis.SerialPlotter;
 const COMPUTED_CHUNK_SIZE = 4096;
+let computedBackendSequence = 0;
 
 class ComputedFrames {
     constructor(raw, definitions = [], options = {}) {
@@ -17,6 +18,7 @@ class ComputedFrames {
             this.yieldTimers.set(id, resolve);
         }));
         this.onProgress = options.onProgress ?? (() => {}); this.onChange = options.onChange ?? (() => {});
+        this.backend = options.backend;
         this._values = raw.values;
         return new Proxy(this, {
             get: (target, key) => {
@@ -74,6 +76,7 @@ class ComputedFrames {
     getValue(channel, index) {
         if (index < 0 || index >= this.raw.length || channel < 0 || channel >= this.channelCount) return NaN;
         if (channel < this.raw.channelCount) return this.raw.getValue(channel, index);
+        if (this.backendState && this.serial - this.length + index >= this.backendState.visibleNext) return NaN;
         const slot = this._slot(index);
         return this.columns.get(channel + 1)?.[Math.floor(slot / this.chunkSize)]?.[slot % this.chunkSize] ?? NaN;
     }
@@ -81,11 +84,12 @@ class ComputedFrames {
         if (channel < this.raw.channelCount) return this.raw.copyChannel(channel, start, end);
         const first = Math.max(0, Math.min(this.length, Math.floor(start)));
         const last = Math.max(first, Math.min(this.length, Math.floor(end)));
-        const result = new Float64Array(last - first);
+        const result = new Float64Array(last - first).fill(NaN);
+        const ready = this.backendState ? Math.min(last, this.backendState.visibleNext - (this.serial - this.length)) : last;
         const chunks = this.columns.get(channel + 1);
-        for (let offset = 0; offset < result.length;) {
+        for (let offset = 0; offset < ready - first;) {
             const slot = this._slot(first + offset), within = slot % this.chunkSize;
-            const count = Math.min(result.length - offset, this.chunkSize - within, this.raw.storageCapacity - slot);
+            const count = Math.min(ready - first - offset, this.chunkSize - within, this.raw.storageCapacity - slot);
             const chunk = chunks?.[Math.floor(slot / this.chunkSize)];
             if (chunk) result.set(chunk.subarray(within, within + count), offset);
             else result.fill(NaN, offset, offset + count);
@@ -95,7 +99,9 @@ class ComputedFrames {
     }
     forEachFinitePair(xChannel, yChannel, start, end, emit) {
         const chunks = channel => channel < this.rawChannelCount ? this.raw.values[channel] : this.columns.get(channel + 1);
-        this.raw.forEachFinitePairInColumns(chunks(xChannel), chunks(yChannel), start, end, emit);
+        const ready = this.backendState && Math.max(xChannel, yChannel) >= this.rawChannelCount
+            ? Math.min(end, this.backendState.visibleNext - (this.serial - this.length)) : end;
+        if (ready > start) this.raw.forEachFinitePairInColumns(chunks(xChannel), chunks(yChannel), start, ready, emit);
     }
     channelSlice(channel, start = 0, end = this.length) {
         const values = [];
@@ -103,8 +109,173 @@ class ComputedFrames {
         return values;
     }
     isSignal(channel) { return channel < (this.rawSignalCount ?? this.raw.channelCount) || this.engine.entries.get(channel + 1)?.definition.type === 'formula'; }
+    formulaBackend() {
+        const backend = this.backend?.();
+        return backend?.session && backend.supportsAnalysis({ kind: 'workspace-sync' }) ? backend : null;
+    }
+    getBackendState(backend) {
+        if (this.backendState?.session === backend.session) return this.backendState;
+        return this.backendState = { key: 'computed-' + ++computedBackendSequence, session: backend.session,
+            revision: 0, next: this.serial - this.length, visibleNext: this.serial, backend };
+    }
+    scheduleBackendFormulas(backend) {
+        const state = this.getBackendState(backend);
+        if (backend.state !== 'bound' || state.timer || state.pending || this.backendEdit) return;
+        state.timer = setTimeout(() => {
+            state.timer = null;
+            void this.flushBackendFormulas().catch(error => {
+                if (state.backend.state === 'bound') this.onBackendError?.(error);
+            });
+        }, 0);
+    }
+    flushBackendFormulas(through = this.serial) {
+        const backend = this.formulaBackend();
+        if (backend?.state !== 'bound') return Promise.resolve();
+        const state = this.getBackendState(backend);
+        if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+        if (state.pending) return state.pending.then(() =>
+            this.backendState === state && state.next < through ? this.flushBackendFormulas(through) : undefined);
+        const done = this._drainBackendFormulas(state, through);
+        state.pending = done.finally(() => {
+            state.pending = null;
+            if (this.backendState === state && state.next < this.serial && !this.backendEdit && !state.failed)
+                this.scheduleBackendFormulas(backend);
+        });
+        return state.pending;
+    }
+    async _drainBackendFormulas(state, through) {
+        state.failed = false;
+        let reset = false;
+        while (this.backendState === state && (state.next < through || !state.initialized)) {
+            const floor = this.serial - this.length, first = Math.max(floor, state.next);
+            const size = Math.max(1, Math.floor(131072 / Math.max(1, this.rawChannelCount, this.definitions.length)));
+            const end = Math.min(through, first + size);
+            const columns = Array.from({ length: this.rawChannelCount }, (_, channel) =>
+                this.raw.copyChannel(channel, first - floor, end - floor));
+            let result;
+            try { result = await state.backend.runAnalysis(this._backendTask(state, 'computed', first, { columns })); }
+            catch (error) {
+                if (error.code === 'backend-kernel-reset' && !reset) {
+                    reset = true;
+                    state.next = this.serial - this.length;
+                    state.revision++;
+                    state.initialized = false;
+                    continue;
+                }
+                state.failed = true;
+                throw error;
+            }
+            if (this.backendState !== state || state.session !== state.backend.session) return;
+            this._applyBackendColumns(result);
+            state.next = result.through;
+            state.initialized = true;
+        }
+    }
+    _backendTask(state, operation, first, fields = {}) {
+        return { kind: 'workspace-sync', operation, key: state.key, revision: state.revision, first,
+            capacity: this.capacity, keepFrom: this.serial - this.length, rawChannels: this.rawChannelCount,
+            names: this.channelNames, definitions: this.definitions, knownState: state.initialized, ...fields };
+    }
+    _writeBackendColumns(result, columns) {
+        const floor = this.serial - this.length;
+        for (const [number, values] of result.columns) {
+            for (let i = Math.max(0, floor - result.first); i < values.length && result.first + i < this.serial; i++)
+                this._write(columns, number, this._slot(result.first + i - floor), values[i]);
+        }
+    }
+    _applyBackendColumns(result) {
+        this._writeBackendColumns(result, this.columns);
+        this._announceBackendColumns(result.through);
+    }
+    _announceBackendColumns(through) {
+        const state = this.backendState;
+        state.visibleNext = Math.max(state.visibleNext, through);
+        this._values = [...this.raw.values, this.columns]; this.revision++;
+        this.onChange();
+    }
+    _forgetBackendFormulas() {
+        const state = this.backendState;
+        if (!state) return;
+        this.backendState = null;
+        if (state.timer) clearTimeout(state.timer);
+        if (state.session === state.backend.session && state.backend.state === 'bound')
+            void Promise.resolve(state.pending).catch(() => {}).then(() =>
+                state.backend.runAnalysis(this._backendTask(state, 'computed-dispose', state.next))).catch(() => {});
+    }
+    _resumeLocalFormulas() {
+        if (!this.backendState) return;
+        this._forgetBackendFormulas();
+        if (!this.definitions.some(definition => definition.type === 'formula')) return;
+        this.engine = new computedChannelApi.ChannelOperations(this.rawChannelCount, this.definitions,
+            { names: this.channelNames, symbolVersion: 2 });
+        const values = new Float64Array(this.rawChannelCount);
+        for (let row = 0; row < this.length; row++) {
+            for (let channel = 0; channel < values.length; channel++) values[channel] = this.raw.getValue(channel, row);
+            this.engine.push(values);
+        }
+    }
+    _updateBackendDefinitions(backend, next, options) {
+        if (backend.state !== 'bound') throw new Error('Python 后端未在线，无法修改来源运算通道');
+        const state = this.getBackendState(backend), through = this.serial;
+        const generation = ++this.generation;
+        this._cancelYields();
+        this.rebuilding = Boolean(options.rebuild && this.length);
+        this.progress = this.rebuilding ? { processedBytes: 0, totalBytes: this.length } : null;
+        this.onProgress();
+        const edit = (this.backendEdit ?? Promise.resolve()).catch(() => {}).then(async () => {
+            await this.flushBackendFormulas(through);
+            if (this.backendState !== state || generation !== this.generation) return;
+            let result = await backend.runAnalysis(this._backendTask(state, 'computed-definitions', state.next, {
+                nextDefinitions: next.definitions, nextRawChannels: options.rawChannelCount,
+                options: { rebuild: options.rebuild, reapply: options.reapply, all: options.all,
+                    numberMap: options.numberMap && [...options.numberMap], symbolVersion: options.symbolVersion }
+            }));
+            const columns = new Map();
+            let storage = this.storageRevision;
+            for (;;) {
+                if (this.backendState !== state || generation !== this.generation) return;
+                if (storage !== this.storageRevision) {
+                    storage = this.storageRevision;
+                    columns.clear();
+                    result = await backend.runAnalysis(this._backendTask(state, 'computed-read', this.serial - this.length));
+                    continue;
+                }
+                this._writeBackendColumns(result, columns);
+                if (result.through >= result.next) break;
+                result = await backend.runAnalysis(this._backendTask(state, 'computed-read', result.through));
+            }
+            this.raw.setChannelCount(options.rawChannelCount, { preserve: true });
+            this.chunkSize = this.raw.chunkSize ?? COMPUTED_CHUNK_SIZE;
+            this.engine = next;
+            this.definitions = next.definitions;
+            this.columns = columns;
+            this.rebuilding = false;
+            this.progress = null;
+            this._announceBackendColumns(result.through);
+            this.onProgress();
+        });
+        const pending = edit.finally(() => {
+            if (this.backendEdit !== pending) return;
+            this.backendEdit = null;
+            if (generation === this.generation && this.rebuilding) {
+                this.rebuilding = false; this.progress = null; this.onProgress();
+            }
+            if (this.backendState === state && state.next < this.serial) this.scheduleBackendFormulas(backend);
+        });
+        this.backendEdit = pending;
+        return pending;
+    }
     appendAudio(channels, timestamp, stepMs, order) {
         const count = channels[0].length;
+        const backend = this.formulaBackend();
+        if (backend && this.definitions.some(definition => definition.type === 'formula')) {
+            this.getBackendState(backend);
+            this.raw.appendAudio(channels, timestamp, stepMs, order);
+            this.serial += count;
+            this.scheduleBackendFormulas(backend);
+            return;
+        }
+        if (!backend) this._resumeLocalFormulas();
         if (!this.definitions.some(definition => definition.type === 'formula')) {
             this.raw.appendAudio(channels, timestamp, stepMs, order);
             this.serial += count;
@@ -117,8 +288,12 @@ class ComputedFrames {
         }
     }
     append(samples, ...metadata) {
+        const backend = this.formulaBackend();
+        if (!backend) this._resumeLocalFormulas();
+        if (backend && this.definitions.some(definition => definition.type === 'formula')) this.getBackendState(backend);
         this.raw.append(samples, ...metadata); this.serial++;
         if (!this.definitions.some(definition => definition.type === 'formula')) return;
+        if (backend) { this.scheduleBackendFormulas(backend); return; }
         const values = this.engine.push(samples), slot = this._slot(this.length - 1);
         for (const definition of this.definitions) if (definition.type === 'formula')
             this._write(this.columns, definition.number, slot, values[definition.number - 1]);
@@ -148,6 +323,10 @@ class ComputedFrames {
         rawChannelCount = this.raw.channelCount, symbolVersion = 2, preparedEngine = null } = {}) {
         this.chunkSize = this.raw.chunkSize ?? COMPUTED_CHUNK_SIZE;
         const next = preparedEngine ?? new computedChannelApi.ChannelOperations(rawChannelCount, definitions, { names: this.channelNames, symbolVersion });
+        const backend = this.formulaBackend();
+        if (backend && (next.definitions.some(value => value.type === 'formula') || this.definitions.some(value => value.type === 'formula')))
+            return this._updateBackendDefinitions(backend, next, { rebuild, all, reapply, numberMap, rawChannelCount, symbolVersion });
+        if (!backend) this._resumeLocalFormulas();
         definitions = next.definitions;
         this.raw.setChannelCount(rawChannelCount, { preserve: true });
         if (numberMap) {
@@ -250,6 +429,7 @@ class ComputedFrames {
         this.onProgress();
     }
     clear() {
+        this._forgetBackendFormulas();
         this._cancelYields();
         this.generation++; this.rebuilding = false; this.progress = null; this.raw.clear(); this.columns.clear();
         this.replayColumns = null;
@@ -263,6 +443,7 @@ class ComputedFrames {
         this.raw.setChannelCount(count); this.clear();
     }
     resetFormat(count, definitions, { symbolVersion } = {}) {
+        this._forgetBackendFormulas();
         const engine = new computedChannelApi.ChannelOperations(count, definitions, { names: this.channelNames, symbolVersion });
         this.generation++; this._cancelYields(); this.raw.clear(); this.raw.setChannelCount(count);
         this.chunkSize = this.raw.chunkSize ?? COMPUTED_CHUNK_SIZE;
@@ -272,6 +453,7 @@ class ComputedFrames {
         this.rebuilding = false; this.progress = null; this.revision++; this._values = [...this.raw.values, this.columns];
     }
     replaceFrom(other) {
+        this._forgetBackendFormulas();
         this.generation++; this._cancelYields(); this.raw.replaceFrom(other.raw ?? other); this.serial = this.length; this.columns.clear();
         this.chunkSize = this.raw.chunkSize ?? COMPUTED_CHUNK_SIZE;
         this.replayColumns = null;
@@ -281,6 +463,7 @@ class ComputedFrames {
         return this.updateDefinitions(this.definitions, { rebuild: true, all: true });
     }
     dispose() {
+        this._forgetBackendFormulas();
         this.generation++; this._cancelYields(); this.rebuilding = false; this.columns.clear();
         this.replayColumns = null; this.replayEngine = null; this.raw.clear(); this._values = this.raw.values;
     }

@@ -199,9 +199,11 @@ class WidgetController {
             if (event.button === 0 && !event.ctrlKey && !event.metaKey) canvas.focus({ preventScroll: true });
         }, widget.cleanups ??= []);
         if (type === 'wave') {
-            widget.responseFrames = new SerialPlotter.SystemResponseFrames();
+            widget.responseFrames = new SerialPlotter.SystemResponseFrames({ backend: this.service.workerPool.backend,
+                onChange: () => widget.view?._markViewDirty() });
             widget.view = new SerialPlotter.Plotter(refs['waveform-canvas'], source.frames, {
-                viewOnly: true, fftWorkerPool: this.service.workerPool.available ? this.service.workerPool : null,
+                viewOnly: true, fftWorkerPool: this.service.workerPool.available || this.service.workerPool.backend
+                    ? this.service.workerPool : null,
                 elements: {
                 scrollWrap: refs['plot-scrollbar-wrap'], scrollThumb: refs['plot-scrollbar-thumb'],
                 yScrollWrap: refs['plot-y-scrollbar-wrap'], yScrollThumb: refs['plot-y-scrollbar-thumb'],
@@ -259,7 +261,8 @@ class WidgetController {
                 const fixed = timing?.mode === 'fixed';
                 const rate = fixed ? timing.sampleRate : estimate;
                 return { rate, time: ordinal != null && rate > 0 && (fixed || type === 'wavelet') ? ordinal / rate : elapsed };
-            }, type === 'wavelet' || type === 'xy' && this.service.workerPool.available ? this.service.workerPool : null,
+            }, ['wavelet', 'histogram'].includes(type) || type === 'xy' &&
+                (this.service.workerPool.available || this.service.workerPool.backend) ? this.service.workerPool : null,
             index => this.channelColor(index, this.globalsFor(widget.capture).channelColors), {
                 scrollWrap: refs['plot-scrollbar-wrap'], scrollThumb: refs['plot-scrollbar-thumb'],
                 yScrollWrap: refs['plot-y-scrollbar-wrap'], yScrollThumb: refs['plot-y-scrollbar-thumb']
@@ -401,7 +404,8 @@ class WidgetController {
             view.setFrames(widget.source.frames); view.setSettings(settings); view.setPaused(capture.paused); view.resize();
         } else {
             const mode = settings.captureMode === 'engine' ? widget.source.kind === 'protocol' ? 'protocol' : widget.source.kind === 'numeric' ? 'number' : 'hex' : settings.captureMode;
-            if (view.setProtocolDecoder) view.setProtocolDecoder(widget.source.decodeRecord ?? null, { deferRender: true });
+            if (view.setProtocolDecoder) view.setProtocolDecoder(widget.source.requestDecodeRecord ?? widget.source.decodeRecord ?? null,
+                { deferRender: true });
             if (view.setProtocolOptions) view.setProtocolOptions({ fieldPaths: settings.protocolFieldPaths,
                 mappings: capture.dataEngine?.config.mappings ?? [] });
             view.setMode(mode);
@@ -1067,10 +1071,25 @@ class WidgetController {
         const input = this.document.createElement('textarea'); input.rows = 4; input.value = (widget.settings.protocolFieldPaths ?? []).join('\n');
         input.setAttribute('aria-label', '显示结构化字段'); label.append(input);
         const hint = this.document.createElement('p'); hint.className = 'hint-text';
-        const paths = new Set();
-        for (let index = widget.source.frames.length - 1; index >= Math.max(0, widget.source.frames.length - 16) && paths.size < 80; index--)
-            for (const field of widget.source.decodeRecord(index)?.record.flatFields ?? []) { if (paths.size >= 80) break; paths.add(field.path); }
-        hint.textContent = paths.size ? `最近记录的字段：${[...paths].join('、')}` : '收到消息后可查看字段路径。未选择数值映射的字段仍可显示和导出。';
+        const source = widget.source, samples = [];
+        for (let index = source.frames.length - 1; index >= Math.max(0, source.frames.length - 16); index--)
+            samples.push((source.requestDecodeRecord ?? source.decodeRecord).call(source, index));
+        const describe = records => {
+            const paths = new Set();
+            for (const record of records) for (const field of record?.record?.flatFields ?? []) {
+                if (paths.size >= 80) break;
+                paths.add(field.path);
+            }
+            hint.textContent = paths.size ? `最近记录的字段：${[...paths].join('、')}` :
+                '收到消息后可查看字段路径。未选择数值映射的字段仍可显示和导出。';
+        };
+        if (samples.some(sample => typeof sample?.then === 'function')) {
+            hint.textContent = '正在读取最近记录的字段…';
+            void Promise.allSettled(samples).then(results => {
+                if (this.active === widget && widget.source === source)
+                    describe(results.filter(result => result.status === 'fulfilled').map(result => result.value));
+            });
+        } else describe(samples);
         SerialPlotter.bindAutoApply(label, () => {
             const paths = input.value.split(/[\n,]/).map(value => value.trim()).filter(Boolean);
             const next = paths.length ? [...new Set(paths)] : null;

@@ -41,7 +41,8 @@ test('startup opens the local workspace page exactly once after listening', asyn
     assert.equal(await pending, server);
     assert.equal(spawn.mock.callCount(), 1);
     const [, args, options] = spawn.mock.calls[0].arguments;
-    assert.match(args.join(' '), /index\.html/);
+    assert.match(args.join(' '), /bridge\.html/);
+    assert.match(await readFile(resolve(__dirname, '..', 'bridge.html'), 'utf8'), /index\.html\?engine=legacy/);
     assert.equal(options.cwd, resolve(__dirname, '..'));
 });
 
@@ -68,6 +69,6 @@ test('missing desktop opener gives the manual path and keeps the Bridge running'
     server.emit('listening');
     await pending;
     opener.emit('error', new Error('no desktop opener'));
-    assert.match(warn.mock.calls[0].arguments.join(' '), /index\.html/);
+    assert.match(warn.mock.calls[0].arguments.join(' '), /bridge\.html/);
     assert.equal(server.stop.mock.callCount(), 0);
 });

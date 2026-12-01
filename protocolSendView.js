@@ -114,8 +114,9 @@
         return prepared;
     }
     class ProtocolSendSession {
-        constructor({ getProtocol = () => null, getProtocols = () => [] } = {}) {
+        constructor({ getProtocol = () => null, getProtocols = () => [], encodeTask = null } = {}) {
             this.getProtocol = getProtocol; this.getProtocols = getProtocols;
+            this.encodeTask = encodeTask;
             this.sequences = new Map(); this.pending = null;
         }
         getSequence(protocolId, initial = 0) { return this.sequences.get(protocolId) ?? initial; }
@@ -140,8 +141,18 @@
             const write = async () => {
                 if (!isCurrent()) return false;
                 const sequence = this.getSequence(prepared.protocolId, prepared.initialSequence) % prepared.sequenceModulus;
-                const bytes = Protocol.encode(prepared.compiled, prepared.messageId, prepared.fields,
-                    { sequence, layout: prepared.layout, onRuleResults: results => { prepared.ruleResults = results; } });
+                const task = this.encodeTask?.({ kind: 'protocol-encode', schema: prepared.schema,
+                    messageId: prepared.messageId, fields: prepared.fields, sequence, layout: prepared.layout });
+                let bytes;
+                if (task) {
+                    const result = await task;
+                    if (!isCurrent()) return false;
+                    bytes = result.bytes;
+                    prepared.ruleResults = result.ruleResults;
+                } else {
+                    bytes = Protocol.encode(prepared.compiled, prepared.messageId, prepared.fields,
+                        { sequence, layout: prepared.layout, onRuleResults: results => { prepared.ruleResults = results; } });
+                }
                 if (!await sendBytes(bytes, isCurrent)) return false;
                 this.sequences.set(prepared.protocolId, (sequence + 1) % prepared.sequenceModulus);
                 return true;

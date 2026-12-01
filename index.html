@@ -17,7 +17,11 @@
         <aside class="sidebar" id="sidebar">
             <div class="app-title">
                 <span class="status-dot disconnected" id="connection-indicator"></span>
-                <span>Scientific Plotter</span>
+                <span class="app-title-name">Scientific Plotter</span>
+                <div id="backend-session" class="backend-session" hidden>
+                    <button id="backend-session-action" class="btn btn-secondary" type="button">登录</button>
+                    <span id="backend-session-status" class="backend-session-status" role="status">Web 试用版</span>
+                </div>
                 <button id="sidebar-close-left" class="sidebar-close" type="button" aria-label="收起通用设置">收起</button>
             </div>
 
@@ -865,13 +869,7 @@
                                     </div>
                                 </div>
                                 <p id="serial-config-status" class="hint-text" role="status">正在检测 Bridge…</p>
-                                <div id="python-backend-controls" hidden>
-                                    <p id="python-backend-status" class="hint-text" role="status"></p>
-                                    <label for="python-access-code">Python 访问码</label>
-                                    <input id="python-access-code" type="password" autocomplete="off" maxlength="256" />
-                                    <button id="python-bind" class="btn btn-primary" type="button">绑定后端</button>
-                                    <button id="python-fallback" class="btn btn-secondary" type="button" hidden>切到浏览器</button>
-                                </div>
+                                <p id="python-backend-status" class="hint-text" role="status" hidden></p>
                                 <p id="serial-config-locked" class="hint-text" hidden>断开该来源后可修改模式和连接参数。</p>
                                 <div id="microphone-parameters" class="sidebar-stack" hidden>
                                     <div id="audio-kind-wrap" class="input-group" hidden>
@@ -1126,9 +1124,28 @@
             <button id="bridge-serial-connect" class="btn btn-primary" type="button" disabled>绑定并连接</button>
         </div>
     </dialog>
-    <dialog id="python-serial-dialog" class="bridge-serial-binding">
+    <dialog id="backend-login-dialog" class="bridge-serial-dialog" aria-labelledby="backend-login-title">
+        <h2 id="backend-login-title">登录 Python 后端</h2>
+        <form id="backend-login-form" class="backend-login-form">
+            <div id="backend-login-address-group" class="input-group" hidden>
+                <label for="backend-login-address">本机后端地址</label>
+                <input id="backend-login-address" type="url" placeholder="http://127.0.0.1:端口" autocomplete="off" spellcheck="false" />
+            </div>
+            <div id="backend-login-code-group" class="input-group" hidden>
+                <label for="python-access-code">访问码</label>
+                <input id="python-access-code" type="password" autocomplete="off" maxlength="256" spellcheck="false" />
+            </div>
+            <p id="backend-login-hint" class="hint-text"></p>
+            <p id="backend-login-error" class="hint-text is-error" role="alert" hidden></p>
+            <div class="bridge-serial-actions">
+                <button id="backend-login-cancel" class="btn btn-secondary" type="button">取消</button>
+                <button id="backend-login-submit" class="btn btn-primary" type="submit">登录</button>
+            </div>
+        </form>
+    </dialog>
+    <dialog id="python-serial-dialog" class="bridge-serial-dialog">
         <form method="dialog" class="control-group">
-            <div class="section-title">绑定系统串口</div>
+            <h2>绑定系统串口</h2>
             <label for="python-serial-port">端口</label>
             <select id="python-serial-port"></select>
             <button id="python-serial-use" class="btn btn-primary" type="button">绑定并连接</button>
@@ -1288,6 +1305,7 @@
     <script src="captureService.js"></script>
     <script src="sourceTimebase.js"></script>
     <script src="workspaceChannels.js"></script>
+    <script src="workspaceProjection.js"></script>
     <script src="widgetConfig.js"></script>
     <script src="widgetViewport.js"></script>
     <script src="widgetWorkspace.js"></script>

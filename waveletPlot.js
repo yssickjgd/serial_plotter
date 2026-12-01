@@ -389,7 +389,7 @@
                 coverage: [t0 + first / rate, t0 + last / rate] };
             const publish = (result, task) => {
                 const previous = this.snapshot;
-                this.snapshot = { ...snapshot, result, ...(result.incremental?.rows && { exactTask: task }) };
+                this.snapshot = { ...snapshot, result, ...((result.incremental?.rows || result.omittedPhase) && { exactTask: task }) };
                 if (!zoom) this.fullSnapshot = this.snapshot;
                 else if (this.fullSnapshot && this.fullSnapshot.result.columns * this.fullSnapshot.result.fullRows * 8 > 32 * 1024 * 1024)
                     this.fullSnapshot = null;
@@ -805,9 +805,12 @@
         const signed = result.sign ? magnitude * result.sign[index] : NaN;
         return { magnitude, phase, signed, frequency: frequencies[row], reference: Boolean(result.reference[index]) };
     }
+    function waveletCsvHeader(result) {
+        return 'time_s,frequency_hz,magnitude,phase_rad,status' + (result.sign ? ',signed_coefficient' : '') + '\r\n';
+    }
     function* waveletCsv(snapshot, onProgress) {
         const { result, t0, rate } = snapshot, { frequencies, columns } = result;
-        yield 'time_s,frequency_hz,magnitude,phase_rad,status' + (result.sign ? ',signed_coefficient' : '') + '\r\n';
+        yield waveletCsvHeader(result);
         for (let row = 0; row < frequencies.length; row++) {
             const lines = [];
             for (let column = 0; column < columns; column++) {
@@ -828,7 +831,32 @@
             onProgress?.(row + 1, frequencies.length);
         }
     }
+
+    async function* waveletCsvInBackend({ result, t0, rate }, backend, onProgress) {
+        const { frequencies, columns } = result, cellsPerBatch = 8192;
+        yield waveletCsvHeader(result);
+        if (!columns) return;
+        const rowStep = Math.max(1, Math.floor(cellsPerBatch / columns));
+        const columnStep = Math.min(cellsPerBatch, columns);
+        for (let row = 0; row < frequencies.length; row += rowStep) {
+            const rowEnd = Math.min(row + rowStep, frequencies.length);
+            for (let column = 0; column < columns; column += columnStep) {
+                const end = Math.min(column + columnStep, columns);
+                const firstCell = row * columns + column, lastCell = (rowEnd - 1) * columns + end;
+                yield await backend.runAnalysis({ kind: 'wavelet-csv-export', time: t0, rate,
+                    columns: end - column, first: waveletColumnSample(result, column), hop: result.hop,
+                    positions: result.positions?.subarray(column, end), frequencies: frequencies.subarray(row, rowEnd),
+                    magnitude: result.magnitude.subarray(firstCell, lastCell),
+                    reference: result.reference.subarray(firstCell, lastCell),
+                    phase: result.phase?.length ? result.phase.subarray(firstCell, lastCell) : null,
+                    sign: result.sign?.subarray(firstCell, lastCell) });
+            }
+            onProgress?.(rowEnd, frequencies.length);
+        }
+    }
+
     S.WaveletPlot = { WaveletWindow, selectedTimeRange, maxWaveletWindowPoints, waveletPalette, heatmapColorScale, hasWaveletCoefficients,
-        heatmapPaths, heatmapReferenceAreas, paintHeatmap, heatmapPixelGrid, heatmapCellColors, packedPalette, waveletCell, waveletCsv };
+        heatmapPaths, heatmapReferenceAreas, paintHeatmap, heatmapPixelGrid, heatmapCellColors, packedPalette, waveletCell,
+        waveletCsv, waveletCsvInBackend };
     if (typeof module !== 'undefined') module.exports = S.WaveletPlot;
 })(globalThis);

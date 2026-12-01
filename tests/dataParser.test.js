@@ -1,6 +1,113 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DataParser } = require('../dataParser');
+const { configureFrameIdleTimeout } = require('../frameIdleTimeout');
+
+function backendProjection(sequence, { base = 0, consumed = 0, entries = [], values = [], timeout = false,
+    binary = false } = {}) {
+    const rows = new DataView(new ArrayBuffer(entries.length * 12));
+    entries.forEach(([start, length, kind], index) => {
+        rows.setInt32(index * 12, start, true);
+        rows.setInt32(index * 12 + 4, length, true);
+        rows.setUint32(index * 12 + 8, kind, true);
+    });
+    return { sequence, base, consumed, rows: binary ? new Uint8Array(rows.buffer) : rows,
+        values: Float64Array.from(values), failures: 0, timeout };
+}
+
+test('bound array fallback replays a malformed projection and queued bytes together on the backend', async () => {
+    const parser = new DataParser();
+    parser.setFormat({ enableHeader: true, headerHex: 'AB', dataType: 'int16', channelsCount: 1 });
+    const frames = [];
+    parser.onFrameParsed = (values, time, bytes, stamp, { byteOffset }) => frames.push([values[0], stamp, byteOffset]);
+    parser.processBuffer = () => assert.fail('bound array parsing must not run in the browser');
+    const partial = { timestamp: 1000, arrival: 1, byteOffset: 300, transportSequence: 20 };
+    assert.equal(parser.appendBackendData(Uint8Array.of(0xab, 0xfe), partial, backendProjection(20),
+        () => assert.fail('usable projections should be applied synchronously')), undefined);
+    const first = { bytes: Uint8Array.of(0xff), stamp: { timestamp: 1001, arrival: 2, byteOffset: 302, transportSequence: 22 },
+        projection: backendProjection(999, { base: 0, consumed: 1, timeout: true }) };
+    const second = { bytes: Uint8Array.of(0xab, 2, 0), stamp: { timestamp: 1002, arrival: 3, byteOffset: 303, transportSequence: 23 } };
+    let requests = 0;
+    await parser.appendBackendBatch([first, second], async task => {
+        requests++;
+        assert.equal(task.kind, 'array-frame-replay');
+        assert.deepEqual(task.pending, Uint8Array.of(0xab, 0xfe));
+        assert.equal(task.arrival, 1);
+        assert.deepEqual(task.parts.map(part => [part.arrival, ...part.bytes]), [[2, 0xff], [3, 0xab, 2, 0]]);
+        return [backendProjection(task.parts[0].first,
+            { base: -2, consumed: 1, entries: [[-2, 3, 0]], values: [-2], binary: true }),
+            backendProjection(task.parts[1].first, { consumed: 3, entries: [[0, 3, 0]], values: [2], binary: true })];
+    });
+    assert.equal(requests, 1);
+    assert.deepEqual(frames, [[-2, 1000, 300], [2, 1002, 303]]);
+    assert.equal(first.projectionApplied, true);
+    assert.equal(second.projectionApplied, true);
+    assert.equal(parser.remoteNextByte, 26);
+});
+
+test('retrying an interrupted bound array batch does not duplicate its already-applied prefix', async () => {
+    const parser = new DataParser();
+    parser.setFormat({ enableHeader: false, dataType: 'uint8', channelsCount: 1 });
+    const output = [];
+    parser.onFrameParsed = values => output.push(values[0]);
+    const parts = [0, 1].map(first => ({
+        bytes: Uint8Array.of(first), stamp: { byteOffset: first, arrival: first, transportSequence: first }
+    }));
+    parts[0].projection = backendProjection(0, { consumed: 1, entries: [[0, 1, 0]], values: [0] });
+    await assert.rejects(parser.appendBackendBatch(parts, async () => { throw new Error('offline'); }), /offline/);
+    assert.deepEqual(output, [0]);
+    assert.equal(parts[0].projectionApplied, true);
+    assert.equal(parts[1].projectionApplied, undefined);
+    await parser.appendBackendBatch(parts, async task => {
+        assert.equal(task.parts.length, 1);
+        return [backendProjection(task.parts[0].first, { consumed: 1, entries: [[0, 1, 0]], values: [1] })];
+    });
+    assert.deepEqual(output, [0, 1]);
+});
+
+test('bound array repair is atomic on a malformed reply and drops replies after parser reset', async () => {
+    const parser = new DataParser();
+    parser.setFormat({ enableHeader: false, dataType: 'uint16', channelsCount: 1 });
+    parser.processBuffer = () => assert.fail('bound array parsing must not run in the browser');
+    const parts = [0, 2].map(first => ({ bytes: Uint8Array.of(first, 0), stamp: { byteOffset: first, arrival: first } }));
+    await assert.rejects(parser.appendBackendBatch(parts, async task => [
+        backendProjection(task.parts[0].first, { consumed: 2, entries: [[0, 2, 0]], values: [0] }),
+        backendProjection(task.parts[1].first, { consumed: 2, entries: [[0, 2, 0]], values: [] })]), /后端/);
+    assert.equal(parser.frameCount, 0);
+    let respond;
+    const pending = parser.appendBackendData(parts[0].bytes, parts[0].stamp, null, task => new Promise(resolve => {
+        respond = () => resolve([backendProjection(task.parts[0].first, { consumed: 2, entries: [[0, 2, 0]], values: [0] })]);
+    }));
+    parser.reset();
+    respond();
+    await pending;
+    assert.equal(parser.frameCount, 0);
+});
+
+test('bound array replay carries backend idle timing and never joins a device sequence gap', async () => {
+    const parser = new DataParser();
+    parser.setFormat({ enableHeader: false, dataType: 'uint16', channelsCount: 1 });
+    configureFrameIdleTimeout(parser, { timeoutMs: 50, setTimeout: () => assert.fail('backend owns idle scheduling') });
+    const dropped = [];
+    parser.onFrameError = (reason, time, bytes, { byteOffset }) => dropped.push([reason, [...bytes], byteOffset]);
+    parser.processBuffer = () => assert.fail('bound array parsing must not run in the browser');
+    const partial = { timestamp: 1000, arrival: 2, byteOffset: 30, transportSequence: 10 };
+    parser.appendBackendData(Uint8Array.of(1), partial, backendProjection(10));
+    const parts = [
+        { bytes: Uint8Array.of(2), stamp: { arrival: 70, byteOffset: 31, transportSequence: 11 } },
+        { bytes: Uint8Array.of(3), stamp: { arrival: 72, byteOffset: 32, transportSequence: 24 } },
+    ];
+    await parser.appendBackendBatch(parts, async task => {
+        assert.equal(task.format.idleTimeoutMs, 50);
+        assert.equal(task.arrival, 2);
+        assert.deepEqual(task.pending, Uint8Array.of(1));
+        assert.equal(task.parts[1].first, task.parts[0].first + 2);
+        return [backendProjection(task.parts[0].first, { timeout: true }), backendProjection(task.parts[1].first)];
+    });
+    parser.finishRemoteIdle(25);
+    assert.deepEqual(dropped, [['timeout', [1], 30], ['incomplete', [2], 31], ['timeout', [3], 32]]);
+    assert.equal(parser.frameCount, 0);
+});
 
 test('source metadata follows first bytes across split frames, resync and compaction', () => {
     const parser = new DataParser();

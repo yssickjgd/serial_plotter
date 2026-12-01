@@ -3,6 +3,25 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
+test('backend waveform statistics follow the refresh interval while the live sample window slides', async () => {
+    let time = 0, requests = 0;
+    const context = vm.createContext({ SerialPlotter: {}, performance: { now: () => time } });
+    vm.runInContext(fs.readFileSync(require.resolve('../plotter'), 'utf8'), context);
+    const plotter = Object.create(context.SerialPlotter.Plotter.prototype);
+    Object.assign(plotter, { frames: { version: 1 }, _fftGeneration: 1, _markViewDirty() {} });
+    const backend = { state: 'bound', async runAnalysis() { requests++; return { max: requests }; } };
+    const series = { channelIndex: 0, rawValues: Float64Array.of(1, 2) };
+    assert.equal(plotter._requestVisibleStatistics(backend, series, { start: 0, end: 2 }), null);
+    await new Promise(resolve => setImmediate(resolve));
+    time = 20;
+    plotter.frames.version++;
+    assert.equal(plotter._requestVisibleStatistics(backend, series, { start: 1, end: 3 }).max, 1);
+    assert.equal(requests, 1);
+    time = 100;
+    plotter._requestVisibleStatistics(backend, series, { start: 5, end: 7 });
+    assert.equal(requests, 2);
+});
+
 test('plotter uses the full sample window for CSV and bounds draw work to pixels', () => {
     let lineToCount = 0;
     const markerCalls = [];

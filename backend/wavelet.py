@@ -164,7 +164,7 @@ class MorletTransform:
                 self.fallback_reason = str(error)
 
     def calculate(self, values, rate, *, visible_start=0, visible_length=None, cuts=(),
-                  edge_extension="mirror", remove_dc=False, frequency_scale="log", frequency_rows=0):
+                  edge_extension="mirror", remove_dc=False, frequency_scale="log", frequency_rows=0, include_phase=True):
         values = np.asarray(values, dtype=np.float64)
         rate = float(rate)
         visible_start = index(visible_start)
@@ -181,7 +181,7 @@ class MorletTransform:
         columns = (visible_length + hop - 1) // hop
         shape = (len(frequencies), columns)
         magnitude = np.full(shape, np.nan)
-        phase = np.full(shape, np.nan)
+        phase = np.full(shape, np.nan) if include_phase else np.empty(0)
         reference = np.zeros(shape, dtype=np.uint8)
         runs = []
         peak = 0.0
@@ -228,7 +228,8 @@ class MorletTransform:
                 amp = np.abs(coefficients)
                 usable = valid & np.isfinite(amp)
                 magnitude[:, first:stop] = np.where(usable, amp, np.nan)
-                phase[:, first:stop] = np.where(usable & (amp > 0), np.angle(coefficients), np.nan)
+                if include_phase:
+                    phase[:, first:stop] = np.where(usable & (amp > 0), np.angle(coefficients), np.nan)
                 reference[:, first:stop] = usable & ((centers - radius < start) | (centers + radius >= end))
                 peak = max(peak, float(np.max(amp, where=usable, initial=0)))
         return {"columns": columns, "hop": hop, "frequencies": frequencies,

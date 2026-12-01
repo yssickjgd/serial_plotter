@@ -59,6 +59,60 @@ async function* captureHexChunksInWorkers(rx, tx, pool, options, rowsPerBatch = 
     }
 }
 
+async function* wireChunksInBackend(records, backend, { format, check }) {
+    const kind = format === 'binary' ? 'binary-export' : 'hex-export';
+    let batch = [], size = 0;
+    const submit = async () => {
+        check?.();
+        const result = await backend.runAnalysis({ kind, records: batch });
+        check?.();
+        batch = [];
+        size = 0;
+        return result;
+    };
+    for await (const record of records) {
+        batch.push(record);
+        size += record.bytes.length;
+        if (batch.length === 1024 || size >= 262144) yield await submit();
+    }
+    if (batch.length) yield await submit();
+}
+
+function captureBinaryChunksInBackend(rx, tx, backend, options) {
+    function* records() {
+        for (const { bytes } of captureRecords(rx, tx, options.direction, options.onProgress)) yield { bytes };
+    }
+    return wireChunksInBackend(records(), backend, { ...options, format: 'binary' });
+}
+
+async function* captureTextChunksInBackend(rx, tx, backend, options) {
+    const { encoding, markers, timestamps, direction, onProgress, check } = options;
+    const offsets = Object.fromEntries([['rx', rx], ['tx', tx]].map(([kind, frames]) =>
+        [kind, (frames.rawByteOffsetAt(0) ?? 0) - (frames.streamStartByteAt?.(0) ?? 0)]));
+    const total = (direction === 'tx' ? 0 : rx.length) + (direction === 'rx' ? 0 : tx.length);
+    let batch = [], size = 0, done = 0, state;
+    const submit = async final => {
+        check?.();
+        const result = await backend.runAnalysis({ kind: 'text-export', encoding, markers, timestamps, offsets,
+            records: batch, state, final });
+        check?.();
+        state = result.state;
+        done += batch.length;
+        batch = [];
+        size = 0;
+        onProgress?.(done, total);
+        return result.text;
+    };
+    onProgress?.(0, total);
+    for (const record of captureRecords(rx, tx, direction)) {
+        batch.push({ bytes: record.bytes, kind: record.kind, streamEnded: record.streamEnded,
+            prefix: recordPrefix(record, options) });
+        size += record.bytes.length;
+        if (batch.length >= 1024 || size >= 262144) yield await submit(false);
+    }
+    yield await submit(true);
+}
+
 function* captureExportChunks(rx, tx, options = {}) {
     const { format = 'hex-text', direction = 'rx', encoding = 'utf-8' } = options;
     if (!['binary', 'hex-text', 'text'].includes(format)) throw new Error('导出格式无效');
@@ -69,11 +123,26 @@ function* captureExportChunks(rx, tx, options = {}) {
             : formatHexExportRecord(record.bytes, recordPrefix(record, options));
         return;
     }
-    const decoders = Object.fromEntries([['rx', rx], ['tx', tx]].map(([kind, frames]) =>
-        [kind, new captureExportCodec.MappedTextDecoder(encoding,
-            { byteOffset: (frames.rawByteOffsetAt(0) ?? 0) - (frames.streamStartByteAt?.(0) ?? 0) })]));
-    const owners = new Map(), queue = [];
-    let position = 0, queueStart = 0;
+    const offsets = Object.fromEntries([['rx', rx], ['tx', tx]].map(([kind, frames]) =>
+        [kind, (frames.rawByteOffsetAt(0) ?? 0) - (frames.streamStartByteAt?.(0) ?? 0)]));
+    const processor = createTextExportProcessor({ ...options, encoding, offsets });
+    for (const record of records) yield* processor.write({ ...record, prefix: recordPrefix(record, options) });
+    yield* processor.finish();
+}
+
+function createTextExportProcessor({ encoding, timestamps, markers, offsets = {}, state }) {
+    const decoders = Object.fromEntries(['rx', 'tx'].map(kind => {
+        const decoder = new captureExportCodec.MappedTextDecoder(encoding, { byteOffset: offsets[kind] ?? 0 });
+        const previous = state?.decoders?.[kind];
+        if (previous) {
+            decoder.pending = previous.pending.map(entry => ({ ...entry }));
+            decoder.orphanByte = previous.orphanByte;
+        }
+        return [kind, decoder];
+    }));
+    const queue = state?.records?.map(record => ({ ...record, parts: [...record.parts] })) ?? [];
+    const owners = new Map(queue.map(record => [record.index, record]));
+    let position = state?.index ?? 0, queueStart = 0;
     const consume = tokens => {
         for (const token of tokens) owners.get(token.startFrame).parts.push(token.invalid ? token.exportDisplay : token.text);
     };
@@ -83,25 +152,33 @@ function* captureExportChunks(rx, tx, options = {}) {
         while (queueStart < queue.length && queue[queueStart].index < pendingStart) {
             const record = queue[queueStart++];
             const text = record.parts.join('');
-            yield options.timestamps || options.markers
-                ? recordPrefix(record, options) + text + (/[\r\n]$/.test(text) ? '' : '\r\n') : text;
+            yield timestamps || markers
+                ? record.prefix + text + (/[\r\n]$/.test(text) ? '' : '\r\n') : text;
             owners.delete(record.index);
         }
         if (queueStart >= 1024) { queue.splice(0, queueStart); queueStart = 0; }
     }
-    for (const record of records) {
-        const owner = { ...record, bytes: undefined, index: position++, parts: [] };
+    function write({ bytes, prefix, kind, streamEnded }) {
+        const owner = { prefix, index: position++, parts: [] };
         owners.set(owner.index, owner);
         queue.push(owner);
-        consume(decoders[record.kind].write(record.bytes, owner.index));
-        if (record.streamEnded) {
-            consume(decoders[record.kind].flush());
-            decoders[record.kind] = new captureExportCodec.MappedTextDecoder(encoding);
+        consume(decoders[kind].write(bytes, owner.index));
+        if (streamEnded) {
+            consume(decoders[kind].flush());
+            decoders[kind] = new captureExportCodec.MappedTextDecoder(encoding);
         }
-        yield* readyRows();
+        return readyRows();
     }
-    for (const decoder of Object.values(decoders)) consume(decoder.flush());
-    yield* readyRows(true);
+    function finish() {
+        for (const decoder of Object.values(decoders)) consume(decoder.flush());
+        return readyRows(true);
+    }
+    function snapshot() {
+        return { index: position, records: queue.slice(queueStart).map(record => ({ ...record, parts: [record.parts.join('')] })),
+            decoders: Object.fromEntries(Object.entries(decoders).map(([kind, decoder]) => [kind,
+                { pending: decoder.pending.map(entry => ({ ...entry })), orphanByte: decoder.orphanByte }])) };
+    }
+    return { write, finish, snapshot };
 }
 
 async function writeCaptureExport(rx, tx, options, writable, onProgress = () => {}) {
@@ -117,8 +194,8 @@ async function writeCaptureExport(rx, tx, options, writable, onProgress = () => 
     onProgress(count);
 }
 
-if (typeof module !== 'undefined') module.exports = { captureExportChunks, writeCaptureExport, captureHexChunksInWorkers, formatHexExportRecord };
+const captureExportApi = { captureExportChunks, writeCaptureExport, captureHexChunksInWorkers, captureBinaryChunksInBackend,
+    captureTextChunksInBackend, createTextExportProcessor, formatHexExportRecord, wireChunksInBackend };
+if (typeof module !== 'undefined') module.exports = captureExportApi;
 globalThis.SerialPlotter ??= {};
-Object.assign(globalThis.SerialPlotter, { captureHexChunksInWorkers, formatHexExportRecord });
-globalThis.SerialPlotter ??= {};
-Object.assign(globalThis.SerialPlotter, { captureExportChunks, writeCaptureExport });
+Object.assign(globalThis.SerialPlotter, captureExportApi);

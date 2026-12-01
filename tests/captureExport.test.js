@@ -85,6 +85,25 @@ test('text export supports legacy encodings and a retained odd UTF-16 byte origi
     rx.appendRaw(Uint8Array.of(65,0), '', 3);
     assert.equal(chunks(rx, tx, { format: 'text', encoding: 'utf-16le' }).join(''), '\\x4EA');
 });
+
+test('backend legacy text exports preserve split character ownership, TX order and incomplete stream tails', () => {
+    const { runTextExport } = require('../backend/text_kernel.cjs');
+    const { encodeAnalysisJob, decodeAnalysisJob } = require('../v3Backend');
+    const samples = [['gbk', [0xd6, 0xd0], '中'], ['gb18030', [0x94, 0x39, 0xfc, 0x36], '😀'],
+        ['big5', [0xa4, 0xa4], '中'], ['shift_jis', [0x93, 0xfa], '日']];
+    for (const [encoding, bytes, value] of samples) {
+        const opts = { kind: 'text-export', encoding, markers: true };
+        const record = (kind, raw, streamEnded = false) =>
+            ({ bytes: Uint8Array.from(raw), kind, prefix: kind.toUpperCase() + ' ', streamEnded });
+        const first = runTextExport({ ...opts, records: [record('rx', bytes.slice(0, 1)), record('tx', [66])] });
+        assert.equal(first.text, '', encoding);
+        const next = runTextExport({ ...opts, state: decodeAnalysisJob(encodeAnalysisJob(first.state)), final: true,
+            records: [record('rx', bytes.slice(1), true), record('rx', [0x81])] });
+        assert.equal(next.text, 'RX ' + value + '\r\nTX B\r\nRX \r\nRX \\x81\r\n', encoding);
+        assert.equal(next.state.records.length, 0, encoding);
+    }
+});
+
 test('export refuses overwritten records and streams a binary file in bounded record batches', async () => {
     assert.equal(typeof api.captureExportChunks, 'function');
     assert.equal(typeof api.writeCaptureExport, 'function');

@@ -95,6 +95,17 @@ class MorletTest(unittest.TestCase):
         self.assertTrue(np.isfinite(result["magnitude"]).any())
         self.assertTrue(np.isnan(result["phase"]).all())
 
+    def test_magnitude_only_omits_phase_without_changing_grid_or_reference(self):
+        values = np.sin(np.arange(16384) * .13)
+        values[1000:1005] = np.nan
+        transform = MorletTransform(engine="cpu")
+        full = transform.calculate(values, 48000, frequency_rows=32)
+        compact = transform.calculate(values, 48000, frequency_rows=32, include_phase=False)
+        self.assertEqual(compact["phase"].size, 0)
+        for key in ("frequencies", "magnitude", "reference"):
+            np.testing.assert_array_equal(compact[key], full[key])
+        self.assertEqual(compact["runs"], full["runs"])
+
     def test_small_and_invalid_windows(self):
         transform = MorletTransform()
         result = transform.calculate(np.arange(8), 48)

@@ -79,6 +79,32 @@ test('shared sessions serialize protocol writes, wrap sequences and advance only
     assert.equal(await session.send(prepared, async () => { throw new Error('should not run'); }, () => false), false);
 });
 
+test('backend protocol encoding honours cancellation and consumes the sequence only on successful TX', async () => {
+    const { runProtocol } = require('../backend/protocol_kernel.cjs');
+    const current = schema(), calls = [];
+    let finish;
+    const session = new ProtocolSendSession({ getProtocol: () => current, encodeTask(task) {
+        calls.push(task.sequence);
+        return new Promise(resolve => { finish = () => resolve(runProtocol(task)); });
+    } });
+    let active = true;
+    const prepared = session.prepare(binding()), writes = [];
+    const send = () => session.send(prepared, async bytes => { writes.push([...bytes]); return true; }, () => active);
+    const previous = send(); await Promise.resolve();
+    assert.deepEqual(calls, [0]);
+    active = false; finish();
+    assert.equal(await previous, false);
+    assert.equal(session.getSequence(current.id), 0);
+    assert.deepEqual(writes, []);
+    active = true;
+    const next = send(); await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, [0, 0]);
+    finish();
+    assert.equal(await next, true);
+    assert.deepEqual(writes, [[165, 1, 0, 1, 42, 209]]);
+    assert.equal(session.getSequence(current.id), 1);
+});
+
 test('sequence widths follow explicit source bindings inside nested payloads', async () => {
     for (const [type, last, golden] of [['uint16', 65535, [255, 255]], ['uint32', 4294967295, [255, 255, 255, 255]]]) {
         const current = { id: 'explicit.seq', symbolVersion: 2, framing: { fixedLength: golden.length }, messages: [{ id: 'm', fields: [

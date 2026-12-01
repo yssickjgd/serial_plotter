@@ -249,13 +249,13 @@
             else if (bin === -1) this.missed += delta;
             else if (bin >= 0) { this.matched += delta; this.counts[bin] += delta; }
         }
-        update(frames, start, end, bounds) {
+        input(frames, start, end, bounds) {
             const channel = this.settings.channel;
-            if (!validChannel(frames, channel)) { this.reset(); return; }
+            if (!validChannel(frames, channel)) return null;
             let source, value, base = 0, generation;
             if (native(frames, channel)) {
                 source = frames.events.get(channel);
-                if (!source) { this.reset(); return; }
+                if (!source) return null;
                 start = eventBound(source, bounds.first); end = eventBound(source, bounds.last, true);
                 base = source.firstOrdinal;
                 value = i => {
@@ -271,9 +271,17 @@
                 generation = frames.generation ?? frames.revision;
                 value = i => frames.getValue(channel, i);
             }
+            return { source, generation, start, end, base, value };
+        }
+        update(frames, start, end, bounds) {
+            const input = this.input(frames, start, end, bounds);
+            if (!input) { this.reset(); return; }
+            const { source, generation, base, value } = input;
+            ({ start, end } = input);
             const first = start + base, last = end + base;
             if (source !== this.source || generation !== this.generation || first < this.first || last < this.end ||
-                first > this.end || !native(frames, channel) && this.version !== frames.version && last === this.end && first === this.first)
+                first > this.end || !native(frames, this.settings.channel) &&
+                this.version !== frames.version && last === this.end && first === this.first)
                 this.reset();
             if (!this.source) { this.first = first; this.end = first; }
             while (this.first < first) { this.adjust(this.queue[this.offset++], -1); this.first++; }
@@ -286,6 +294,23 @@
                 this.adjust(bin, 1); this.queue.push(bin);
             }
             this.source = source; this.generation = generation; this.version = frames.version; this.end = last;
+        }
+        backendTask(frames, start, end, bounds) {
+            const input = this.input(frames, start, end, bounds);
+            if (!input) return null;
+            const { mode, values: allowed, min, max, count, edges, closure, underflow, overflow, match, tieBreak } = this.settings;
+            const bins = mode === 'fixed' ? { values: allowed, match, tieBreak } : {
+                edges: mode === 'equal' ? config.equalEdges(min, max, count) : edges.map(Number),
+                closure, underflow, overflow
+            };
+            const values = new Float64Array(input.end - input.start);
+            const ignored = new Uint8Array(values.length);
+            for (let i = 0; i < values.length; i++) {
+                const value = input.value(input.start + i);
+                ignored[i] = Number(value === null);
+                values[i] = value ?? NaN;
+            }
+            return { kind: 'histogram', values, ignored, bins };
         }
         percent(i) { return this.matched ? this.counts[i] * 100 / (this.matched + this.missed) : 0; }
     }
@@ -849,6 +874,7 @@
             this.dataKey = null;
         }
         updateSpectra(start, end, bounds, rate, synchronous) {
+            if (this.spectrumPool?.backend?.state === 'offline') return;
             const key = [this.frames.version, start, end, bounds.first, bounds.last, rate].join('|');
             if (this.spectrumKey === key) return;
             if (this.spectrumRequest && !synchronous) return;
@@ -857,10 +883,15 @@
             const preferredSize = this.fftSize;
             const frames = this.frames;
             const allowSnapshots = !synchronous && this.spectrumPool?.historyModule;
+            const useBackendRead = !synchronous && this.spectrumPool?.backend?.session &&
+                this.spectrumPool.backend.supportsAnalysis({ kind: 'workspace-sync' });
             const inputs = pairs.filter(pair => pair.visible).map(pair => {
-                if (allowSnapshots && !sameNativePacket(frames, pair)) {
+                if ((allowSnapshots || useBackendRead) && !sameNativePacket(frames, pair)) {
                     const [first, last] = gridRange(frames, start, end, bounds);
-                    const x = frames.fftSnapshot?.(pair.x, first, last, true), y = frames.fftSnapshot?.(pair.y, first, last, true);
+                    const workspaceRead = useBackendRead && frames.backendFrequencyRead?.([pair.x, pair.y], first, last);
+                    if (workspaceRead) return { pair, workspaceRead, fftSize: preferredSize, rate };
+                    const x = allowSnapshots && frames.fftSnapshot?.(pair.x, first, last, true),
+                        y = allowSnapshots && frames.fftSnapshot?.(pair.y, first, last, true);
                     if (x && y) return { pair, workspacePair: [x, y], fftSize: preferredSize, rate };
                 }
                 return readSpectrumInput(frames, pair, start, end, bounds,
@@ -869,7 +900,7 @@
             const gainUnit = this.gainSpectrum ? (this.gainInDb ? this.settings.gainUnit : 'ratio') : null;
             const parameters = fftSize => ({ fftSize, fftWindow, fftOverlap, fftRemoveDc, gainUnit });
             const empty = info => ({ ...info, [this.settings.viewMode]: [] });
-            if (!this.spectrumPool || synchronous || !inputs.some(input => input.workspacePair || input.blocks >= 2)) {
+            if (!this.spectrumPool || synchronous || !inputs.some(input => input.workspacePair || input.workspaceRead || input.blocks >= 2)) {
                 const results = inputs.map(({ segments, ...info }) => info.blocks < 2 ? empty(info) :
                     { ...info, ...pairSpectrum(segments, parameters(info.fftSize)) });
                 this.publishSpectra(results, key, rate);
@@ -879,11 +910,11 @@
             const abort = typeof AbortController === 'function' ? new AbortController() : null;
             const request = { abort };
             this.spectrumRequest = request;
-            const jobs = inputs.map(({ segments, workspacePair, ...info }) => {
-                if (!workspacePair && info.blocks < 2) return empty(info);
+            const jobs = inputs.map(({ segments, workspacePair, workspaceRead, ...info }) => {
+                if (!workspacePair && !workspaceRead && info.blocks < 2) return empty(info);
                 try {
-                    return this.spectrumPool.runTask({ kind: 'pairSpectrum', segments, workspacePair, rate,
-                        options: parameters(info.fftSize) }, { signal: abort?.signal })
+                    return this.spectrumPool.runTask({ kind: 'pairSpectrum', segments, workspacePair, workspaceRead, rate,
+                        view: this.settings.viewMode, options: parameters(info.fftSize) }, { signal: abort?.signal })
                         .then(result => ({ ...info, ...result }));
                 } catch (error) { return Promise.reject(error); }
             });
@@ -895,7 +926,8 @@
             }, () => {
                 if (this.spectrumRequest !== request) return;
                 this.cancelSpectrumRequest();
-                this.spectrumPool = null;
+                if (this.spectrumPool?.backend?.session) this.spectrumKey = key;
+                else this.spectrumPool = null;
                 this.invalidateData();
             });
         }
@@ -997,29 +1029,78 @@
             this.trajectoryRequest = null;
             if (request) { this.dataKey = null; request.abort.abort(); }
         }
-        requestTrajectory(frames, pairs, start, end, viewport, key) {
+        updateHistogram(frames, start, end, bounds, key, synchronous) {
+            const pool = this.spectrumPool, backend = pool?.backend;
+            const histogram = this.histogram ??= new HistogramWindow(this.settings);
+            if (!backend?.session || !backend.supportsAnalysis({ kind: 'histogram' })) {
+                if (histogram.remoteValues) histogram.reset();
+                histogram.remoteValues = false;
+                histogram.update(frames, start, end, bounds);
+                return;
+            }
+            if (backend.state !== 'bound' || histogram.pending || histogram.resultKey === key || synchronous) return;
+            const task = histogram.backendTask(frames, start, end, bounds);
+            if (!task) { histogram.reset(); return; }
+            const session = backend.session;
+            histogram.pending = true;
+            pool.runTask(task).then(result => {
+                if (this.histogram !== histogram || backend.session !== session || this.disposed) return;
+                const { counts, matched, missed, invalid } = result;
+                Object.assign(histogram, { counts, matched, missed, invalid, remoteValues: true });
+                this.paintKey = null;
+                this.invalidateData();
+            }).catch(() => {}).finally(() => {
+                histogram.pending = false;
+                histogram.resultKey = key;
+                if (this.histogram === histogram && this.dataKey !== key) {
+                    this.dataKey = null;
+                    this.invalidateData();
+                }
+            });
+        }
+        requestTrajectory(frames, pairs, start, end, viewport, key, bounds = null) {
             const shape = [this.width, this.height, viewport, frames.generation, frames.storageRevision].join('|');
             if (this.trajectoryRequest && (this.trajectoryRequest.shape !== shape || this.trajectoryRequest.frames !== frames))
                 this.cancelTrajectory();
             if (this.trajectoryRequest || this.trajectoryResultKey === key) return;
             const abort = new AbortController(), request = { shape, frames, abort };
             this.trajectoryRequest = request;
-            const channels = new Set(pairs.flatMap(pair => [pair.x, pair.y]).filter(channel => validChannel(frames, channel)));
-            const columns = [...channels].map(channel => [channel, frames.copyChannel(channel, start, end)]);
-            const times = frames.copyTimestamps(start, end), budget = Math.max(128, this.width * 3);
-            this.spectrumPool.runTask({ kind: 'trajectory', pairs, columns, times, viewport, budget, aspect: this.height / this.width },
-                { signal: abort.signal }).then(traces => {
+            const budget = Math.max(128, this.width * 3), backend = this.spectrumPool.backend;
+            const task = { kind: 'trajectory', pairs, viewport, budget, aspect: this.height / this.width };
+            if (bounds && (frames.segments || frames.events instanceof Map || !frames.forEachFinitePair)) {
+                task.paired = pairs.map(pair => {
+                    let values = new Float64Array(5 * Math.max(64, Math.min(end - start, 65536))), offset = 0;
+                    const range = sameNativePacket(frames, pair)
+                        ? { last: this.historyOrdinal == null ? Infinity : bounds.last } : bounds;
+                    readTrajectoryPairs(frames, pair, start, end, range, (x, y, time, gap, recovered) => {
+                        if (offset === values.length) {
+                            const expanded = new Float64Array(values.length * 2);
+                            expanded.set(values);
+                            values = expanded;
+                        }
+                        values[offset++] = x; values[offset++] = y; values[offset++] = time;
+                        values[offset++] = Number(Boolean(gap)); values[offset++] = Number(Boolean(recovered));
+                    }, this.windowPoints);
+                    return [pair, values.subarray(0, offset)];
+                });
+            } else {
+                const channels = new Set(pairs.flatMap(pair => [pair.x, pair.y]).filter(channel => validChannel(frames, channel)));
+                task.columns = [...channels].map(channel => [channel, frames.copyChannel(channel, start, end)]);
+                task.times = frames.copyTimestamps(start, end);
+            }
+            this.spectrumPool.runTask(task, { signal: abort.signal }).then(traces => {
                 if (this.trajectoryRequest !== request) return;
                 this.trajectoryRequest = null;
                 this.trajectoryResultKey = key;
-                this.trajectoryBackend = this.spectrumPool.available ? 'worker' : 'cpu';
+                this.trajectoryBackend = backend?.session ? 'python' : this.spectrumPool.available ? 'worker' : 'cpu';
                 this.traces = traces;
                 this.dataKey = this.paintKey = null;
                 this.invalidateData();
             }).catch(() => {
                 if (this.trajectoryRequest !== request) return;
                 this.trajectoryRequest = null;
-                this.trajectoryUnavailable = true;
+                if (backend?.session) this.trajectoryResultKey = key;
+                else this.trajectoryUnavailable = true;
                 this.dataKey = null;
                 this.invalidateData();
             });
@@ -1057,7 +1138,11 @@
                     const viewport = [...(xZoom ?? [s.xAuto ? null : s.xMin, s.xMax]),
                         ...(yZoom ?? [s.yAuto ? null : s.yMin, s.yMax])];
                     const pairs = s.pairs.filter(p => p.visible);
-                    if (S.workspaceTrajectoryEnabled && this.spectrumPool?.available && !this.trajectoryUnavailable &&
+                    const backend = this.spectrumPool?.backend;
+                    if (!synchronousSpectrum && pairs.length && backend?.session && backend.supportsAnalysis({ kind: 'trajectory' })) {
+                        if (backend.state === 'bound') this.requestTrajectory(frames, pairs, start, end, viewport, key, bounds);
+                        repaint = false;
+                    } else if (S.workspaceTrajectoryEnabled && this.spectrumPool?.available && !this.trajectoryUnavailable &&
                         !synchronousSpectrum && !this.isPaused && this.historyOrdinal == null && pairs.length &&
                         end - start >= 32768 && (end - start) * (1 + 2 * pairs.length) * 8 <= 32 * 1048576 &&
                         frames.copyTimestamps && frames.forEachFinitePair && !frames.segments) {
@@ -1073,8 +1158,7 @@
                     }
                 }
                 else if (!xy && !cwt) {
-                    this.histogram ??= new HistogramWindow(s);
-                    this.histogram.update(frames, start, end, bounds);
+                    this.updateHistogram(frames, start, end, bounds, key, synchronousSpectrum);
                 }
                 this.dataKey = key;
                 if (repaint) this.paintKey = null;
@@ -1706,8 +1790,12 @@
             node(this.overlay, 'rect', { x, y, width, height, rx: 3, fill: '#1b2026', stroke: '#59636e' });
             lines.forEach((line, i) => label(this.overlay, x + 6, y + 15 + i * 16, line));
         }
-        exportSvg(title = this.type === 'xy' ? 'Lissajous 图' : this.wavelet ? '小波变换' : '频度直方图') {
-            this.renderNow(true, Boolean(this.wavelet?.snapshot));
+        exportSvg(title = this.type === 'xy' ? 'Lissajous 图' : this.wavelet ? '小波变换' : '频度直方图',
+            { displayedOnly = false } = {}) {
+            this.renderNow(!displayedOnly, Boolean(this.wavelet?.snapshot));
+            if (displayedOnly && !this.wavelet && (this.spectral ? !this.spectrumKey :
+                this.type === 'xy' ? !this.traces : !this.histogram?.remoteValues))
+                throw new Error('请等待图表生成可导出的结果');
             if (this.wavelet && (!this.waveletDrawSnapshot || this.waveletDrawSnapshot !==
                 this.wavelet.displaySnapshot(this.zoom?.x ? this.range.slice(0, 2) : null) ||
                 !wavelet.hasWaveletCoefficients(this.waveletDrawSnapshot.result)))

@@ -323,6 +323,16 @@
                 })) };
         }
 
+        backendFrequencyRead(channels, start, end) {
+            const length = Math.max(0, Math.min(end, this.length) - start);
+            if (!this.backendWorkspaceKey || !this.backendCursor?.token || start < 0 || length < 16384 ||
+                channels.some(channel => channel < 0 || channel >= this.rawChannelCount ||
+                    (this.events.get(channel)?.length ?? 0) > Math.min(32768, length / 8))) return null;
+            return { key: this.backendWorkspaceKey, token: this.backendCursor.token,
+                ranges: channels.map(channel => ({ channel, start: this.head + start,
+                    end: this.head + start + length })) };
+        }
+
         clear() {
             super.clear();
             this.earliestTrace = Infinity; this.latestTrace = -Infinity;
@@ -574,6 +584,7 @@
             const engine = new S.ChannelOperations(frames.rawChannelCount, definitions, { names: this.dataEngine.globals.channelNames, symbolVersion: 2 });
             if (engine.requiredMemoryBytes * 2 + frames.estimateAppendMemory() > this.memoryLimit())
                 throw new Error('全局运算通道状态超过内存预算');
+            if (this.backendSync?.available) return this.backendSync.updateDefinitions(this, definitions, options);
             frames.names = this.dataEngine.globals.channelNames;
             return frames.updateDefinitions(definitions, options);
         }
@@ -633,6 +644,12 @@
             const last = frames.frameOrdinalAt(frames.length - 1);
             const existing = this.cursors.get(id);
             if (!existing && !Number.isFinite(last)) return;
+            if (this.backendSync?.available) {
+                const from = Number.isFinite(last) ? last + 1 : (existing?.readFrame ?? -1) + 1;
+                this.backendSync.changeTimebase(this, { id, from, timing, previousTiming, previousOffset,
+                    offset: settings.timeOffsetMs ?? 0, audio: Boolean(engine.audioInput) });
+                return;
+            }
             const cursor = existing ?? this.createCursor(id, source, capture.epoch,
                 engine.audioInput ? S.normalizeSourceTimebase() : previousTiming, previousOffset);
             this.cursors.set(id, cursor);

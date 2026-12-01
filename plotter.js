@@ -805,13 +805,28 @@ class Plotter {
      * 基本统计在时域使用当前视口，在频域使用 FFT 输入范围；
      * 主频/主周期与频谱使用同一输入范围：实时为全量，暂停为时域视口。
      */
-    _buildSummary(visibleSeries, viewMode) {
+    _buildSummary(visibleSeries, viewMode, viewport) {
         if (this.frames.responseMode) return null;
         if (visibleSeries.length !== 1) {
             return null;
         }
         const series = visibleSeries[0];
         const range = viewMode !== 'time' ? this._frequencyInputRange() : null;
+        const backend = this.fftWorkerPool?.backend;
+        const remote = backend?.session && backend.supportsAnalysis?.({ kind: 'signal-summary' });
+        const spectrum = () => {
+            const cached = this._fftCache.get(series.channelIndex);
+            return viewMode === 'time' && !this.isPaused && cached &&
+                performance.now() - this._fftAt < timeSummarySpectrumIntervalMs
+                ? cached : this._frequencyForChannel(series.channelIndex);
+        };
+        if (remote) {
+            const freq = spectrum();
+            const input = this._frequencyInputRange(), display = range ?? viewport ?? this._timeViewportRange();
+            const sameRange = input.start === display.start && input.end === display.end;
+            const stats = sameRange ? freq.statistics : this._requestVisibleStatistics(backend, series, display);
+            return stats ? this._summaryForDisplay(series, stats, freq) : null;
+        }
         const values = range
             ? this._transformedChannelSlice(series.channelIndex, range.start, range.end)
             : series.rawValues;
@@ -836,24 +851,41 @@ class Plotter {
         const variance = Math.max(0, sumSq / validCount - mean * mean);
         const stdDev = Math.sqrt(variance);
 
-        // 主频/主周期：与当前 FFT 输入一致，不随频域视口滚动而变化。
-        const cachedSpectrum = this._fftCache.get(series.channelIndex);
-        const freqSeries = viewMode === 'time' && !this.isPaused && cachedSpectrum &&
-            performance.now() - this._fftAt < timeSummarySpectrumIntervalMs
-            ? cachedSpectrum : this._frequencyForChannel(series.channelIndex);
+        return this._summaryForDisplay(series, { max, min, pp, mean, stdDev }, spectrum());
+    }
+
+    _summaryForDisplay(series, statistics, freqSeries) {
         const freq = freqSeries.dominantBin && freqSeries.fftSize ? freqSeries.dominantBin / freqSeries.fftSize : 0;
         const period = freqSeries.dominantBin ? (freqSeries.fftSize / freqSeries.dominantBin) : 0;
         return {
             channelLabel: series.ch.name || globalThis.SerialPlotter.formatChannelId(series.channelIndex),
-            max,
-            min,
-            pp,
-            mean,
-            stdDev,
+            ...statistics,
             freq,
             dominantBin: freqSeries.fftSize ? freqSeries.dominantBin : null,
             period: period || null
         };
+    }
+
+    _requestVisibleStatistics(backend, series, range) {
+        const source = this.frames, version = source.version, generation = this._fftGeneration, now = performance.now();
+        const key = [generation, series.channelIndex, range.start, range.end].join(':');
+        const cached = this._visibleStatistics;
+        const sameChannel = cached?.source === source && cached.generation === generation &&
+            cached.channel === series.channelIndex;
+        const visible = sameChannel && (!this.isPaused || cached.key === key);
+        const due = !visible || (cached.version !== version || cached.key !== key) &&
+            now - cached.at >= timeSummarySpectrumIntervalMs;
+        if (!this._statisticsPending && backend.state === 'bound' && due) {
+            const pending = this._statisticsPending = {};
+            const values = series.rawValues ?? this._transformedChannelSlice(series.channelIndex, range.start, range.end);
+            backend.runAnalysis({ kind: 'signal-summary', values }).then(stats => {
+                if (this._disposed || this.frames !== source || this._fftGeneration !== generation) return;
+                this._visibleStatistics = { source, generation, channel: series.channelIndex,
+                    key, version, at: performance.now(), stats };
+                this._markViewDirty();
+            }, () => {}).finally(() => { if (this._statisticsPending === pending) this._statisticsPending = null; });
+        }
+        return visible ? cached.stats : null;
     }
 
     /** 通过 onStatsUpdate 回调向 app.js 推送统计信息 */
@@ -963,6 +995,7 @@ class Plotter {
             this._fftInputRange.start === range.start && this._fftInputRange.end === range.end;
         if (this._fftVersion === this.frames.version && sameRange) return this._fftCache;
         if (this._fftPending) return this._fftCache;
+        if (this.fftWorkerPool?.backend?.state === 'offline') return this._fftCache;
         if (this.fftWorkerPool && !this.frames.responseMode) {
             const frames = this.frames, version = frames.version, generation = this._fftGeneration;
             const inputs = [];
@@ -971,11 +1004,16 @@ class Plotter {
                 const channel = this.channels[idx];
                 inputs.push({ idx, options: { channel: idx, start: range.start, end: range.end,
                     removeDc: this.removeDcForFft, windowType: this.fftWindow,
+                    summaryOnly: this.fftWorkerPool.backend?.state === 'bound' && this.displayMode === 'time',
+                    spectrumView: this.fftWorkerPool.backend?.state === 'bound' ? this.displayMode : undefined,
                     transform: channel.gainEnabled || channel.offsetEnabled,
                     gain: channel.gainEnabled ? channel.gain : 1,
                     offset: channel.offsetEnabled ? channel.offset : 0 } });
             }
             if (inputs.length) {
+                if (inputs.length === 1 && this.fftWorkerPool.backend?.session &&
+                    this.fftWorkerPool.backend.supportsAnalysis?.({ kind: 'signal-summary' }))
+                    inputs[0].options.includeSummary = true;
                 const request = {};
                 this._fftPending = request;
                 this._fftAt = now;
@@ -1003,7 +1041,10 @@ class Plotter {
                 }).catch(() => {
                     if (this._fftPending !== request) return;
                     this._fftPending = null;
-                    this.fftWorkerPool = null;
+                    if (this.fftWorkerPool?.backend?.session) {
+                        this._fftVersion = version;
+                        this._fftInputRange = range;
+                    } else this.fftWorkerPool = null;
                     if (!this._disposed) this._markViewDirty();
                 });
                 return this._fftCache;
@@ -1573,10 +1614,11 @@ class Plotter {
         return { W, H, plotW, plotH, gpuAvailable };
     }
 
-    exportSvg(title) {
+    exportSvg(title, { displayedOnly = false } = {}) {
         if (!this._drawState || this._viewDirty) this.draw();
         let state = this._drawState;
-        if ((!state || this._viewDirty) && !this._disposed) state = this._prepareExportFrame();
+        if ((!state || this._viewDirty) && !this._disposed && (!displayedOnly || this.displayMode === 'time'))
+            state = this._prepareExportFrame();
         if (!state) throw new Error('当前视图没有可导出的波形。');
         return globalThis.SerialPlotter.renderWaveSvg(state, { title,
             fontFamily: this.fontFamily, lineWidth: Math.max(1.2, 1 / this._traceDensity), markerSize: plotSampleMarkerSize });
@@ -1647,7 +1689,7 @@ class Plotter {
             return;
         }
 
-        const summaryText = exportOnly ? null : this._buildSummary(series, this.displayMode);
+        const summaryText = exportOnly ? null : this._buildSummary(series, this.displayMode, { start: startIdx, end: actualEnd });
         const { W, H, plotW, plotH, gpuAvailable } = this._startCanvasFrame(summaryText);
         const xScale = this.displayMode !== 'time' ? this.freqXScale : 'linear';
         const tracePixels = Math.max(1, Math.floor(plotW * this._traceDensity));

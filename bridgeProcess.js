@@ -34,11 +34,11 @@ async function requestReplacement(port, path) {
 }
 
 function openPlotterPage() {
-    const page = join(__dirname, 'index.html');
+    const page = join(__dirname, 'bridge.html');
     const windows = process.platform === 'win32';
     const command = windows ? 'powershell.exe' : 'xdg-open';
     const args = windows
-        ? ['-NoProfile', '-NonInteractive', '-Command', "Invoke-Item -LiteralPath './index.html' -ErrorAction Stop"]
+        ? ['-NoProfile', '-NonInteractive', '-Command', "Invoke-Item -LiteralPath './bridge.html' -ErrorAction Stop"]
         : [page];
     const warn = () => console.warn('[Bridge] 无法自动打开页面，请手动打开 ' + page);
     try {

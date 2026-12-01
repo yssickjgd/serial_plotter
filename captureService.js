@@ -30,6 +30,7 @@ class CaptureService {
         this.workerPool = options.workerPool ?? new HistoryWorkerPool(options.workerOptions);
         this.ownsWorkerPool = options.ownsWorkerPool !== false;
         this.sources = new Set();
+        this.backendLanes = new Map();
         this.sourceKeys = new Map();
         this.textStats = new Map();
         this.txFrames = new captureServiceDependencies.FrameBuffer(1, this.capacity);
@@ -90,6 +91,7 @@ class CaptureService {
             maxFrameBytes: this.maxRawFrameBytes, arrayFraming: format.arrayFraming, protocolFraming: format.protocolFraming });
         if (numeric) captureServiceDependencies.configureFrameIdleTimeout(parser,
             { ...this.parserOptions, timeoutMs: format.idleTimeoutMs ?? 0 });
+        parser.setBackendFramingRequired?.(Boolean(this.captureBackend));
         return parser;
     }
 
@@ -98,7 +100,7 @@ class CaptureService {
         const numeric = format.captureMode === 'number';
         let frames = new captureServiceDependencies.FrameBuffer(numeric ? Number(format.catalogCount ?? format.channelsCount) : 1, this.capacity);
         if (numeric) frames = new captureServiceDependencies.ComputedFrames(frames, this.channelDefinitions,
-            { yieldControl: this.yieldControl, names: this.channelNames });
+            { yieldControl: this.yieldControl, names: this.channelNames, backend: () => this.workerPool.backend });
         if (!numeric) frames.setRawMode(true);
         const source = { id: `source-${this.nextSource++}`, kind: numeric ? 'numeric' : 'raw',
             frames, parser, format: { ...format }, refs: 0, persistent, key, startByte,
@@ -108,6 +110,7 @@ class CaptureService {
         if (numeric) {
             frames.onChange = () => this._safeNotify(this.onChange, source);
             frames.onProgress = () => { this.memory?.enforce(); this._safeNotify(this.onProgress, source); };
+            frames.onBackendError = error => this._error(source, error);
         }
         this.sources.add(source);
         this.sourceKeys.set(key, source);
@@ -191,6 +194,12 @@ class CaptureService {
     receive(bytes, metadata = {}) {
         if (this.disposed) return;
         if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
+        if (!this.paused && bytes.length && this.historyHandoff) {
+            const arrival = metadata.arrival ?? this.now(), timestamp = metadata.timestamp ?? this.wallNow();
+            const numerical = metadata.numeric;
+            const cost = bytes.length + (numerical ? numerical.rows.byteLength + numerical.values.byteLength : 0);
+            if (this.deferForHistoryHandoff(() => this.receive(bytes, { ...metadata, arrival, timestamp }), cost)) return;
+        }
         this.stats.rxBytes += bytes.length;
         if (this.paused || !bytes.length) return;
         // Bound transient parser/archive allocations even if the transport delivers a huge block.
@@ -198,7 +207,7 @@ class CaptureService {
         for (let offset = 0; offset < bytes.length;) {
             let length = Math.min(bytes.length - offset, 65536);
             let fits = this.memory.beforeReceive(length);
-            while (!fits && length > 1) {
+            while (!fits && length > 1 && !metadata.protocol) {
                 length = Math.max(1, Math.floor(length / 2));
                 fits = this.memory.beforeReceive(length);
             }
@@ -208,33 +217,172 @@ class CaptureService {
                 this._safeNotify(this.onMemoryPressure, { ...this.memoryUsage(), blocked: true });
                 break;
             }
-            this._receivePart(bytes.subarray(offset, offset + length), { timestamp, arrival });
+            const transportSequence = Number.isSafeInteger(metadata.transportSequence)
+                ? metadata.transportSequence + offset : undefined;
+            this._receivePart(bytes.subarray(offset, offset + length), { timestamp, arrival, transportSequence },
+                length === bytes.length ? metadata : { backendCapture: metadata.backendCapture });
             offset += length;
         }
     }
 
-    _receivePart(bytes, metadata) {
+    beginHistoryHandoff() {
+        const handoff = this.historyHandoff ??= { users: 0, bytes: 0, actions: [] };
+        handoff.users++;
+        return () => {
+            if (--handoff.users === 0 && this.historyHandoff === handoff) this.finishHistoryHandoff();
+        };
+    }
+
+    deferForHistoryHandoff(action, bytes = 0) {
+        const handoff = this.historyHandoff;
+        if (!handoff) return false;
+        if (handoff.bytes + bytes > 2 * 1048576 || handoff.actions.length >= 8192) {
+            this.finishHistoryHandoff();
+            return false;
+        }
+        handoff.bytes += bytes;
+        handoff.actions.push(action);
+        return true;
+    }
+
+    finishHistoryHandoff() {
+        const handoff = this.historyHandoff;
+        this.historyHandoff = null;
+        for (const action of handoff?.actions ?? []) action();
+    }
+
+    setBackendProjection(backend) {
+        if (backend === this.captureBackend) return;
+        this.backendLanes.clear();
+        this.captureBackend = backend;
+        for (const { parser } of this.sources) parser.setBackendFramingRequired?.(Boolean(backend));
+    }
+
+    _backendLane(source) {
+        const previous = this.backendLanes.get(source);
+        if (previous?.isCurrent()) return previous;
+        const parser = source.parser, generation = source.generation, epoch = this.epoch, backend = this.captureBackend;
+        const engineGeneration = this.dataEngine?.generation;
+        const lane = { source, parser, backend, next: 0, items: [],
+            isCurrent: () => !this.disposed && this.epoch === epoch && this.captureBackend === backend &&
+                this.sources.has(source) && !source.rebuilding && source.parser === parser &&
+                source.generation === generation && (source.kind !== 'protocol' || this.dataEngine.generation === engineGeneration) };
+        this.backendLanes.set(source, lane);
+        return lane;
+    }
+
+    _queueBackend(source, item) {
+        const lane = this._backendLane(source);
+        lane.items.push(item);
+        this._drainBackend(lane);
+    }
+
+    _drainBackend(lane) {
+        if (lane.pending || lane.error || !lane.isCurrent()) return;
+        const { source, parser, backend, isCurrent, items } = lane;
+        const request = task => backend.runAnalysis(task);
+        while (lane.next < items.length) {
+            const start = lane.next;
+            let end = start + 1, work;
+            const first = items[start];
+            try {
+                if (first.control) work = first.control(parser, request, isCurrent);
+                else {
+                    let bytes = first.bytes.length;
+                    while (end < items.length && end - start < 512 && !items[end].control &&
+                        bytes + items[end].bytes.length <= 131072) bytes += items[end++].bytes.length;
+                    const parts = items.slice(start, end).filter(part => !part.projectionApplied);
+                    if (parts.length) work = source.kind === 'protocol' ?
+                        this.dataEngine.receiveBackendBatch(parts, request, isCurrent) : parser.appendBackendBatch(parts, request, isCurrent);
+                }
+            } catch (error) { work = Promise.reject(error); }
+            const finish = () => {
+                if (!isCurrent()) return;
+                const arrival = items[end - 1].stamp.arrival;
+                lane.next = end;
+                if (lane.next === items.length) { items.length = 0; lane.next = 0; }
+                else if (lane.next >= 512) { items.splice(0, lane.next); lane.next = 0; }
+                source.sampleRate?.observe(parser.frameCount, arrival);
+                if (source.refs && source.kind === 'raw' && parser.boundary === 'idle' && parser.length)
+                    this.notifySourceChange(source, { pendingRaw: true });
+            };
+            if (!work?.then) { finish(); continue; }
+            lane.pending = work.then(finish, error => {
+                if (isCurrent()) { lane.error = error; this._error(source, error); }
+            }).finally(() => {
+                lane.pending = null;
+                this._drainBackend(lane);
+                if (!this.disposed) this._prune();
+            });
+            return;
+        }
+    }
+
+    resumeBackendProjections() {
+        for (const lane of this.backendLanes.values()) {
+            lane.error = null;
+            this._drainBackend(lane);
+        }
+    }
+
+    waitForBackendProjections() {
+        const lanes = [...this.backendLanes.values()].filter(lane => lane.isCurrent() && lane.next < lane.items.length);
+        const failed = lanes.find(lane => lane.error);
+        if (failed) return Promise.reject(failed.error);
+        const promises = [];
+        for (const lane of lanes) {
+            const stamp = lane.items.at(-1).stamp;
+            promises.push(new Promise((resolve, reject) => {
+                lane.items.push({ stamp, control: () => resolve() });
+                const watch = () => {
+                    if (lane.error) reject(lane.error);
+                    else if (lane.isCurrent() && lane.pending) void lane.pending.then(watch);
+                    else resolve();
+                };
+                this._drainBackend(lane);
+                watch();
+            }));
+        }
+        return promises.length ? Promise.all(promises) : null;
+    }
+
+    _receivePart(bytes, metadata, { numeric, framing, protocol, backendCapture } = {}) {
         const stamp = this.history.append(bytes, { timestamp: metadata.timestamp ?? this.wallNow(),
             arrival: metadata.arrival ?? this.now(), order: this.nextOrder++ });
+        stamp.transportSequence = metadata.transportSequence;
+        const useBackend = backendCapture && this.captureBackend;
         this.receiving = true;
         const changes = this.batchChanges = new Map();
         try {
             for (const source of this.sources) {
                 if (source.rebuilding || this.dataEngine && !this.dataEngine.shouldFeed(source)) continue;
                 try {
-                    source.parser.appendData(bytes, stamp);
+                    if (useBackend) {
+                        this._queueBackend(source, { bytes, stamp, projection: source.kind === 'numeric' ? numeric : framing });
+                        continue;
+                    }
+                    source.parser.appendData(bytes, stamp, source.kind === 'numeric' ? numeric : framing);
                     source.sampleRate?.observe(source.parser.frameCount, stamp.arrival);
                     if (source.refs && source.kind === 'raw' && source.parser.boundary === 'idle' && source.parser.length)
                         this.notifySourceChange(source, { pendingRaw: true });
                 }
                 catch (error) { this._error(source, error); }
             }
-            this.dataEngine?.receive(bytes, stamp);
+            if (useBackend) {
+                const engine = this.dataEngine;
+                if (engine?.mode === 'Self_Defined_Frame' && !engine.rebuilding)
+                    this._queueBackend(engine.recordsSource, { bytes, stamp, projection: protocol?.error ? null : protocol });
+            } else if (protocol?.error) this._error(this.dataEngine?.recordsSource, new Error(protocol.error));
+            else this.dataEngine?.receive(bytes, stamp, protocol);
             for (const entry of this.textStats.values()) {
                 if (!entry.rebuilding && entry.counter) {
-                    entry.counter.write(bytes);
-                    entry.endByte = stamp.endByte;
-                    this._publishStats(entry);
+                    const live = this._backendTextCounter(entry);
+                    if (live) live.advance();
+                    else {
+                        entry.counter.write(bytes);
+                        entry.endByte = stamp.endByte;
+                        this._publishStats(entry);
+                    }
                 }
             }
         } finally {
@@ -243,6 +391,78 @@ class CaptureService {
             for (const [source, options] of changes) this._safeNotify(this.onChange, source, options);
         }
         this._prune();
+    }
+
+    backendArrayFormat() {
+        if (this.dataEngine?.mode !== 'Data_Array') return null;
+        const { parser, format } = this.dataEngine.arraySource;
+        return { header: [...parser.headerBytes], footer: [...parser.footerBytes], checksum: parser.enableChecksum,
+            type: parser.dataType, littleEndian: parser.littleEndian, channels: parser.channelsCount,
+            idleTimeoutMs: format.idleTimeoutMs ?? 0 };
+    }
+
+    backendRawFormat() {
+        if (!this.dataEngine || this.dataEngine.audioInput) return null;
+        return { maxFrameBytes: this.maxRawFrameBytes, idleTimeoutMs: (this.rawIdleGapSeconds ?? .001) * 1000 };
+    }
+
+    backendRawFollowFormat() {
+        const { rawArrayFraming, rawProtocolFraming } = this;
+        if (!rawArrayFraming && !rawProtocolFraming) return null;
+        return { boundary: 'idle', encoding: 'utf-8', maxFrameBytes: this.maxRawFrameBytes,
+            idleGapSeconds: this.rawIdleGapSeconds ?? .001,
+            arrayFraming: rawArrayFraming ? { ...rawArrayFraming,
+                header: [...rawArrayFraming.header], footer: [...rawArrayFraming.footer] } : null,
+            protocolFraming: rawProtocolFraming?.schema ?? rawProtocolFraming ?? null };
+    }
+
+    finishBackendArrayIdle(sequence, stamp, compatible = true) {
+        const source = this.dataEngine?.arraySource;
+        if (this.dataEngine?.mode !== 'Data_Array' || source.rebuilding) return;
+        if (!this.captureBackend) {
+            if (compatible) source.parser.finishRemoteIdle?.(sequence);
+            return;
+        }
+        this._queueBackend(source, { stamp, control: parser => {
+            if (compatible) parser.finishRemoteIdle?.(sequence);
+            else if (parser.remoteNextByte === sequence) parser.idleTimeout?.expireAt(stamp.arrival);
+        } });
+    }
+
+    finishBackendRawIdle(sequence, stamp, compatible = true) {
+        for (const source of this.sources) {
+            const { parser, format } = source;
+            if (source.kind !== 'raw' || source.rebuilding || format.textBoundary !== 'idle' ||
+                format.arrayFraming || format.protocolFraming) continue;
+            if (!this.captureBackend) { if (compatible) parser.finishBackendRawIdle(sequence); continue; }
+            this._queueBackend(source, { stamp, control: (parser, request, isCurrent) => {
+                if (compatible && parser.backendFramed && parser.backendNextByte === sequence)
+                    parser.finishBackendRawIdle(sequence);
+                else return parser.finishBackendRawRecovery(stamp, request, isCurrent);
+            } });
+        }
+    }
+
+    finishBackendProtocolIdle(projection, stamp) {
+        const engine = this.dataEngine;
+        if (engine?.mode !== 'Self_Defined_Frame' || engine.rebuilding) return;
+        if (this.captureBackend) this._queueBackend(engine.recordsSource, { stamp,
+            control: (_parser, request, isCurrent) =>
+                engine.receiveBackendBatch([{ bytes: null, stamp, projection }], request, isCurrent) });
+        else engine.consumeRemoteProtocol(projection);
+    }
+
+    finishBackendRawFollow(follow, stamp) {
+        for (const source of this.sources) {
+            if (source.kind !== 'raw' || source.rebuilding || !(source.format.arrayFraming || source.format.protocolFraming)) continue;
+            const finish = (parser, request, isCurrent) => {
+                if (!follow || !parser.finishBackendRawFollow(follow))
+                    return request && parser.finishBackendRawRecovery({ ...stamp, endStream: follow?.streamEnded }, request, isCurrent);
+                if (follow.streamEnded && source.frames.length) source.frames.markStreamEnded(source.frames.length - 1);
+            };
+            if (this.captureBackend) this._queueBackend(source, { stamp, control: finish });
+            else finish(source.parser);
+        }
     }
 
     acquireSource(format = {}, { rebuild = this.rebuildHistory } = {}) {
@@ -329,7 +549,16 @@ class CaptureService {
 
     _workerReplayOptions(source, length) {
         const pool = this.workerPool;
+        if (this.captureBackend?.session) {
+            const request = task => this.captureBackend.runAnalysis(task);
+            if (source.kind === 'numeric') return { frameArray: request, maxSliceBytes: 131072 };
+            if (source.kind === 'raw') return { frameRaw: request };
+        }
         const remote = source.kind === 'numeric' && this.numericBatchDecoder?.state === 'bound' ? this.numericBatchDecoder : null;
+        if (remote?.supportsAnalysis?.({ kind: 'array-frame-replay' }))
+            return { frameArray: task => remote.runAnalysis(task), maxSliceBytes: 131072 };
+        if (source.kind === 'raw' && pool.backend?.session && pool.backend.supportsAnalysis?.({ kind: 'raw-replay-batch' }))
+            return { frameRaw: task => pool.backend.runAnalysis(task) };
         if (length < 524288 || (!remote && !pool.available)) return {};
         const options = { maxPendingDecodes: remote ? 1 : Math.max(1, pool.workerLimit ?? pool.maxWorkers) };
         if (source.kind === 'numeric') options.decodeBatch = records => {
@@ -368,9 +597,12 @@ class CaptureService {
             }, ...this._workerReplayOptions(source, snapshotEnd - startByte) };
         if (this.yieldControl) options.yieldControl = this.yieldControl;
         source.ready = (async () => {
-            let result;
+            let result, releaseHandoff;
             try {
                 result = await captureServiceDependencies.replayCaptureHistory(this.history, source.format, this.capacity, options);
+                if ((options.frameArray || options.frameRaw) && !cancelled() &&
+                    (this.history.endByte > snapshotEnd || result.revision !== this.history.revision))
+                    releaseHandoff = this.beginHistoryHandoff();
                 while (!cancelled() && !result.cancelled &&
                     (result.endByte < this.history.endByte || result.revision !== this.history.revision)) {
                     result = await captureServiceDependencies.replayCaptureHistory(this.history, source.format, this.capacity,
@@ -382,6 +614,8 @@ class CaptureService {
                 if (source.kind === 'numeric') source.frames.definitions = this.channelDefinitions;
                 const computedReady = source.frames.replaceFrom(result.frames);
                 source.parser = result.parser;
+                if (options.frameArray) source.parser.remoteNextByte = undefined;
+                source.parser.setBackendFramingRequired?.(Boolean(this.captureBackend));
                 source.parser.idleTimeout?.setClock(this.parserOptions);
                 if (source.kind === 'raw') {
                     // Replay uses inert timers; adopt the caller's clock/scheduler before live handoff.
@@ -410,7 +644,10 @@ class CaptureService {
                     this._attach(source);
                 }
             }
-            finally { if (source.replayGeneration === generation) source.replayStorage = null; }
+            finally {
+                releaseHandoff?.();
+                if (source.replayGeneration === generation) source.replayStorage = null;
+            }
             return source;
         })();
         return source.ready;
@@ -442,9 +679,15 @@ class CaptureService {
 
     get hasRetainedArrayCutover() { return this.arrayCutoverByte > this.history.startByte; }
 
-    _switchParser(source, format, parser) {
+    async _switchParser(source, format, parser) {
         this._dropTextStats(source);
-        source.parser.flushPending();
+        if (this.captureBackend && source.kind === 'raw' && source.parser.length) {
+            const backend = this.captureBackend, epoch = this.epoch, oldParser = source.parser;
+            const current = () => !this.disposed && this.epoch === epoch &&
+                this.captureBackend === backend && source.parser === oldParser;
+            await oldParser.finishBackendRawRecovery({ endStream: true }, task => backend.runAnalysis(task), current);
+            if (!current()) return source;
+        } else source.parser.flushPending();
         source.parser.reset();
         source.sampleRate?.reset({ keepRate: true });
         source.generation++;
@@ -549,13 +792,38 @@ class CaptureService {
 
     endStream(boundary = { timestamp: this.wallNow(), arrival: this.now() }) {
         if (this.disposed) return;
+        this.finishHistoryHandoff();
         this.history.markBoundary(boundary);
-        this.dataEngine?.endStream(boundary);
+        const stamp = { ...boundary, byteOffset: this.history.endByte };
+        const engine = this.dataEngine;
+        if (this.captureBackend && engine?.mode === 'Self_Defined_Frame' && !engine.rebuilding)
+            this._queueBackend(engine.recordsSource, { stamp, control: (_parser, request, isCurrent) =>
+                engine.endBackendStream(stamp, request, isCurrent) });
+        else engine?.endStream(boundary);
         this.receiving = true;
         try {
             for (const source of this.sources) {
                 if (source.rebuilding || source.engineManaged) continue;
                 try {
+                    if (this.captureBackend) {
+                        this._queueBackend(source, { stamp, control: (parser, request, isCurrent) => {
+                            source.sampleRate?.reset({ keepRate: true });
+                            if (source.kind === 'raw') {
+                                const mark = () => {
+                                    if (isCurrent() && source.frames.length) source.frames.markStreamEnded(source.frames.length - 1);
+                                };
+                                const work = parser.length ?
+                                    parser.finishBackendRawRecovery({ ...stamp, endStream: true }, request, isCurrent) : parser.flushPending();
+                                if (work?.then) return work.then(mark);
+                                mark();
+                                return;
+                            }
+                            parser.flushPending();
+                            parser.remoteFraming = false;
+                            parser.remoteNextByte = undefined;
+                        } });
+                        continue;
+                    }
                     source.parser.idleTimeout?.expireAt(boundary.arrival);
                     source.parser.flushPending();
                     source.sampleRate?.reset({ keepRate: true });
@@ -563,11 +831,16 @@ class CaptureService {
                 } catch (error) { this._error(source, error); }
             }
             for (const entry of this.textStats.values()) if (!entry.rebuilding && entry.counter) {
-                entry.counter.flush();
-                entry.counter.decoder = new captureServiceDependencies.TextCodec.TextCharacterCounter(entry.encoding).decoder;
-                this._publishStats(entry);
+                const live = this._backendTextCounter(entry);
+                if (live) live.advance();
+                else {
+                    entry.counter.flush();
+                    entry.counter.decoder = new captureServiceDependencies.TextCodec.TextCharacterCounter(entry.encoding).decoder;
+                    this._publishStats(entry);
+                }
             }
         } finally { this.receiving = false; }
+        this.onStreamBoundary?.();
         this._prune();
         this._safeNotify(this.onChange, null);
     }
@@ -595,10 +868,33 @@ class CaptureService {
         entry.failed = entry.counter.failed;
     }
 
+    _backendTextCounter(entry) {
+        if (!entry.liveCounter && captureServiceDependencies.supportsBackendTextCount(this.workerPool, entry.encoding)) {
+            entry.liveCounter = captureServiceDependencies.continueBackendTextCount(this.history, entry.encoding, entry.counter,
+                entry.endByte, this.workerPool, {
+                    isCancelled: () => this.disposed || this.textStats.get(entry.key) !== entry,
+                    onPin: pin => {
+                        entry.pin = pin;
+                        if (pin === null) this._prune();
+                    },
+                    onUpdate: endByte => {
+                        entry.endByte = entry.pin = endByte;
+                        this._publishStats(entry);
+                        for (const source of entry.sources) this._safeNotify(this.onChange, source);
+                    },
+                    onError: error => this._error(entry.sources.values().next().value, error)
+                });
+        }
+        return entry.liveCounter;
+    }
+
     _dropTextStats(source) {
         for (const [key, entry] of this.textStats) {
             entry.sources.delete(source);
-            if (!entry.sources.size) this.textStats.delete(key);
+            if (!entry.sources.size) {
+                entry.liveCounter?.dispose();
+                this.textStats.delete(key);
+            }
         }
     }
 
@@ -613,21 +909,31 @@ class CaptureService {
             return entry;
         }
         const epoch = this.epoch, end = this.history.endByte;
-        const entry = { total: 0, failed: 0, rebuilding: true, encoding, endByte: end, pin: start,
+        const entry = { key, total: 0, failed: 0, rebuilding: true, encoding, endByte: end, pin: start,
             counter: null, ready: null, sources: new Set([source]) };
         this.textStats.set(key, entry);
         const cancelled = () => this.disposed || epoch !== this.epoch || this.textStats.get(key) !== entry;
         entry.ready = (async () => {
             try {
-                const pool = end - start >= 524288 ? this.workerPool : null;
+                const usesBackend = captureServiceDependencies.supportsBackendTextCount(this.workerPool, encoding);
+                const pool = usesBackend || end - start >= 524288 ? this.workerPool : null;
                 const counter = await captureServiceDependencies.countCaptureText(this.history, encoding, pool,
                     { startByte: start, endByte: end, flushPending: false, isCancelled: cancelled });
                 if (!counter || cancelled()) return entry;
+                entry.counter = counter;
+                const live = this._backendTextCounter(entry);
+                if (live) {
+                    entry.rebuilding = false;
+                    this._publishStats(entry);
+                    await live.advance(true);
+                    if (!cancelled()) this._safeNotify(this.onChange, source);
+                    return entry;
+                }
                 for (const span of this.history.readRange(end, this.history.endByte)) {
                     counter.write(span.bytes);
                     if (span.streamEnded) { counter.flush(); counter.decoder = new TextCharacterCounter(encoding).decoder; }
                 }
-                entry.counter = counter; entry.endByte = this.history.endByte;
+                entry.endByte = this.history.endByte;
                 entry.pin = null; entry.rebuilding = false;
                 this._publishStats(entry);
                 this._prune();
@@ -653,13 +959,22 @@ class CaptureService {
                 earliest = Math.min(earliest, parser.nextByte - parser.length);
         }
         for (const entry of this.textStats.values()) if (entry.pin !== null) earliest = Math.min(earliest, entry.pin);
+        for (const [source, lane] of this.backendLanes) {
+            if (!lane.isCurrent()) { this.backendLanes.delete(source); continue; }
+            const byteOffset = lane.items[lane.next]?.stamp?.byteOffset;
+            if (Number.isSafeInteger(byteOffset)) earliest = Math.min(earliest, byteOffset);
+        }
         this.history.pruneBefore(earliest);
     }
 
     clear() {
         this.epoch++;
+        this.backendLanes.clear();
+        this.historyHandoff = null;
+        this.onStreamBoundary?.();
         this.arrayCutoverByte = undefined;
         this.history.clear();
+        for (const entry of this.textStats.values()) entry.liveCounter?.dispose();
         this.textStats.clear();
         this.txFrames.clear();
         this.stats.rxBytes = 0; this.stats.txBytes = 0;
@@ -679,12 +994,14 @@ class CaptureService {
     dispose() {
         if (this.disposed) return;
         this.disposed = true; this.epoch++;
+        this.backendLanes.clear();
         this.dataEngine?.dispose();
         for (const source of this.sources) {
             source.generation++; source.parser.reset(); source.frames.dispose?.(); source.frames.clear();
             source.replayStorage = null; source.errors.length = 0; source.errorBytes = 0;
         }
         this.history.clear(); this.txFrames.clear();
+        for (const entry of this.textStats.values()) entry.liveCounter?.dispose();
         this.sources.clear(); this.sourceKeys.clear(); this.textStats.clear();
         if (this.ownsWorkerPool) this.workerPool.dispose();
     }

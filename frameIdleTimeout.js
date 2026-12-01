@@ -9,8 +9,9 @@
         const pending = () => parser.length ?? parser.writeOffset - parser.readOffset;
         const state = {
             now: () => performance.now(), setTimeout: (callback, delay) => globalThis.setTimeout(callback, delay),
-            clearTimeout: handle => globalThis.clearTimeout(handle), ...clock,
+            clearTimeout: handle => globalThis.clearTimeout(handle), ...clock, timeoutMs,
             setClock(next) { for (const key of ['now','setTimeout','clearTimeout']) if (next[key]) state[key] = next[key]; },
+            markArrival(arrival) { deadline = pending() ? arrival + timeoutMs : NaN; },
             expireAt(arrival) {
                 if (timeoutMs && pending() && arrival >= deadline) parser.flushPending('timeout');
             },
@@ -18,7 +19,7 @@
         };
         const schedule = () => {
             state.cancel();
-            if (!timeoutMs || parser.suspendTimers || !pending() || !Number.isFinite(deadline)) return;
+            if (!timeoutMs || parser.remoteFraming || parser.suspendTimers || !pending() || !Number.isFinite(deadline)) return;
             const revision = version;
             timer = state.setTimeout(() => {
                 if (revision !== version) return;
@@ -31,12 +32,12 @@
         };
         parser.idleTimeout = state;
         parser.reset = function(...args) { state.cancel(); deadline = NaN; return originalReset.apply(this, args); };
-        parser.appendData = function(data, metadata = {}) {
+        parser.appendData = function(data, metadata = {}, remote) {
             if (!data?.length && !data?.byteLength) return originalAppend.call(this, data, metadata);
             const arrival = Number.isFinite(metadata.arrival) ? metadata.arrival : state.now();
-            state.expireAt(arrival);
-            const result = originalAppend.call(this, data, metadata);
-            deadline = pending() ? arrival + timeoutMs : NaN;
+            if (!remote || !parser.remoteFraming) state.expireAt(arrival);
+            const result = originalAppend.call(this, data, metadata, remote);
+            state.markArrival(arrival);
             schedule();
             return result;
         };

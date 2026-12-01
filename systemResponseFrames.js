@@ -1,9 +1,11 @@
 /** Read-only, per-widget system view. No received samples, byte positions or timestamps are invented. */
 const responseFrameApi = typeof module !== 'undefined' ? require('./systemResponse') : globalThis.SerialPlotter;
 class SystemResponseFrames {
-    constructor() {
+    constructor({ backend, onChange } = {}) {
         this.responseMode = true; this.rawMode = false; this.version = 0; this.channelCount = 0;
         this.length = 0; this.capacity = 0; this.count = 1000; this.entries = new Map(); this.cache = new Map();
+        this.backend = backend;
+        this.onChange = onChange;
     }
     configure(source, count, frequencyCount = count) {
         const entries = new Map([...source.engine.entries].filter(([, entry]) => entry.kernel || entry.system));
@@ -25,11 +27,32 @@ class SystemResponseFrames {
         if (!entry) return { samples: [], mags: [], phases: [], fftSize: 0, error: '' };
         let cached = this.cache.get(number);
         if (!cached) {
-            cached = { key: this._key(entry), response: responseFrameApi.prepareSystemResponse(entry, this.count, this.gridSize) };
+            const backend = this.backend;
+            const remote = backend?.session && backend.supportsAnalysis({ kind: 'system-response' });
+            if (!remote) {
+                cached = { key: this._key(entry), response: responseFrameApi.prepareSystemResponse(entry, this.count, this.gridSize) };
+                this.cache.set(number, cached);
+                return cached.response;
+            }
+            const task = { kind: 'system-response', count: this.count, gridSize: this.gridSize,
+                kernel: entry.kernel, system: entry.system && {
+                    ast: entry.system.ast, inputSize: entry.system.inputSize, outputSize: entry.system.outputSize
+                } };
+            cached = { key: this._key(entry), response: { samples: [], mags: [], phases: [], fftSize: 0, error: '' } };
             this.cache.set(number, cached);
+            if (backend.state === 'bound') {
+                const publish = response => {
+                    if (this.cache.get(number) !== cached) return;
+                    cached.response = response;
+                    this.version++;
+                    this.onChange?.();
+                };
+                backend.runAnalysis(task).then(publish, error => publish({ ...cached.response, error: error.message }));
+            }
         }
         return cached.response;
     }
+    invalidate() { this.cache.clear(); this.version++; }
     channelSlice(channel, start = 0, end = this.length) {
         const samples = this.frequencyForChannel(channel).samples;
         if (!samples.length) return [];

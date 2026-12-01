@@ -1,7 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { SynchronizedFrames } = require('../engineFrames');
-const { synchronizedCsvChunks, widgetExportSelection, parsedTextChunks, parsedByteChunks } = require('../engineExport');
+const { synchronizedCsvChunks, synchronizedCsvChunksInBackend, widgetExportSelection, parsedTextChunks, parsedByteChunks } =
+    require('../engineExport');
 const { structuredCsvChunksAsync } = require('../protocolRecords');
 const { FrameBuffer } = require('../frameBuffer');
 const { migrateWorkspaceConfig, validateWorkspaceConfig } = require('../widgetConfig');
@@ -116,6 +117,18 @@ test('synchronized CSV honors timestamp choices and exports missing values and p
     assert.match(states, /Timestamp/); assert.match(states, /new,7/); assert.match(states, /held,7/); assert.match(states, /expired,7/);
 });
 
+test('backend synchronized CSV discards a batch when the retained window moves during the request', async () => {
+    const frames = new SynchronizedFrames(1, 2, { sampleRate: 1000 });
+    frames.ingest(1000, new Map([[0, 2]]), { order: 1, byteOffset: 1 });
+    frames.advance(1001);
+    const chunks = synchronizedCsvChunksInBackend(frames, [{ name: '温度' }], { async runAnalysis() {
+        frames.advance(1002);
+        return '0,2\r\n';
+    } });
+    assert.equal((await chunks.next()).value, 'Index,温度\r\n');
+    await assert.rejects(chunks.next(), /同步表已被覆盖/);
+});
+
 test('structured CSV discovers columns asynchronously and preserves exact64 values', async () => {
     const frames = new FrameBuffer(1, 300); frames.setRawMode(true);
     for (let index = 0; index < 300; index++) frames.appendRaw(Uint8Array.of(index & 255), 't', index, index);
@@ -141,4 +154,15 @@ test('variable arrays including empty arrays use one restorable JSON column', as
     for await (const chunk of structuredCsvChunksAsync(frames, decode, { yieldControl: async () => {} })) chunks.push(chunk);
     assert.match(chunks[0], /Warnings,points\r\n/); assert.doesNotMatch(chunks[0], /points\[/);
     assert.match(chunks.join(''), /\[\]/); assert.match(chunks.join(''), /x""/);
+});
+test('protocol frame success stays with the retained bytes through resize', async () => {
+    const { FrameBuffer } = require('../frameBuffer');
+    const frames = new FrameBuffer(1, 64);
+    frames.appendRaw(Uint8Array.of(1), '', 1, 1000, { protocolSuccess: false });
+    frames.appendRaw(Uint8Array.of(2), '', 2, 1001, { protocolSuccess: true });
+    frames.resize(8);
+    const source = { kind: 'protocol', frames, decodeRecord: () => assert.fail('success flag was stored with this frame') };
+    const chunks = [];
+    for await (const part of parsedByteChunks({ source }, null, { format: 'binary' })) chunks.push(...part);
+    assert.deepEqual(chunks, [2]);
 });

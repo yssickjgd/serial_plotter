@@ -2,6 +2,10 @@
 const textHistoryCodec = typeof module !== 'undefined'
     ? require('./textCodec') : globalThis.SerialPlotter.TextCodec;
 
+function supportsBackendTextCount(pool, encoding) {
+    return Boolean(pool?.backend?.session && pool.backend.supportsAnalysis?.({ kind: 'text-count', encoding }));
+}
+
 // UTF-8 and legacy cuts precede a byte that cannot continue an earlier character.
 // UTF-16 cuts follow a complete unit other than a leading surrogate.
 function textHistorySafeCut(bytes, encoding, byteOffset, orphanAllowed) {
@@ -50,7 +54,7 @@ async function countCaptureText(history, format, pool, {
     if (isCancelled()) return null;
     const spans = history.readRange(startByte, endByte, { maxSliceBytes: 65536 });
 
-    if (!pool?.available) {
+    if (!pool?.available && !supportsBackendTextCount(pool, encoding)) {
         let streamOrigin = origin;
         for (const span of spans) {
             if (isCancelled()) return null;
@@ -167,6 +171,63 @@ async function countCaptureText(history, format, pool, {
     return counter;
 }
 
-if (typeof module !== 'undefined') module.exports = { countCaptureText };
+/** Retain a cursor in the acquisition log and submit bounded text jobs in stream order. */
+function continueBackendTextCount(history, encoding, counter, startByte, pool, {
+    isCancelled, onPin, onUpdate, onError
+}) {
+    const abort = new AbortController();
+    const cancelled = () => abort.signal.aborted || isCancelled();
+    let cursor = startByte, lastBoundary = -1, active = null, timer = null, dirty = false, failed = false;
+    async function drain(target) {
+        while (!cancelled()) {
+            const bytes = new Uint8Array(Math.min(target - cursor, 65536));
+            let length = 0, flush = false, byteOffset = 0;
+            for (const span of history.readRange(cursor, cursor + bytes.length)) {
+                if (!span.bytes.length && span.endByte === lastBoundary) continue;
+                if (!length) byteOffset = span.byteOffset - span.streamStartByte;
+                bytes.set(span.bytes, length);
+                length += span.bytes.length;
+                if (span.streamEnded) { flush = true; break; }
+            }
+            if (!length && !flush) return;
+            const { pending, orphanByte } = counter.decoder;
+            const result = await pool.runTask({ kind: 'text-count', bytes: bytes.subarray(0, length), encoding,
+                pending, orphanByte, byteOffset, flush }, { signal: abort.signal });
+            if (cancelled()) return;
+            counter.total += result.total; counter.failed += result.failed;
+            counter.decoder.pending = result.pending;
+            counter.decoder.orphanByte = !flush && result.orphanByte;
+            cursor += length;
+            if (flush) lastBoundary = cursor;
+            onUpdate(cursor);
+        }
+    }
+    function run() {
+        timer = null;
+        dirty = false;
+        if (cancelled()) return;
+        active = drain(history.endByte).then(() => { failed = false; }).catch(error => {
+            if (!failed && !cancelled()) onError(error);
+            failed = true;
+        }).finally(() => {
+            active = null;
+            if (cancelled()) return;
+            if (dirty) advance();
+            else if (!failed) onPin(null);
+        });
+        return active;
+    }
+    function advance(immediate = false) {
+        if (cancelled()) return;
+        dirty = true;
+        onPin(cursor);
+        if (active) return active;
+        if (immediate) { clearTimeout(timer); return run(); }
+        if (timer === null) timer = setTimeout(run, 16);
+    }
+    return { advance, dispose() { abort.abort(); clearTimeout(timer); } };
+}
+
+if (typeof module !== 'undefined') module.exports = { countCaptureText, supportsBackendTextCount, continueBackendTextCount };
 globalThis.SerialPlotter ??= {};
-globalThis.SerialPlotter.countCaptureText = countCaptureText;
+Object.assign(globalThis.SerialPlotter, { countCaptureText, supportsBackendTextCount, continueBackendTextCount });

@@ -1,0 +1,300 @@
+const { randomUUID } = require('node:crypto');
+const { WorkspaceChannelCapture } = require('../workspaceChannels');
+const { sourceFields, packWorkspaceDelta } = require('../workspaceProjection');
+const { normalizeSourceTimebase } = require('../sourceTimebase');
+const { FrameBuffer } = require('../frameBuffer');
+const { ComputedFrames } = require('../computedFrames');
+const { synchronizedCsvRow } = require('../engineExport');
+const { Protocol } = require('../protocolEngine');
+const { protocolFieldProjection } = require('../dataEngine');
+
+class InputFrames {
+    constructor() {
+        this.blocks = [];
+        this.end = 0;
+        this.first = 0;
+    }
+    get length() { return this.end - this.first; }
+    frameOrdinalAt(index) { return index >= 0 && index < this.length ? this.first + index : NaN; }
+    find(ordinal) {
+        let lo = 0, hi = this.blocks.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (this.blocks[mid].first <= ordinal) lo = mid + 1;
+            else hi = mid;
+        }
+        return this.blocks[lo - 1];
+    }
+    blockAt(index) {
+        const ordinal = this.frameOrdinalAt(index);
+        if (!(this.cached?.first <= ordinal && ordinal < this.cached.end)) this.cached = this.find(ordinal);
+        return this.cached;
+    }
+    offset(index, field) {
+        const block = this.blockAt(index);
+        return block?.frames[(this.first + index - block.first) * block.stride + field];
+    }
+    orderAt(index) { return this.offset(index, sourceFields.order); }
+    timestampAt(index) { return this.offset(index, sourceFields.timestamp); }
+    rawByteOffsetAt(index) { return this.offset(index, sourceFields.byteOffset); }
+    rawEndByteAt(index) { return this.offset(index, sourceFields.endByte); }
+    streamByteAt(index) { return this.offset(index, sourceFields.streamStart); }
+    getValue(channel, index) {
+        const block = this.blockAt(index), field = block?.values.get(channel);
+        return field === undefined ? NaN : this.offset(index, field);
+    }
+    getTimingValue(channel, index) {
+        const block = this.blockAt(index);
+        const field = block?.timings.get(channel);
+        if (field === undefined) return this.getValue(channel, index);
+        const flat = (this.first + index - block.first) * block.stride + field;
+        return block.exacts.get(flat) ?? block.frames[flat];
+    }
+    protocolAt(index) {
+        const block = this.blockAt(index);
+        if (!block?.rawPackets) return null;
+        const relative = this.first + index - block.first;
+        if (block.projector !== this.projector) {
+            block.projector = this.projector;
+            block.projected = new Map();
+        }
+        if (!block.projected.has(relative)) {
+            const { compiled, mappings, maxFields } = this.projector;
+            let projection = null;
+            try {
+                const record = Protocol.decode(block.rawPackets[relative], compiled, { maxFields });
+                if (record.valid !== false && record.known !== false) projection = protocolFieldProjection(record, compiled, mappings);
+            } catch (error) {
+                // A newer protocol revision may read retained bytes accepted
+                // under its predecessor. They still remain in the raw archive.
+                if (!(error instanceof Protocol.ProtocolError)) throw error;
+            }
+            block.projected.set(relative, projection);
+        }
+        return block.projected.get(relative);
+    }
+    streamStartAt(byteOffset) {
+        // A frame's byte offset is monotonic, including its successively parsed
+        // PCM blocks. This fallback also handles the first retained frame after a cut.
+        let lo = 0, hi = this.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (this.rawByteOffsetAt(mid) <= byteOffset) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo ? this.streamByteAt(lo - 1) : 0;
+    }
+    append(batch, capacity) {
+        const { columns, markers, frames, first, keepFrom, rawPackets, schema, mappingKey, maxFields, exact } = batch;
+        const stride = sourceFields.length + columns.length + markers.length, rows = frames.length / stride, end = first + rows;
+        if (!Number.isSafeInteger(rows) || !Number.isSafeInteger(first) || !Number.isSafeInteger(keepFrom) ||
+            first < 0 || keepFrom < 0 || !Number.isSafeInteger(end) || !(frames instanceof Float64Array) ||
+            rawPackets && (!Array.isArray(rawPackets) || rawPackets.length !== rows ||
+                rawPackets.some(packet => !(packet instanceof Uint8Array))))
+            throw new RangeError('同步来源帧位置或列布局无效');
+        if (rawPackets) {
+            const schemaKey = JSON.stringify(schema);
+            if (this.projector?.schemaKey !== schemaKey || this.projector.mappingKey !== mappingKey ||
+                this.projector.maxFields !== maxFields)
+                this.projector = { schemaKey, mappingKey, maxFields, compiled: Protocol.compile(schema), mappings: new Map(JSON.parse(mappingKey)) };
+        }
+        if (rows && !this.blocks.length) this.first = this.end = first;
+        if (rows && end > this.end) {
+            if (first > this.end) this.blocks = [];
+            const values = new Map(columns.map((channel, index) => [channel, sourceFields.length + index]));
+            const timings = new Map(markers.map((channel, index) => [channel, sourceFields.length + columns.length + index]));
+            this.blocks.push({ first, end, stride, frames, values, timings, rawPackets, exacts: new Map(exact) });
+            this.end = end;
+        }
+        this.first = Math.min(this.end, Math.max(this.first, keepFrom, this.blocks[0]?.first ?? 0, this.end - capacity));
+        let remove = 0;
+        while (this.blocks[remove]?.end <= this.first) remove++;
+        if (remove) this.blocks.splice(0, remove);
+        this.cached = null;
+    }
+}
+
+function setupLane(batch, previous, capacity) {
+    const { id, epoch, generation, mode, offset, audio, rate, channelRecords, packetGroups } = batch;
+    const protocol = mode === 'Self_Defined_Frame';
+    const identity = [id, epoch, generation, mode].join(':');
+    if (previous?.identity === identity) {
+        previous.settings.timeOffsetMs = offset;
+        previous.capture.dataEngine.globals.channelRecords = channelRecords;
+        previous.capture.dataEngine.syncSource.frames.channelPacketGroups = packetGroups;
+        previous.source.sampleRate.rate = rate;
+        previous.source.frames.append(batch, capacity);
+        return previous;
+    }
+    const frames = new InputFrames();
+    frames.append(batch, capacity);
+    const source = { frames, generation, sampleRate: { rate } };
+    const engine = {
+        mode, audioInput: audio, globals: { channelRecords },
+        arraySource: protocol ? null : source,
+        recordsSource: protocol ? source : null,
+        syncSource: { frames: { channelPacketGroups: packetGroups } },
+        decode: index => {
+            const record = frames.protocolAt(index);
+            return record ? { record } : null;
+        },
+        projectRecord: ({ values, markers }, marker) => ({ values, marker: markers.get(marker) })
+    };
+    return { identity, source, settings: { id, timeOffsetMs: offset },
+        capture: { epoch, dataEngine: engine, history: { streamStartAt: offset => frames.streamStartAt(offset) } } };
+}
+
+async function runComputed(task, context) {
+    const states = context.get('computed-frames') ?? new Map();
+    context.set('computed-frames', states);
+    const { key, revision, first, capacity, rawChannels, names, definitions, columns, operation } = task;
+    if (operation === 'computed-dispose') { states.delete(key); return null; }
+    let state = states.get(key);
+    if (operation === 'computed-read' && (!state || state.revision !== revision || first > state.next))
+        throw Object.assign(new Error('运算通道历史已变化，请重新应用设置'), { code: 'stale-workspace-window' });
+    if (!state && task.knownState)
+        throw Object.assign(new Error('后端运算通道历史需要从保留数据重建'), { code: 'backend-kernel-reset' });
+    if (!state || state.revision !== revision || first > state.next) {
+        if (states.size >= 512 && !states.has(key)) throw new RangeError('运算通道来源数超过限制');
+        const frames = new ComputedFrames(new FrameBuffer(rawChannels, capacity), definitions, { names, symbolVersion: 2 });
+        state = { revision, next: first, frames };
+        states.set(key, state);
+    }
+    const { frames } = state;
+    if (frames.capacity !== capacity) frames.resize(capacity);
+    let resultFirst = first;
+    if (operation === 'computed-definitions') {
+        const { options } = task;
+        frames.channelNames = names;
+        await frames.updateDefinitions(task.nextDefinitions, { ...options, rawChannelCount: task.nextRawChannels,
+            numberMap: options.numberMap && new Map(options.numberMap) });
+        resultFirst = state.next - frames.length;
+    } else if (columns?.length) {
+        const samples = new Float64Array(rawChannels), count = columns[0].length, empty = new Uint8Array();
+        if (columns.length !== rawChannels || columns.some(values => !(values instanceof Float64Array) || values.length !== count))
+            throw new RangeError('运算通道输入列布局无效');
+        for (let row = Math.max(0, state.next - first); row < count; row++) {
+            for (let channel = 0; channel < rawChannels; channel++) samples[channel] = columns[channel][row];
+            frames.append(samples, empty, '', state.next + 1, state.next);
+            state.next++;
+        }
+    }
+    const keepFrom = task.keepFrom ?? 0;
+    frames.discardOldest(Math.max(0, keepFrom - (state.next - frames.length)));
+    const retained = state.next - frames.length, start = Math.max(0, resultFirst - retained);
+    const formulas = frames.definitions.filter(definition => definition.type === 'formula');
+    const batch = Math.max(1, Math.floor(131072 / Math.max(1, formulas.length)));
+    const end = formulas.length ? Math.min(frames.length, start + batch) : frames.length;
+    return { next: state.next, first: retained + start, through: retained + end,
+        columns: formulas.map(({ number }) => [number, frames.copyChannel(number - 1, start, end)]) };
+}
+
+function queryWorkspace(task, state) {
+    const frames = state?.workspace.numericSource.frames;
+    const token = frames && [state.id, state.workspace.epoch, frames.generation].join('/');
+    const stale = () => Object.assign(new Error('同步表保留范围已变化，请重试'), { code: 'stale-workspace-window' });
+    if (task.token !== token || !frames) throw stale();
+    const validRange = (start, end) => Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
+        start >= frames.head && start <= end && end <= frames.next;
+    const validChannel = channel => Number.isSafeInteger(channel) && channel >= 0 && channel < frames.channelCount;
+    if (task.operation === 'workspace-csv') {
+        const { head, start, end, indices } = task;
+        if (head !== frames.head || !validRange(head + start, head + end)) throw stale();
+        if (!Array.isArray(indices) || !indices.every(validChannel) || end - start > 1024 ||
+            (end - start) * indices.length > Math.max(16384, indices.length))
+            throw new RangeError('同步表导出范围无效');
+        const rows = [];
+        for (let row = start; row < end; row++) rows.push(synchronizedCsvRow(frames, indices, row, task));
+        return rows.join('');
+    }
+    const { ranges } = task;
+    if (!Array.isArray(ranges) || ranges.length > 32 ||
+        ranges.some(({ channel }) => !validChannel(channel))) throw new RangeError('同步表频谱通道无效');
+    if (ranges.some(({ start, end }) => !validRange(start, end))) throw stale();
+    const snapshots = [], columns = [];
+    for (const { channel, start, end } of ranges) {
+        const snapshot = frames.fftSnapshot(channel, start - frames.head, end - frames.head, true);
+        snapshots.push(snapshot);
+        columns.push(snapshot ? null : frames.copyChannel(channel, start - frames.head, end - frames.head));
+    }
+    return { snapshots, columns };
+}
+
+async function runWorkspace(task, context) {
+    const { key, capacity, memoryLimit, settings, revision, operation } = task;
+    if (typeof key !== 'string' || key.length > 64) throw new RangeError('同步工作区编号无效');
+    if (['computed', 'computed-definitions', 'computed-read', 'computed-dispose'].includes(operation))
+        return runComputed(task, context);
+    const states = context.get('workspaces') ?? new Map();
+    context.set('workspaces', states);
+    if (operation === 'workspace-csv' || operation === 'fft-snapshots') return queryWorkspace(task, states.get(key));
+    if (operation === 'dispose') {
+        states.get(key)?.workspace.dispose();
+        states.delete(key);
+        return null;
+    }
+    if (operation !== 'collect') throw new RangeError('同步工作区操作无效');
+    let state = states.get(key);
+    if (!state && task.since)
+        throw Object.assign(new Error('后端同步表需要从保留数据重建'), { code: 'backend-kernel-reset' });
+    if (state?.revision !== revision || !state) {
+        state?.workspace.dispose();
+        if (states.size >= 4 && !states.has(key)) throw new RangeError('同步工作区数量超出限制');
+        const budget = Number.isFinite(memoryLimit) && memoryLimit > 0 ? memoryLimit : Number.POSITIVE_INFINITY;
+        state = { revision, id: randomUUID(), lanes: new Map(), budget, lastControl: 0 };
+        state.workspace = new WorkspaceChannelCapture(settings, capacity, { memoryLimit: () => state.budget });
+        states.set(key, state);
+    }
+    const { workspace, lanes } = state;
+    if (Number.isFinite(memoryLimit) && memoryLimit > 0) state.budget = memoryLimit;
+    if (workspace.capacity !== capacity) workspace.resize(capacity);
+    if (Array.isArray(task.pauses)) workspace.pauses = task.pauses;
+    if (task.pauseStarted != null) workspace.pauseStarted = task.pauseStarted;
+    const inputs = task.sources?.map(batch => {
+        const source = setupLane(batch, lanes.get(batch.id), capacity);
+        lanes.set(batch.id, source);
+        return source;
+    });
+    if (inputs) for (const key of lanes.keys()) if (!inputs.some(input => input.settings.id === key)) lanes.delete(key);
+    const globals = workspace.dataEngine.globals;
+    globals.channelNames = settings.channelNames ?? globals.channelNames;
+    globals.channelColors = settings.channelColors ?? globals.channelColors;
+    workspace.timebases = settings.timebases ?? {};
+    workspace.methods = settings.methods ?? {};
+    const frames = workspace.numericSource.frames;
+    frames.sampleMethods = workspace.mappings.map(entry => workspace.methods[entry.sourceId] ?? 'hold');
+    for (const { sequence, ...control } of task.controls ?? []) {
+        if (sequence <= state.lastControl) continue;
+        if (control.type === 'definitions') {
+            const options = { ...control.options, numberMap: control.options?.numberMap && new Map(control.options.numberMap) };
+            await workspace.updateChannelDefinitions(control.definitions, options);
+            globals.channelDefinitions = frames.definitions;
+        } else if (control.type === 'timebase') {
+            const lane = lanes.get(control.id), { timing, audio, from, offset } = control;
+            if (lane) {
+                let cursor = workspace.cursors.get(control.id);
+                if (!cursor) {
+                    cursor = workspace.createCursor(control.id, lane.source, lane.capture.epoch,
+                        audio ? normalizeSourceTimebase() : control.previousTiming, control.previousOffset);
+                    workspace.cursors.set(control.id, cursor);
+                }
+                if (cursor.timebaseChanges.at(-1)?.from === from) cursor.timebaseChanges.pop();
+                cursor.timebaseChanges.push({ from, timing: audio ? normalizeSourceTimebase() : timing, offset });
+                cursor.timebaseChanged = true;
+                workspace.appliedTimebases[control.id] = timing;
+            }
+        }
+        state.lastControl = sequence;
+    }
+    const boundaries = task.boundaries && new Map(task.boundaries.flatMap(([id, boundary]) => {
+        const lane = lanes.get(id);
+        return lane && lane.capture.epoch === boundary.epoch && lane.source.generation === boundary.generation
+            ? [[id, { ...boundary, source: lane.source }]] : [];
+    }));
+    const due = task.inputPending ? -Number.MAX_VALUE : !inputs ? Infinity
+        : workspace.collect(inputs, task.cutoff, task.limit, boundaries);
+    const delta = packWorkspaceDelta(workspace, state.id, task.since);
+    return { due, delta, lastControl: state.lastControl };
+}
+
+module.exports = { runWorkspace };

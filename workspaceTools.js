@@ -572,7 +572,9 @@
                     : numeric ? frames.length * session.numericChannels.length >= 32768
                         : frames.length >= 4096 || bytes >= 262144;
                 const pool = this.service.workerPool;
-                if (pool?.available && large && (!structured || schema)) {
+                const backend = pool?.backend;
+                const remote = backend?.session && backend.supportsAnalysis({ kind: 'monitor-search', schema, search: options });
+                if ((remote || pool?.available && large) && (!structured || schema)) {
                     const abort = new AbortController();
                     this.pending.abort = abort;
                     progress(0, frames.length);

@@ -464,3 +464,71 @@ test('Hex batch assembly advances byte positions when pressure evicts an awaited
     assert.deepEqual(Array.from({ length: result.frames.length }, (_, i) =>
         [result.frames.rawByteOffsetAt(i), ...result.frames.rawBytesAt(i)]), [[1, 22], [2, 33]]);
 });
+
+test('backend raw replay gives the local live parser an exact retained tail and stream boundary', async () => {
+    const capture = history();
+    capture.append(Uint8Array.of(65, 0, 13, 0), { timestamp: 1000, arrival: 0, order: 1 });
+    capture.append(Uint8Array.of(10, 0), { timestamp: 900, arrival: 1, order: 2 });
+    capture.markBoundary({ timestamp: 901, arrival: 2, order: 3 });
+    capture.append(Uint8Array.of(66, 0, 13, 0), { timestamp: 1200, arrival: 3, order: 4 });
+    capture.pruneBefore(1);
+    const format = { captureMode: 'text', textBoundary: 'crlf', textEncoding: 'utf-16le', maxRawFrameBytes: 3 };
+    let kernel;
+    const jobs = [], options = { flushPending: false, maxSliceBytes: 2, yieldControl: async () => {} };
+    const remote = await historyModule.replayCaptureHistory(capture, format, 10, { ...options, async frameRaw(job) {
+        kernel ??= require('../backend/raw_kernel.cjs').createRawReplay();
+        jobs.push(job.kind);
+        return kernel.run(job);
+    } });
+    assert.ok(jobs.filter(kind => kind === 'raw-replay-batch').length > 1);
+    assert.equal(jobs.at(-1), 'raw-replay-close');
+    const local = await historyModule.replayCaptureHistory(capture, format, 10, options);
+    const extra = Uint8Array.of(10, 0);
+    const stamp = { timestamp: 1300, arrival: 4, order: 5, byteOffset: 10, streamStartByte: 6 };
+    for (const result of [remote, local]) {
+        result.parser.appendData(extra, stamp);
+        result.parser.flushPending();
+    }
+    const rows = buffer => Array.from({ length: buffer.length }, (_, index) => buffer.frameAt(index));
+    assert.deepEqual(rows(remote.frames), rows(local.frames));
+    assert.equal(rows(remote.frames).at(-1).byteOffset, 9);
+    assert.equal(rows(remote.frames).some(row => row.streamEnded && row.endByte === 6), true);
+});
+
+test('backend raw replay restores a partial custom-protocol candidate before live bytes arrive', async () => {
+    const { Protocol } = require('../protocolEngine');
+    const { createRawReplay } = require('../backend/raw_kernel.cjs');
+    const { encodeAnalysisJob, decodeAnalysisJob } = require('../v3Backend');
+    const protocolFraming = Protocol.compile({ id: 'variable-frame', schemaVersion: 3, messages: [{
+        id: 'frame', byteLength: 0, lengthFrom: 'size + 2', fields: [
+            { id: 'magic', name: 'magic', type: 'fixed', bytes: [170], byteLength: 1, framingRole: 'sync' },
+            { id: 'size', name: 'size', type: 'uint8', byteLength: 1 },
+            { id: 'data', name: 'data', type: 'bytes', byteLength: 0, lengthFrom: 'size' }
+        ]
+    }] });
+    const capture = history();
+    capture.append(Uint8Array.of(99, 170, 2, 42), { timestamp: 1000, arrival: 0, order: 1 });
+    const format = { captureMode: 'hex', maxRawFrameBytes: 3, protocolFraming };
+    const kernel = createRawReplay();
+    const states = [];
+    const frameRaw = async job => {
+        if (job.kind === 'raw-replay-open') states.push(job.state?.bytes.length);
+        return decodeAnalysisJob(encodeAnalysisJob(kernel.run(decodeAnalysisJob(encodeAnalysisJob(job)))));
+    };
+    const options = { flushPending: false, maxSliceBytes: 2, yieldControl: async () => {} };
+    const remote = await historyModule.replayCaptureHistory(capture, format, 10, { ...options, frameRaw });
+    const local = await historyModule.replayCaptureHistory(capture, format, 10, options);
+    capture.append(Uint8Array.of(43, 170, 1), { timestamp: 1001, arrival: .25, order: 2 });
+    const remoteTail = await historyModule.replayCaptureHistory(capture, format, 10,
+        { ...options, frameRaw, previousResult: remote, preserveCallbacks: true });
+    const localTail = await historyModule.replayCaptureHistory(capture, format, 10,
+        { ...options, previousResult: local, preserveCallbacks: true });
+    assert.deepEqual(states, [undefined, 4]);
+    for (const result of [localTail, remoteTail]) {
+        result.parser.appendData(Uint8Array.of(44), { timestamp: 1002, arrival: .5, order: 3, byteOffset: 7 });
+        result.parser.flushPending();
+    }
+    const rows = buffer => Array.from({ length: buffer.length }, (_, index) => buffer.frameAt(index));
+    assert.deepEqual(rows(remoteTail.frames), rows(localTail.frames));
+    assert.deepEqual(rows(remoteTail.frames).map(row => [...row.bytes]), [[99], [170, 2, 42, 43], [170, 1, 44]]);
+});

@@ -180,7 +180,8 @@ function* structuredCsvChunks(frames, decodeRecord, options = {}) {
         }
     }
     guard();
-    yield ['Index', ...(options.timestamps ? ['Timestamp'] : []), 'MessageId', 'Message', 'Command', 'Status', 'Warnings', ...paths].map(csv).join(',') + '\r\n';
+    if (!options.omitHeader)
+        yield ['Index', ...(options.timestamps ? ['Timestamp'] : []), 'MessageId', 'Message', 'Command', 'Status', 'Warnings', ...paths].map(csv).join(',') + '\r\n';
     for (let start = 0; start < count; start += rowsPerChunk) {
         guard(); const lines = [];
         for (let index = start; index < Math.min(count, start + rowsPerChunk); index++) {
@@ -189,7 +190,7 @@ function* structuredCsvChunks(frames, decodeRecord, options = {}) {
             if (options.successfulOnly && !protocolRecordIsSuccessful(decoded)) continue;
             const record = unwrapProtocolRecord(decoded);
             const fields = new Map(protocolCsvFields(record, options).map(field => [field.path, field.value]));
-            const timestamp = frames.timestampAt?.(index), values = [index];
+            const timestamp = frames.timestampAt?.(index), values = [(options.indexOffset ?? 0) + index];
             if (options.timestamps) values.push(Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : '');
             values.push(record.messageId ?? '', record.messageName || record.name || '', record.command ?? '', protocolRecordStatus(record),
                 (record.warnings ?? []).map(item => item.message ?? item.code ?? String(item)).join('; '), ...paths.map(path => fields.get(path)));
@@ -231,8 +232,65 @@ async function* structuredCsvChunksAsync(frames, decodeRecord, options = {}) {
     }
 }
 
+/** Decode and export bounded batches without materializing the full structured archive. */
+async function* structuredProtocolChunksInBackend(frames, schema, backend, options = {}) {
+    const text = options.format === 'engine-text', kind = text ? 'protocol-text-export' : 'protocol-csv-export';
+    const count = frames.length, initial = frames.orderAt(0), total = text ? count : count * 2;
+    const paths = new Set(), progress = options.onProgress;
+    const settings = { fieldPaths: options.fieldPaths, successfulOnly: options.successfulOnly,
+        timestamps: options.timestamps, markers: options.markers };
+    const guard = () => {
+        options.check?.();
+        if (frames.orderAt(0) !== initial) throw new Error('导出期间最早帧已被覆盖，请暂停采集后重试');
+    };
+    const send = async function* (start, records, times, labels, columns, flags) {
+        guard();
+        try {
+            const result = await backend.runAnalysis({ kind, schema, start, records, times, labels, columnPaths: columns,
+                maxDecodedFields: options.maxDecodedFields, options: { ...settings, omitHeader: flags.header } });
+            guard();
+            if (columns) flags.header = true;
+            yield result;
+        } catch (error) {
+            if (!['protocol-batch-limit', 'protocol-wire-limit'].includes(error.code) || records.length === 1) throw error;
+            const middle = records.length >>> 1;
+            yield* send(start, records.slice(0, middle), times?.subarray(0, middle), labels?.slice(0, middle), columns, flags);
+            yield* send(start + middle, records.slice(middle), times?.subarray(middle), labels?.slice(middle), columns, flags);
+        }
+    };
+    const batches = async function* (columns) {
+        const flags = { header: false };
+        for (let start = 0; start < count;) {
+            guard();
+            let bytes = 0;
+            const records = [];
+            while (start + records.length < count && records.length < 256) {
+                const frame = frames.rawBytesAt(start + records.length);
+                if (records.length && bytes + frame.length > 524288) break;
+                records.push(frame); bytes += frame.length;
+            }
+            const times = settings.timestamps && (columns || text) ? Float64Array.from(records,
+                (_, index) => frames.timestampAt(start + index) ?? NaN) : undefined;
+            const labels = times && text ? Array.from(times,
+                (value, index) => Number.isFinite(value) ? '' : frames.frameAt(start + index, { copyBytes: false })?.time) : undefined;
+            yield* send(start, records, times, labels, columns, flags);
+            start += records.length;
+            progress?.((columns ? count : 0) + start, total);
+        }
+    };
+    progress?.(0, total);
+    if (text) { yield* batches(); return; }
+    let accepted = 0;
+    for await (const batch of batches()) {
+        accepted += batch.accepted;
+        for (const path of batch.columnPaths) paths.add(path);
+    }
+    if (accepted) yield* batches([...paths]);
+}
+
 const ProtocolRecordsApi = { protocolNumberBase, parseProtocolInteger, protocolBytesText, parseProtocolBytes, unwrapProtocolRecord, protocolJsonValue, protocolValueText, protocolDisplayValueText, protocolRecordStatus, protocolRecordIsSuccessful,
-    protocolRecordSummary, protocolPathContains, protocolVisibleFields, protocolCsvFields, structuredCsvChunks, structuredCsvChunksAsync };
+    protocolRecordSummary, protocolPathContains, protocolVisibleFields, protocolCsvFields, structuredCsvChunks, structuredCsvChunksAsync,
+    structuredProtocolChunksInBackend };
 globalThis.SerialPlotter ??= {};
 Object.assign(globalThis.SerialPlotter, ProtocolRecordsApi);
 globalThis.SerialPlotter.ProtocolRecords = ProtocolRecordsApi;

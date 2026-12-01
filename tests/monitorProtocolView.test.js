@@ -51,6 +51,31 @@ test('structured monitor honors integer display bases without changing byte navi
     assert.equal(f.view.getVisibleHexSpans().find(span => span.path === 'value').startByte, 1); f.view.dispose();
 });
 
+test('async protocol layouts retain their scroll anchor and reject an obsolete decoder revision', async () => {
+    const f = fixture(10, 3);
+    const pending = [];
+    f.view.setProtocolDecoder(index => new Promise(resolve => pending.push(() => resolve(f.decode(index)))));
+    f.view.setMode('protocol');
+    assert.match(f.text(), /正在读取协议字段/);
+    f.view.jumpToByteOffset(f.frames.rawByteOffsetAt(1) + 1);
+    const order = f.view.anchor.order;
+    for (const release of pending) release();
+    await Promise.resolve();
+    f.view.render();
+    assert.match(f.text(), /clock = 9007199254740993/);
+    assert.equal(f.view.anchor.order, order);
+    const obsolete = [];
+    f.view.setProtocolDecoder(() => new Promise(resolve => obsolete.push(resolve)));
+    f.bumpVersion();
+    f.view.setProtocolDecoder(f.decode);
+    for (const release of obsolete) release({ messageName: 'obsolete frame', flatFields: [] });
+    await Promise.resolve();
+    f.view.render();
+    assert.match(f.text(), /设备状态1/);
+    assert.doesNotMatch(f.text(), /obsolete frame/);
+    f.view.dispose();
+});
+
 test('protocol selection, byte navigation and field search highlight use the original byte mapping', () => {
     const f = fixture(10, 3); f.view.setMode('engine'); assert.equal(f.view.mode, 'protocol');
     f.view.setProtocolOptions({ fieldPaths: ['flags'] });

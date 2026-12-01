@@ -369,8 +369,8 @@ class SerialSourceView {
         this.networkParameters.hidden = serial || microphone;
         document.getElementById('microphone-parameters').hidden = !microphone;
         document.getElementById('microphone-device').disabled = locked || source.controlsLocked;
-        document.getElementById('serial-config-status').hidden = microphone;
-        document.getElementById('serial-mode-help').hidden = microphone;
+        document.getElementById('serial-config-status').hidden = microphone || Boolean(source.v3Transport);
+        document.getElementById('serial-mode-help').hidden = microphone || Boolean(source.v3Transport);
         document.getElementById('serial-port-help').hidden = !serial;
         const format = document.getElementById('microphone-format'), info = microphone && source.adapter.info;
         format.hidden = !info;

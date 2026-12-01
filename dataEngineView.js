@@ -211,10 +211,18 @@
         }
         async apply() {
             const revision = this.applyRevision = (this.applyRevision ?? 0) + 1, draftRevision = this.draftRevision ?? 0;
+            let releaseHandoff;
             try {
                 const { settings, expansion } = this.prepareApply();
                 this.el('engine-apply').disabled = true; this.status('');
                 const engine = this.engine, previous = engine.config, rebuild = this.rebuildHistoryDraft();
+                if (engine.service.captureBackend) {
+                    if (engine.service.captureBackend.state !== 'bound')
+                        throw new Error('Python 后端未在线，请恢复绑定后再应用解析规则');
+                    releaseHandoff = engine.service.beginHistoryHandoff();
+                    await engine.service.waitForBackendProjections();
+                    if (this.disposed || engine.service.disposed || this.engine !== engine) return false;
+                }
                 const ready = engine.apply(settings, { rebuild, channelExpansion: expansion && {
                     globals: expansion.globals, numberMap: expansion.numberMap,
                     commit: () => this.controller.commitChannelRemap(expansion)
@@ -223,7 +231,7 @@
                 await ready;
                 if (this.disposed || engine.service.disposed) return false;
                 this.commitRebuildHistory(engine, rebuild);
-                this.controller.rebindEngineSources(engine.service); this.onApply(engine); this.onChange();
+                this.controller.rebindEngineSources(engine.service); await this.onApply(engine); this.onChange();
                 if (revision !== this.applyRevision) return true;
                 this.channels.refresh();
                 if ((this.draftRevision ?? 0) === draftRevision) {
@@ -232,7 +240,10 @@
                 this.onChange();
                 return true;
             } catch (error) { if (!this.disposed && revision === this.applyRevision) this.status(error.message, true); throw error; }
-            finally { if (!this.disposed && revision === this.applyRevision) this.el('engine-apply').disabled = false; }
+            finally {
+                releaseHandoff?.();
+                if (!this.disposed && revision === this.applyRevision) this.el('engine-apply').disabled = false;
+            }
         }
         renderMappings() {
             const host = this.el('engine-mappings'), list = this.node('div', undefined, 'engine-mapping-list');

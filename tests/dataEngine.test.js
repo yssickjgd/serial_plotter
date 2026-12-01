@@ -63,6 +63,219 @@ function setup(t, options = {}) {
     return { service, engine, globals, settings, packet, receive, setNow(value) { now = value; } };
 }
 
+test('backend protocol records preserve browser archive coordinates and count idle errors without parsing again', t => {
+    const { createProtocolStreams } = require('../backend/protocol_kernel.cjs');
+    const { service, engine, packet } = setup(t);
+    const backend = createProtocolStreams();
+    backend.run({ kind: 'protocol-stream-open', stream: 'serial', ...engine.backendProtocolFormat() });
+    const source = engine.recordsSource;
+    source.parser.appendData = () => assert.fail('received protocol was already parsed');
+    engine.projectRecord = () => assert.fail('wire fields were already mapped by the backend');
+    const submit = (bytes, sequence, timestamp, arrival, order) => {
+        const parsed = backend.run({ kind: 'protocol-stream-push', stream: 'serial', bytes,
+            stamp: { byteOffset: sequence, timestamp, arrival: arrival + 10000, order: 1000 } });
+        engine.receive(bytes, service.history.append(bytes, { timestamp, arrival, order }),
+            { ...parsed, sequence, revision: 1 });
+    };
+    const data = packet('a', 23);
+    submit(data.subarray(0, 2), 100, 1000, 10, 41);
+    submit(data.subarray(2), 102, 1001, 11, 42);
+    assert.equal(source.frames.length, 1);
+    assert.equal(source.frames.orderAt(0), 41);
+    assert.equal(source.frames.timestampAt(0), 1000);
+    assert.equal(source.frames.rawByteOffsetAt(0), 0);
+    assert.equal(engine.outputs.get('message:a').frames.getValue(0, 0), 23);
+    submit(data.subarray(0, 3), 104, 1002, 12, 43);
+    const idle = backend.run({ kind: 'protocol-stream-flush', stream: 'serial', arrival: 10062, idleOnly: true });
+    assert.equal(engine.consumeRemoteProtocol({ ...idle, sequence: 107, revision: 1 }), true);
+    assert.equal(source.errors.length, 1);
+    assert.equal(source.errors[0].type, 'timeout');
+    assert.equal(source.errors[0].byteOffset, 4);
+    assert.equal(source.errors[0].order, 43);
+    assert.equal(source.errors[0].arrival, 12);
+});
+
+test('historical protocol rebuild routes archived chunks and stream boundaries through the backend', async t => {
+    const { createProtocolStreams, runProtocol } = require('../backend/protocol_kernel.cjs');
+    const { service, engine, packet, receive, setNow } = setup(t, { idleTimeouts: { Self_Defined_Frame: 0 } });
+    receive('a', 12, 1);
+    service.receive(packet('a', 17).subarray(0, 3));
+    setNow(2); service.pause(true); service.pause(false);
+    receive('a', 20, 3);
+    const streams = createProtocolStreams(), routed = [];
+    const backend = { state: 'bound', session: 'backend', supportsAnalysis: task => task.kind.startsWith('protocol-stream-') || task.kind === 'protocol-decode',
+        async runAnalysis(task) {
+            routed.push(task.kind);
+            return task.kind === 'protocol-decode' ? runProtocol(task) : streams.run(task);
+        } };
+    service.workerPool.backend = backend;
+    engine.recordsSource.parser.appendData = () => assert.fail('archived wire bytes were already framed by backend');
+    engine.projectRecord = () => assert.fail('historical wire fields were already mapped by the backend');
+    await engine.rebuild();
+    const frames = engine.outputs.get('message:a').frames;
+    assert.deepEqual([frames.getValue(0, 0), frames.getValue(0, 1)], [12, 20]);
+    assert.deepEqual(engine.recordsSource.errors.map(error => [error.type, error.byteOffset]), [['incomplete', 4]]);
+    assert.ok(routed.includes('protocol-stream-batch'));
+    assert.equal(routed.at(-1), 'protocol-stream-close');
+});
+
+test('bound protocol recovery resolves stale projections, idle and cutover in archive order', async t => {
+    const { createProtocolStreams, runProtocol } = require('../backend/protocol_kernel.cjs');
+    const { service, engine, packet } = setup(t, { idleTimeouts: { Self_Defined_Frame: 10 } });
+    const streams = createProtocolStreams(), jobs = [];
+    const request = async task => {
+        jobs.push(task.kind);
+        return task.kind === 'protocol-decode' ? runProtocol(task) : streams.run(task);
+    };
+    service.workerPool.backend = { state: 'bound', session: 'backend', supportsAnalysis: task =>
+        task.kind.startsWith('protocol-stream-') || task.kind === 'protocol-decode', runAnalysis: request };
+    const parser = engine.recordsSource.parser;
+    parser.appendData = () => assert.fail('the browser must never parse bound source bytes');
+    engine.projectRecord = () => assert.fail('the browser must never map bound wire fields');
+    const part = (bytes, arrival, projection) => ({ bytes, projection, stamp: service.history.append(bytes,
+        { arrival, timestamp: arrival + 1000, order: arrival }) });
+    const send = parts => engine.receiveBackendBatch(parts, request, () => true);
+    const first = packet('a', 45);
+    await send([part(first.subarray(0, 3), 1, { mappingKey: 'stale' })]);
+    await engine.rebuild();
+    await send([part(first.subarray(3), 2), part(packet('a', 60), 3), part(first.subarray(0, 2), 4)]);
+    await send([{ stamp: { arrival: 14 } }]);
+    await send([part(first.subarray(0, 2), 15)]);
+    await engine.endBackendStream({ arrival: 16 }, request, () => true);
+    await send([part(packet('a', 73), 18)]);
+    const frames = engine.recordsSource.frames;
+    assert.deepEqual(Array.from({ length: frames.length }, (_, index) => [frames.rawByteOffsetAt(index), frames.orderAt(index)]),
+        [[0, 1], [4, 3], [12, 18]]);
+    assert.deepEqual(engine.recordsSource.errors.map(error => [error.type, error.byteOffset]), [['timeout', 8], ['incomplete', 10]]);
+    assert.ok(jobs.includes('protocol-stream-batch'));
+});
+
+test('retrying a bound protocol batch does not commit either a projected prefix or partially recovered bytes twice', async t => {
+    const { createProtocolStreams } = require('../backend/protocol_kernel.cjs');
+    const { service, engine, packet } = setup(t);
+    const streams = createProtocolStreams(), format = engine.backendProtocolFormat();
+    streams.run({ kind: 'protocol-stream-open', stream: 'serial', ...format });
+    engine.recordsSource.parser.appendData = () => assert.fail('bound recovery must stay on the backend');
+    const firstBytes = packet('a', 20), firstStamp = service.history.append(firstBytes, { timestamp: 1001, arrival: 1, order: 11 });
+    const projection = streams.run({ kind: 'protocol-stream-push', stream: 'serial', bytes: firstBytes,
+        stamp: { byteOffset: 400, timestamp: 1001, arrival: 1 } });
+    const restBytes = Uint8Array.from([...Array(260)].flatMap(() => [...packet('a', 21)]));
+    const restStamp = service.history.append(restBytes, { timestamp: 1002, arrival: 2, order: 12 });
+    const parts = [{ bytes: firstBytes, stamp: firstStamp, projection: { ...projection, sequence: 400, revision: 1 } },
+        { bytes: restBytes, stamp: restStamp }];
+    let calls = 0;
+    await assert.rejects(engine.receiveBackendBatch(parts, async task => {
+        if (++calls === 2) throw new Error('interrupted after first recovery reply');
+        return streams.run(task);
+    }, () => true), /interrupted/);
+    assert.equal(parts[0].projectionApplied, true);
+    assert.equal(parts[1].projectionAppliedBytes, 1024);
+    assert.equal(engine.recordsSource.frames.length, 257);
+    await engine.receiveBackendBatch(parts, async task => streams.run(task), () => true);
+    const frames = engine.recordsSource.frames;
+    assert.equal(frames.length, 261);
+    assert.equal(frames.rawByteOffsetAt(0), 0);
+    assert.equal(frames.rawByteOffsetAt(260), 1040);
+});
+
+test('a pending bound protocol reply uses the replacement mappings and cannot outlive a buffer clear', async t => {
+    const { createProtocolStreams } = require('../backend/protocol_kernel.cjs');
+    const { service, engine, packet, settings } = setup(t);
+    const streams = createProtocolStreams();
+    let release, keys = [];
+    const request = async task => {
+        keys.push(task.format.mappingKey);
+        if (keys.length === 1) await new Promise(resolve => { release = resolve; });
+        return streams.run(task);
+    };
+    const bytes = packet('a', 45);
+    const makePart = () => ({ bytes, stamp: service.history.append(bytes, { arrival: 1, timestamp: 1001, order: 1 }) });
+    const migrating = engine.receiveBackendBatch([makePart()], request, () => true);
+    await engine.apply({ ...settings, mappings: settings.mappings.map(mapping => ({ ...mapping, channel: 1 - mapping.channel })) },
+        { rebuild: false });
+    release();
+    await migrating;
+    assert.equal(keys.length, 2);
+    assert.notEqual(keys[0], keys[1]);
+    assert.equal(engine.outputs.get('message:a').frames.getValue(1, 0), 45);
+    assert.equal(engine.recordsSource.frames.length, 1);
+
+    keys = [];
+    const cancelled = engine.receiveBackendBatch([makePart()], request, () => true);
+    engine.clear();
+    release();
+    await cancelled;
+    assert.equal(engine.recordsSource.frames.length, 0);
+});
+
+test('a partial bound protocol tail expires remotely if no native idle packet follows, then Web fallback can flush a new tail', async t => {
+    const { createProtocolStreams } = require('../backend/protocol_kernel.cjs');
+    const { service, engine, packet, setNow } = setup(t, { idleTimeouts: { Self_Defined_Frame: 10 } });
+    const streams = createProtocolStreams();
+    const backend = { runAnalysis: async task => streams.run(task) };
+    service.setBackendProjection(backend);
+    const parser = engine.recordsSource.parser, appendLocal = parser.appendData.bind(parser);
+    parser.appendData = () => assert.fail('bound protocol timeout must run on the backend');
+    const bytes = packet('a', 22).subarray(0, 2), send = arrival => engine.receiveBackendBatch([{
+        bytes, stamp: service.history.append(bytes, { arrival, timestamp: 1000 + arrival, order: arrival })
+    }], backend.runAnalysis, () => true);
+    await send(1);
+    setNow(10); engine.advance();
+    assert.equal(engine.recordsSource.errors.length, 0);
+    setNow(11); engine.advance(); await service.waitForBackendProjections();
+    assert.deepEqual(engine.recordsSource.errors.map(error => [error.type, error.byteOffset]), [['timeout', 0]]);
+
+    await send(20);
+    service.setBackendProjection(null);
+    parser.appendData = appendLocal;
+    service.endStream({ arrival: 21, timestamp: 1021 });
+    assert.deepEqual(engine.recordsSource.errors.map(error => [error.type, error.byteOffset]), [['timeout', 0], ['incomplete', 2]]);
+});
+
+test('finished protocol rebuild can join a frame split between replay and the next live packet', async t => {
+    const { createProtocolStreams, runProtocol } = require('../backend/protocol_kernel.cjs');
+    const { service, engine, packet } = setup(t, { idleTimeouts: { Self_Defined_Frame: 0 } });
+    const streams = createProtocolStreams(), backend = { state: 'bound', session: 'backend',
+        supportsAnalysis: task => task.kind.startsWith('protocol-stream-') || task.kind === 'protocol-decode',
+        runAnalysis: async task => task.kind === 'protocol-decode' ? runProtocol(task) : streams.run(task) };
+    service.workerPool.backend = backend;
+    streams.run({ kind: 'protocol-stream-open', stream: 'serial', ...engine.backendProtocolFormat() });
+    const bytes = packet('a', 52), first = bytes.subarray(0, 3);
+    const part = streams.run({ kind: 'protocol-stream-push', stream: 'serial', bytes: first,
+        stamp: { byteOffset: 300, arrival: 1, timestamp: 1001 } });
+    engine.receive(first, service.history.append(first, { timestamp: 1001, arrival: 1, order: 11 }),
+        { ...part, sequence: 300, revision: 1 });
+    await engine.rebuild();
+    const tail = bytes.subarray(3);
+    const done = streams.run({ kind: 'protocol-stream-push', stream: 'serial', bytes: tail,
+        stamp: { byteOffset: 303, arrival: 2, timestamp: 1002 } });
+    engine.receive(tail, service.history.append(tail, { timestamp: 1002, arrival: 2, order: 12 }),
+        { ...done, sequence: 303, revision: 1 });
+    assert.equal(engine.outputs.get('message:a').frames.getValue(0, 0), 52);
+    assert.equal(engine.recordsSource.frames.orderAt(0), 11);
+    assert.equal(engine.recordsSource.errors.length, 0);
+});
+
+test('a bound source samples protocol frames and formula history in its backend table', async t => {
+    const { runProtocolSync } = require('../backend/protocol_sync_kernel.cjs');
+    const f = setup(t, { definitions: [{ number: 3, type: 'formula', expression: 'INT(CH00001)' }] });
+    const context = new Map();
+    f.service.workerPool.backend = { session: 'active', state: 'bound',
+        supportsAnalysis: task => task.kind === 'protocol-sync', runAnalysis: task => runProtocolSync(task, context) };
+    const frames = f.engine.syncSource.frames;
+    frames.ingest = () => assert.fail('protocol table was already delegated to the backend');
+    frames.advance = () => assert.fail('protocol samples should advance on the backend');
+    f.receive('a', 2, 1);
+    f.setNow(3);
+    f.engine.advance();
+    await f.engine.flushProtocolTable();
+    assert.deepEqual([...frames.copyChannel(2)], [2, 4, NaN]);
+    assert.equal(frames.statusAt(0, 2), 'expired');
+    f.service.pause(true);
+    await f.engine.flushProtocolTable();
+    assert.equal(frames.streamEndedAt(frames.length - 1), true);
+});
+
 test('strong and weak constraints retain records while controlling numeric output across rebuild', async t => {
     const f = setup(t);
     const schema = { id: 'rules', schemaVersion: 3, symbolVersion: 2, messages: [{ id: 'frame', byteLength: 3, fields: [

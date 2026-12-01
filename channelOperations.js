@@ -171,6 +171,24 @@ class SampleHistory {
         this.data ??= new Float64Array(this.size);
         this.data[this.head] = value; this.head = (this.head + 1) % this.size; this.count++;
     }
+    checkpoint() {
+        return { count: this.count, head: this.head, data: this.data?.slice() ?? null };
+    }
+    restoreCheckpoint(state) {
+        const { count, head, data } = state;
+        if (!Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(head) ||
+            head < 0 || head >= Math.max(1, this.size) ||
+            (data === null ? count !== 0 : !(data instanceof Float64Array) || data.length !== this.size))
+            throw new RangeError('运算通道历史状态无效');
+        this.count = count; this.head = head; this.data = data?.slice() ?? null;
+    }
+}
+
+function* channelStateNodes(node) {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'call') yield node;
+    for (const child of node.args ?? [node.left, node.right, node.value])
+        yield* channelStateNodes(child);
 }
 
 const finiteChannelResult = value => Number.isFinite(value) ? value : NaN;
@@ -355,6 +373,35 @@ class ChannelOperations {
         }
         for (const [number, history] of this.history) history.push(current[number - 1]);
         this.sample++; return current;
+    }
+
+    /** Carry an equivalent evaluator across an explicit ownership change. */
+    checkpoint() {
+        return {
+            sample: this.sample,
+            history: [...this.history].map(([number, state]) => [number, state.checkpoint()]),
+            nodes: [...this.entries].filter(([, entry]) => entry.ast).map(([number, entry]) => [
+                number, [...channelStateNodes(entry.ast)].map(node => ({
+                    previous: node.previous, sum: node.sum, history: node.history?.checkpoint(),
+                    inputs: node.inputs?.checkpoint(), outputs: node.outputs?.checkpoint()
+                }))
+            ])
+        };
+    }
+
+    restoreCheckpoint({ sample, history, nodes }) {
+        if (!Number.isSafeInteger(sample) || sample < 0) throw new RangeError('运算通道样本编号无效');
+        this.sample = sample;
+        for (const [number, state] of history) this.history.get(number)?.restoreCheckpoint(state);
+        for (const [number, states] of nodes) {
+            const source = [...channelStateNodes(this.entries.get(number)?.ast)];
+            if (source.length !== states.length) throw new RangeError('运算通道状态与公式不匹配');
+            for (const [index, state] of states.entries()) {
+                const node = source[index];
+                for (const key of ['previous', 'sum']) if (state[key] !== undefined) node[key] = state[key];
+                for (const key of ['history', 'inputs', 'outputs']) if (state[key]) node[key]?.restoreCheckpoint(state[key]);
+            }
+        }
     }
 
     adoptUnchanged(previous, affected) {

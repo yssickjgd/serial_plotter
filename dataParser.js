@@ -32,6 +32,7 @@ class DataParser {
         this.bufferBaseByte = 0;
         this.sourceSpans = [];
         this.sourceSpanHead = 0;
+        this.resetVersion = 0;
     }
 
     static hexToBytes(value) {
@@ -77,9 +78,12 @@ class DataParser {
         return this.displayTime;
     }
     reset() {
+        this.resetVersion++;
         this.readOffset = 0; this.writeOffset = 0;
         this.bufferBaseByte = this.nextByte;
         this.sourceSpans = []; this.sourceSpanHead = 0;
+        this.remoteNextByte = undefined;
+        this.remoteFraming = false;
     }
 
     /** Finish a stopped stream without losing bytes that could not form a complete frame. */
@@ -91,9 +95,19 @@ class DataParser {
             this._notify(this.onFrameError, reason, this._displayTime(metadata.timestamp), pending, metadata);
     }
 
-    appendData(data, metadata = {}) {
+    appendData(data, metadata = {}, remote) {
         if (!(data instanceof Uint8Array)) data = new Uint8Array(data);
         if (!data.length) return;
+        if (remote?.timeout && this.readOffset < this.writeOffset) this.flushPending('timeout');
+        const dataStart = this._appendRaw(data, metadata);
+        const sequenceMatches = !remote || this.readOffset === dataStart || this.remoteNextByte === remote.sequence;
+        const remoteFraming = Boolean(remote && sequenceMatches && this.processRemoteBuffer(remote, dataStart));
+        if (!remoteFraming) this.processBuffer();
+        this.remoteFraming = remoteFraming;
+        this.remoteNextByte = remote ? remote.sequence + data.length : undefined;
+    }
+
+    _appendRaw(data, metadata) {
         const timestamp = Number.isFinite(metadata.timestamp) ? metadata.timestamp : Date.now();
         const byteOffset = Number.isSafeInteger(metadata.byteOffset) ? metadata.byteOffset : this.nextByte;
         const source = { ...metadata, timestamp, byteOffset, endByte: byteOffset + data.length,
@@ -104,9 +118,156 @@ class DataParser {
         this.sourceSpans.push(source);
         if (this.onRawData) this._notify(this.onRawData, data, this._displayTime(timestamp), source);
         this._reserve(data.length);
-        this.buffer.set(data, this.writeOffset);
+        const dataStart = this.writeOffset;
+        this.buffer.set(data, dataStart);
         this.writeOffset += data.length;
-        this.processBuffer();
+        return dataStart;
+    }
+
+    /** A bound source may only commit frames projected by the backend. */
+    acceptBackendData(data, metadata, projection, sequence = metadata.transportSequence ?? projection?.sequence) {
+        if (!projection || !Number.isSafeInteger(sequence) || projection.sequence !== sequence) return false;
+        const gap = this._backendGap(metadata, sequence, this.nextByte, this.remoteNextByte);
+        const pending = gap || projection.timeout ? 0 : this.writeOffset - this.readOffset;
+        if (!this._projectionFits(projection, pending, data.length)) return false;
+        this._applyBackendData(data, metadata, projection, sequence, gap);
+        return true;
+    }
+
+    appendBackendData(bytes, stamp = {}, projection, request, isCurrent) {
+        if (!bytes.length || this.acceptBackendData(bytes, stamp, projection)) return;
+        return this._replayBackendParts([{ bytes, stamp, projection }], 0, request, isCurrent);
+    }
+
+    appendBackendBatch(parts, request, isCurrent) {
+        const firstUnprojected = parts.findIndex(part => {
+            const { bytes, stamp, projection } = part;
+            if (part.projectionApplied) return false;
+            if (bytes.length && !this.acceptBackendData(bytes, stamp, projection)) return true;
+            part.projectionApplied = true;
+            return false;
+        });
+        if (firstUnprojected >= 0) return this._replayBackendParts(parts, firstUnprojected, request, isCurrent);
+    }
+
+    _backendGap(stamp, sequence, nextByte, nextSequence) {
+        return (Number.isSafeInteger(stamp.byteOffset) && stamp.byteOffset !== nextByte) ||
+            (Number.isSafeInteger(sequence) && Number.isSafeInteger(nextSequence) && sequence !== nextSequence);
+    }
+
+    _applyBackendData(bytes, stamp, projection, sequence, gap) {
+        if (!this.remoteFraming) this.idleTimeout?.cancel();
+        if ((gap || projection.timeout) && this.readOffset < this.writeOffset)
+            this.flushPending(gap ? 'incomplete' : 'timeout');
+        this._applyRemoteBuffer(projection, this._appendRaw(bytes, stamp));
+        this.remoteFraming = true;
+        this.remoteNextByte = Number.isSafeInteger(sequence) ? sequence + bytes.length : undefined;
+        this.idleTimeout?.markArrival(stamp.arrival);
+    }
+
+    async _replayBackendParts(parts, start, request, isCurrent = () => true) {
+        const version = this.resetVersion, byte = this.nextByte;
+        const stillCurrent = () => this.resetVersion === version && this.nextByte === byte && isCurrent();
+        let nextByte = byte, nextSequence = this.remoteNextByte, replayByte = 0;
+        const replay = [];
+        for (let index = start; index < parts.length; index++) {
+            const item = parts[index], { bytes, stamp, projection } = item;
+            if (item.projectionApplied || !bytes.length) continue;
+            const sequence = stamp.transportSequence ?? projection?.sequence;
+            const gap = this._backendGap(stamp, sequence, nextByte, nextSequence);
+            if (gap && replay.length) replayByte++;
+            const first = replayByte;
+            const arrival = Number.isFinite(stamp.arrival) ? stamp.arrival : this.idleTimeout?.now() ?? performance.now();
+            replay.push({ item, bytes, stamp: { ...stamp, arrival }, sequence, gap, first });
+            nextByte = (Number.isSafeInteger(stamp.byteOffset) ? stamp.byteOffset : nextByte) + bytes.length;
+            nextSequence = Number.isSafeInteger(sequence) ? sequence + bytes.length : undefined;
+            replayByte += bytes.length;
+        }
+        const pending = replay[0].gap ? new Uint8Array(0) : this.buffer.slice(this.readOffset, this.writeOffset);
+        const arrival = replay[0].gap ? undefined : this.sourceSpans.at(-1)?.arrival;
+        this.idleTimeout?.cancel();
+        let result;
+        try {
+            result = await request({ kind: 'array-frame-replay',
+                format: { header: [...this.headerBytes], footer: [...this.footerBytes], channels: this.channelsCount,
+                    type: this.dataType, littleEndian: this.littleEndian, checksum: this.enableChecksum,
+                    idleTimeoutMs: this.idleTimeout?.timeoutMs ?? 0 },
+                pending, arrival, parts: replay.map(({ bytes, first, stamp }) => ({ bytes, first, arrival: stamp.arrival })) });
+        } catch (error) {
+            if (stillCurrent()) throw error;
+            return;
+        }
+        if (!stillCurrent()) return;
+        if (!Array.isArray(result) || result.length !== replay.length) throw new Error('后端补解析返回数量无效');
+        let tail = pending.length;
+        for (let index = 0; index < replay.length; index++) {
+            const part = replay[index], packet = result[index], rows = packet?.rows;
+            const projection = rows instanceof Uint8Array
+                ? { ...packet, rows: new DataView(rows.buffer, rows.byteOffset, rows.byteLength) } : packet;
+            if (projection?.sequence !== part.first ||
+                    !this._projectionFits(projection, part.gap || projection.timeout ? 0 : tail, part.bytes.length))
+                throw new Error('后端补解析结果无法与接收字节对应');
+            part.projection = projection;
+            tail = part.bytes.length - projection.consumed;
+        }
+        for (const { item, bytes, stamp, sequence, gap, projection } of replay) {
+            this._applyBackendData(bytes, stamp, projection, sequence, gap);
+            item.projectionApplied = true;
+        }
+    }
+
+    finishRemoteIdle(sequence) {
+        if (this.remoteFraming && this.remoteNextByte === sequence && this.readOffset !== this.writeOffset)
+            this.flushPending('timeout');
+    }
+
+    processRemoteBuffer(remote, dataStart) {
+        if (!this._projectionFits(remote, dataStart - this.readOffset, this.writeOffset - dataStart)) return false;
+        this._applyRemoteBuffer(remote, dataStart);
+        return true;
+    }
+
+    _projectionFits(remote, pending, bytes) {
+        const { rows, values, base, consumed, failures } = remote;
+        const frameWidth = this.headerBytes.length + this.getTypeLength() * this.channelsCount +
+            this.footerBytes.length + Number(this.enableChecksum);
+        if (!(rows instanceof DataView) || rows.byteLength % 12 || !(values instanceof Float64Array) ||
+            !Number.isSafeInteger(failures) || failures < 0 || base !== -pending ||
+            !Number.isSafeInteger(consumed) || consumed < base || consumed > bytes || bytes - consumed >= frameWidth) return false;
+        let previous = base, samples = 0;
+        for (let offset = 0; offset < rows.byteLength; offset += 12) {
+            const start = rows.getInt32(offset, true), length = rows.getInt32(offset + 4, true);
+            const kind = rows.getUint32(offset + 8, true);
+            if (start < previous || length < 1 || start + length > consumed || kind > 2 ||
+                (kind !== 1 && length !== frameWidth)) return false;
+            if (!kind) samples += this.channelsCount;
+            previous = start + length;
+        }
+        return values.length === samples;
+    }
+
+    _applyRemoteBuffer(remote, dataStart) {
+        const end = dataStart + remote.consumed;
+        let valuesOffset = 0;
+        this.failCount += remote.failures;
+        for (let offset = 0; offset < remote.rows.byteLength; offset += 12) {
+            const start = dataStart + remote.rows.getInt32(offset, true), length = remote.rows.getInt32(offset + 4, true);
+            const kind = remote.rows.getUint32(offset + 8, true);
+            const metadata = this._sourceMetadata(start, length), time = this._displayTime(metadata.timestamp);
+            const bytes = this.buffer.slice(start, start + length);
+            if (kind) {
+                if (this.onFrameError) this._notify(this.onFrameError, kind === 1 ? 'footer' : 'checksum', time, bytes, metadata);
+            } else {
+                const values = remote.values.subarray(valuesOffset, valuesOffset + this.channelsCount);
+                valuesOffset += this.channelsCount;
+                if (this.integer64Layout) metadata.integer64Layout = this.integer64Layout;
+                this.frameCount++;
+                if (this.onFrameParsed)
+                    this._notify(this.onFrameParsed, values, time, bytes, metadata.timestamp, metadata);
+            }
+        }
+        this.readOffset = end;
+        this.trimBuffer();
     }
 
     _sourceMetadata(start, length) {
@@ -199,6 +360,10 @@ class DataParser {
             this.readOffset += frameLen;
         }
         flushRejected();
+        this.trimBuffer();
+    }
+
+    trimBuffer() {
         if (this.readOffset === this.writeOffset) {
             this.reset();
             if (this.buffer.length > 65536) this.buffer = new Uint8Array(256);

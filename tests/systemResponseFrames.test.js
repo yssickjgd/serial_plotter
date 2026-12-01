@@ -52,3 +52,30 @@ test('response time length is independent of the shared frequency grid', () => {
     assert.equal(f.frequencyForChannel(2).samples.length, 128);
     assert.equal(f.frequencyForChannel(2).fftSize, 64);
 });
+
+test('bound system responses publish Python results and discard late work after a session switch', async () => {
+    let request, resolve, notifications = 0;
+    const backend = { state: 'bound', session: 'key', supportsAnalysis: task => task.kind === 'system-response',
+        runAnalysis(task) {
+            request = task;
+            return new Promise(done => { resolve = done; });
+        } };
+    const frames = new SystemResponseFrames({ backend, onChange: () => { notifications++; } });
+    frames.configure(source(), 8, 64);
+    assert.deepEqual(frames.frequencyForChannel(2).samples, []);
+    assert.equal(request.count, 8);
+    assert.equal(request.gridSize, 64);
+    assert.equal(request.system.ast.type, 'binary');
+    resolve({ samples: Float64Array.of(1, 0.5), mags: [], phases: [], fftSize: 64 });
+    await Promise.resolve();
+    assert.equal(notifications, 1);
+    assert.deepEqual([...frames.frequencyForChannel(2).samples], [1, 0.5]);
+
+    frames.frequencyForChannel(1);
+    backend.session = null;
+    frames.invalidate();
+    resolve({ samples: Float64Array.of(99) });
+    await Promise.resolve();
+    assert.equal(notifications, 1);
+    assert.deepEqual(frames.channelSlice(1, 0, 3), [1, 2, 3]);
+});

@@ -489,5 +489,6 @@
         dispose() { this.clear(); }
     }
     root.SerialPlotter ??= {}; root.SerialPlotter.SynchronizedFrames = SynchronizedFrames;
-    if (typeof module !== 'undefined') module.exports = { SynchronizedFrames };
+    root.SerialPlotter.EventHistory = EventHistory;
+    if (typeof module !== 'undefined') module.exports = { SynchronizedFrames, EventHistory };
 })(globalThis);

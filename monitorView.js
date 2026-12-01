@@ -966,17 +966,38 @@ class MonitorView {
         const key = `${this.protocolVersion}:${row.order}:${this.frames.rawByteOffsetAt?.(row.frameIndex)}:${row.bytes.length}`;
         let cached = this.protocolCache.get(key);
         if (cached) return cached;
-        let record;
+        let record, request;
         try {
             if (!this.protocolDecoder) throw new Error('未配置协议解码器');
-            record = monitorProtocolUtils.unwrapProtocolRecord(this.protocolDecoder(row.frameIndex));
+            const result = this.protocolDecoder(row.frameIndex);
+            if (typeof result?.then === 'function') {
+                request = result;
+                record = { messageName: '正在读取协议字段…', status: 'loading', flatFields: [] };
+            } else record = monitorProtocolUtils.unwrapProtocolRecord(result);
         } catch (error) { record = { messageName: '协议解码失败', status: 'error', error, flatFields: [] }; }
+        cached = this._rememberProtocolRecord(key, row, record, Boolean(request));
+        if (request) {
+            const publish = next => {
+                if (this._disposed || this.protocolCache.get(key) !== cached) return;
+                this._rememberProtocolRecord(key, row, next);
+                this.schedule();
+            };
+            Promise.resolve(request).then(next => publish(monitorProtocolUtils.unwrapProtocolRecord(next)),
+                error => publish({ messageName: '协议解码失败', status: 'error', error, flatFields: [] }));
+        }
+        return cached;
+    }
+
+    _rememberProtocolRecord(key, row, record, loading = false) {
+        const previous = this.protocolCache.get(key);
+        if (previous) { this.protocolCacheWeight -= previous.weight; this.protocolCache.delete(key); }
         const weight = row.bytes.length * 4 + (record.flatFields?.length ?? 0) * 96 + 256;
         while (this.protocolCache.size && (this.protocolCache.size >= 128 || this.protocolCacheWeight + weight > 4194304)) {
             const oldest = this.protocolCache.keys().next().value;
             this.protocolCacheWeight -= this.protocolCache.get(oldest).weight; this.protocolCache.delete(oldest);
         }
-        cached = { record, weight, layouts: new Map() }; this.protocolCache.set(key, cached); this.protocolCacheWeight += weight;
+        const cached = { record, weight, loading, layouts: new Map() };
+        this.protocolCache.set(key, cached); this.protocolCacheWeight += weight;
         return cached;
     }
 
@@ -998,7 +1019,7 @@ class MonitorView {
             }
             protocolLines.push({ text: line, field, kind });
         };
-        append(monitorProtocolUtils.protocolRecordSummary(cached.record), null, 'summary');
+        append(cached.loading ? cached.record.messageName : monitorProtocolUtils.protocolRecordSummary(cached.record), null, 'summary');
         for (const field of monitorProtocolUtils.protocolVisibleFields(cached.record, this.protocolOptions)) {
             const label = field.label === undefined ? '' : ` (${field.label})`;
             append(`${field.path} = ${monitorProtocolUtils.protocolDisplayValueText(field.value, field)}${label}`, field);
