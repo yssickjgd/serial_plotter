@@ -145,7 +145,7 @@
                         <div class="widget-library-item" data-widget-type="wave" draggable="false"><span>波形</span><small>时域、频域与多通道分析</small><button type="button" data-add-widget="wave">添加</button></div>
                         <div class="widget-library-item" data-widget-type="xy" draggable="false"><span>Lissajous 图</span><small>多组通道的 XY 轨迹</small><button type="button" data-add-widget="xy">添加</button></div>
                         <div class="widget-library-item" data-widget-type="histogram" draggable="false"><span>频度直方图</span><small>数值与区间的出现次数、占比</small><button type="button" data-add-widget="histogram">添加</button></div>
-                        <div class="widget-library-item" data-widget-type="wavelet" draggable="false"><span>小波变换</span><small>单通道的时频幅度与相位</small><button type="button" data-add-widget="wavelet">添加</button></div>
+                        <div class="widget-library-item" data-widget-type="wavelet" draggable="false"><span>小波与谱图</span><small>单通道的时频幅度与相位</small><button type="button" data-add-widget="wavelet">添加</button></div>
                         <div class="widget-library-item" data-widget-type="byte" draggable="false"><span>字节流</span><small>Hex、文本与数值记录</small><button type="button" data-add-widget="byte">添加</button></div>
                         <div class="widget-library-item" data-widget-type="pose" draggable="false"><span>位姿</span><small>Euler 角、四元数与旋转矩阵</small><button type="button" data-add-widget="pose">添加</button></div>
                         <span class="hint-text">拖动条目到工作区。标题可移动控件，边缘可调整大小。</span>
@@ -406,6 +406,7 @@
                                     <option value="csv" selected>数据引擎 CSV（.csv）</option>
                                     <option value="svg">当前视图 SVG（.svg）</option>
                                     <option value="wavelet-csv">小波系数 CSV（.csv）</option>
+                                    <option value="spectrogram-csv">时频系数 CSV（.csv）</option>
                                 </select>
                             </div>
                             <p class="hint-text" id="widget-export-scope-hint"></p>
@@ -449,7 +450,7 @@
                                 <select id="plot-content"><option value="samples">采样波形</option><option value="response">系统响应</option></select>
                             </div>
                             <div class="input-group">
-                                <label class="option-label" for="plot-view-mode">波形模式</label>
+                                <label class="option-label" for="plot-view-mode">绘图模式</label>
                                 <select id="plot-view-mode">
                                     <option value="time" selected>时域图</option>
                                     <option value="frequency">幅频图</option>
@@ -466,12 +467,17 @@
                             </div>
                         </div>
                         <div class="control-group">
-                            <div class="section-title">采样与响应</div>
+                            <div class="section-title">采样窗口</div>
                             <div class="input-group" id="plot-window-control">
-                                <label id="plot-window-label" for="plot-window-points">采样窗口时长（s） <span class="scope-badge">全局共用</span></label>
+                                <label id="plot-window-label" for="plot-window-points">呈现窗口时长（s） <span class="scope-badge">全局共用</span></label>
                                 <input type="number" step="any" id="plot-window-points" value="5" aria-describedby="plot-window-status" />
                             </div>
                             <p id="plot-window-status" class="hint-text"></p>
+                            <div class="input-group" id="plot-compute-window-control">
+                                <label for="plot-compute-window-points">计算窗口采样点数</label>
+                                <input type="number" step="1" min="0" id="plot-compute-window-points" max="65536" value="0" aria-describedby="plot-compute-window-hint" />
+                                <span id="plot-compute-window-hint" class="hint-text">0 表示跟随呈现窗口。用于 FFT 和统计。</span>
+                            </div>
                             <p id="plot-workspace-sampling-hint" class="hint-text" hidden>全局通道按同步采样频率将窗口时长换算为点数。映射的原始曲线按各来源时基绘制。</p>
                             <p id="plot-recovered-markers-hint" class="hint-text" hidden>空心圆表示用欠采样恢复策略补出的点。</p>
                             <div id="wrap-response-options" class="sidebar-stack" hidden>
@@ -491,13 +497,11 @@
                             </div>
                             <div class="input-group">
                                 <label for="plot-x-significant-digits">有效数字位数</label>
-                                <input id="plot-x-significant-digits" type="number" min="0" max="15" step="1" value="0" aria-describedby="plot-x-precision-hint" />
-                                <span id="plot-x-precision-hint" class="hint-text">0 为自动。采样点编号和整数 Bin 保留原值。</span>
+                                <input id="plot-x-significant-digits" type="number" min="0" max="15" step="1" value="0" />
                             </div>
                             <div class="input-group" hidden>
                                 <label for="plot-x-decimal-places">小数位数</label>
-                                <input id="plot-x-decimal-places" type="number" min="0" max="15" step="1" value="6" aria-describedby="plot-x-decimal-hint" />
-                                <span id="plot-x-decimal-hint" class="hint-text">科学计数法下设置尾数的小数位数。</span>
+                                <input id="plot-x-decimal-places" type="number" min="0" max="15" step="1" value="6" />
                             </div>
                             <div class="input-group">
                                 <label for="plot-x-number-notation">计数法</label>
@@ -513,8 +517,7 @@
                                     <option value="samples" selected>Sample</option>
                                     <option value="s">s</option>
                                 </select>
-                                <label class="chk-label"><input type="checkbox" id="plot-time-freeze-x-on-zoom" aria-describedby="plot-time-freeze-hint" /> 缩放冻结横轴</label>
-                                <span id="plot-time-freeze-hint" class="hint-text">缩放后，所选时段默认随新样点前移。勾选后停在选定时段，采集继续。拖动底部滚动条可回看历史，右键恢复实时窗口。</span>
+                                <label class="chk-label"><input type="checkbox" id="plot-time-freeze-x-on-zoom" /> 缩放冻结横轴</label>
                             </div>
                             <div id="wrap-plot-frequency-axis" class="axis-options" style="display:none;">
                                 <div class="input-group">
@@ -527,7 +530,6 @@
                                     </select>
                                 </div>
                             </div>
-                            <span id="plot-sample-axis-hint" class="hint-text">时域秒轴跟随来源时间基准。频谱 Hz 按所用数据的采样率换算。对数横轴从 Bin 1 开始。</span>
                         </div>
                         <div class="control-group" id="plot-vertical-settings">
                             <div class="section-title">纵轴设置</div>
@@ -540,13 +542,11 @@
                             </div>
                             <div class="input-group">
                                 <label for="plot-y-significant-digits">有效数字位数</label>
-                                <input id="plot-y-significant-digits" type="number" min="0" max="15" step="1" value="0" aria-describedby="plot-y-precision-hint" />
-                                <span id="plot-y-precision-hint" class="hint-text">0 为自动。适用于刻度和悬浮值。</span>
+                                <input id="plot-y-significant-digits" type="number" min="0" max="15" step="1" value="0" />
                             </div>
                             <div class="input-group" hidden>
                                 <label for="plot-y-decimal-places">小数位数</label>
-                                <input id="plot-y-decimal-places" type="number" min="0" max="15" step="1" value="6" aria-describedby="plot-y-decimal-hint" />
-                                <span id="plot-y-decimal-hint" class="hint-text">科学计数法下设置尾数的小数位数。</span>
+                                <input id="plot-y-decimal-places" type="number" min="0" max="15" step="1" value="6" />
                             </div>
                             <div class="input-group">
                                 <label for="plot-y-number-notation">计数法</label>
@@ -577,27 +577,36 @@
                                 <span class="hint-text">取消勾选时折叠至 −180°～180°（−π～π rad）。采样波形相位相对 FFT 窗口首点。</span>
                             </div>
                             <div class="input-group">
-                                <label class="option-label" for="plot-y-scale-mode">Y 轴策略</label>
+                                <label class="option-label" for="plot-y-scale-mode">纵轴策略</label>
                                 <select id="plot-y-scale-mode">
-                                    <option value="auto" selected>自动缩放 Y 轴</option>
-                                    <option value="manual">自定义 Y 轴范围</option>
+                                    <option value="auto" selected>自动缩放 纵轴</option>
+                                    <option value="manual">自定义 纵轴范围</option>
                                 </select>
                             </div>
                             <div class="row" id="wrap-plot-y-bounds" style="display:none;">
                                 <div class="input-group">
-                                    <label>Y 轴最小值</label>
+                                    <label for="plot-y-min">纵轴最小值</label>
                                     <input type="number" id="plot-y-min" step="0.1" value="-1" />
                                 </div>
                                 <div class="input-group">
-                                    <label>Y 轴最大值</label>
+                                    <label for="plot-y-max">纵轴最大值</label>
                                     <input type="number" id="plot-y-max" step="0.1" value="1" />
                                 </div>
                             </div>
                             <span id="plot-y-range-status" class="hint-text" role="status" aria-live="polite" style="color:#b42318;" hidden></span>
-                            <span id="plot-log-axis-hint" class="hint-text" hidden>对数纵轴自定义下限为 0 时，零附近自动采用线性刻度，其余范围按对数间距显示原幅值。</span>
                         </div>
                         <div class="control-group" id="plot-spectrum-settings" hidden>
                             <div class="section-title">FFT 设置</div>
+                            <div class="input-group">
+                                <label class="chk-label"><input type="checkbox" id="plot-fft-step-enabled" />按重叠率步进</label>
+                            </div>
+                            <div class="input-group" id="wrap-plot-fft-overlap" hidden>
+                                <label for="plot-fft-overlap">分段重叠率（%）</label>
+                                <div class="range-number-controls">
+                                    <input type="range" id="plot-fft-overlap-slider" min="0" max="75" step="1" value="50" aria-label="分段重叠率滑块（%）" />
+                                    <input type="number" id="plot-fft-overlap" min="0" max="75" step="1" value="50" />
+                                </div>
+                            </div>
                             <div class="input-group" id="wrap-fft-window">
                                 <label class="option-label" for="plot-fft-window">FFT 窗函数</label>
                                 <select id="plot-fft-window">
@@ -929,6 +938,7 @@
                                     <p class="hint-text"><strong>Bridge</strong>　由本机进程收发。只要电脑和 Bridge 仍在运行，网页休眠时 Bridge 可继续接收串口数据，并完成已交给它的发送。网页唤醒后继续绘图，重连可补取仍保留的串口历史。网页发起的定时发送可能延迟。</p>
                                     <p class="hint-text"><strong>启动 Bridge</strong>　Windows 双击 <code>start-bridge.bat</code>，Linux 运行 <code>sh ./start-bridge.sh</code>。启动成功后会自动打开本页面。授权时使用终端显示的访问码。</p>
                                 </div>
+                                <div id="serial-config-controls"></div>
                             </div>
                             <div class="sidebar-stack source-timing-settings" id="serial-config-alignment">
                                 <section class="control-group" id="channel-time-alignment-group" aria-labelledby="channel-time-alignment-title">
@@ -1125,7 +1135,7 @@
         </div>
     </dialog>
     <dialog id="backend-login-dialog" class="bridge-serial-dialog" aria-labelledby="backend-login-title">
-        <h2 id="backend-login-title">登录 Python 后端</h2>
+        <h2 id="backend-login-title">登录 本地后端</h2>
         <form id="backend-login-form" class="backend-login-form">
             <div id="backend-login-address-group" class="input-group" hidden>
                 <label for="backend-login-address">本机后端地址</label>
@@ -1201,6 +1211,7 @@
     <script src="rawFrameParser.js"></script>
     <script src="frameIdleTimeout.js"></script>
     <script src="captureHistory.js"></script>
+    <script src="stft.js"></script>
     <script src="historyWorkers.js"></script>
     <script src="textHistory.js"></script>
     <script src="serialEngine.js"></script>
@@ -1269,7 +1280,9 @@
     <script src="analysisSamples.js"></script>
     <script src="v3Backend.js"></script>
     <script src="workspaceWavelet.js"></script>
+    <script src="waveletHistory.js"></script>
     <script src="waveletPlot.js"></script>
+    <script src="spectrogramPlot.js"></script>
     <script src="analysisPlot.js"></script>
     <template id="pose-widget-template"><div class="pose-panel box-border workspace-panel" data-role="pose-panel">
         <div class="monitor-title-row pose-header" data-role="pose-header" title="拖动标题移动；双击聚焦或返回">

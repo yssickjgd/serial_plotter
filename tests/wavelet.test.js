@@ -282,7 +282,7 @@ test('a two-row heatmap colors each displayed coefficient once and reuses the bi
 
 test('a pending replacement and mouse hover keep the published heatmap and axes on screen', t => {
     const f = bootArrayApplication(); t.after(() => f.app.dispose());
-    const widget = f.app.widgets.create({ type: 'wavelet' }), { view, source } = widget;
+    const widget = f.app.widgets.create({ type: 'wavelet', settings: { viewMode: 'magnitude' } }), { view, source } = widget;
     source.sampleRate.rate = 1000;
     view.setPaused(true);
     view.wavelet.pool = null;
@@ -413,9 +413,9 @@ test('wavelet brightness ignores cells outside the current zoom', () => {
     assert.deepEqual(heatmapColorScale(plot, snapshot, false), { min: 2, max: 5 });
 });
 
-test('frozen wavelet selections keep full coverage while capture advances and scrollbars pan', async t => {
+test('frozen STFT selections keep full coverage while capture advances and scrollbars pan', async t => {
     const f = bootArrayApplication(); t.after(() => f.app.dispose());
-    const { source, view, refs } = f.app.widgets.create({ type: 'wavelet', settings: { freezeXOnZoom: true } });
+    const { source, view, refs } = f.app.widgets.create({ type: 'wavelet', settings: { freezeXOnZoom: true, stftWindowPoints: 64 } });
     source.sampleRate.rate = 1000;
     const fill = (from, stop) => {
         for (let i = from; i < stop; i++) {
@@ -437,17 +437,18 @@ test('frozen wavelet selections keep full coverage while capture advances and sc
     assert.ok(Number.isFinite(cellAt(initial[1] - .02)?.magnitude));
     assert.equal(refs['plot-y-scrollbar-wrap'].hidden, false);
     assert.ok(parseFloat(refs['plot-scrollbar-thumb'].style.width) < refs['plot-scrollbar-wrap'].clientWidth);
-    view.panScrollbar('x', 0); read();
-    assert.ok(Number.isFinite(cellAt(view.range[0] + .02)?.magnitude), 'the full baseline covers fast pans before the worker finishes');
+    view.panScrollbar('x', 0); read(); await settle();
+    assert.equal(cellAt(view.range[0] + .01), null, 'there is no complete STFT window centred at the first sample');
+    assert.ok(Number.isFinite(cellAt(view.range[0] + .05)?.magnitude), 'the first complete historical STFT windows are available');
     view.resetZoom();
     await settle();
     assert.ok(view.range[1] > end);
 });
 
-test('a live wavelet zoom follows incoming samples and its scrollbar navigates retained history before the default window', async t => {
+test('a live STFT zoom follows incoming samples and can scroll to retained history before the default window', async t => {
     const f = bootArrayApplication({ version: 3, global: { plotWindowPoints: '400' }, dataEngine: { mode: 'Data_Array' },
         widgets: [], workspace: { step: 10, rects: {} } }); t.after(() => f.app.dispose());
-    const { source, view } = f.app.widgets.create({ type: 'wavelet' });
+    const { source, view } = f.app.widgets.create({ type: 'wavelet', settings: { stftWindowPoints: 64 } });
     source.sampleRate.rate = 1000;
     view.setSettings(view.settings, 400);
     const fill = (from, to) => {
@@ -458,9 +459,11 @@ test('a live wavelet zoom follows incoming samples and its scrollbar navigates r
     fill(0, 1400); await settle();
     const initial = [...view.range], near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-8, actual + ' vs ' + expected);
     near(initial[1] - initial[0], .399);
-    near(view.horizontalZoomLimits()[0], initial[1] - 1.399);
+    const retainedStart = view.horizontalZoomLimits()[0];
+    near(retainedStart, 0);
+    near(view.horizontalZoomLimits()[1], initial[1]);
     view.panScrollbar('x', 0); await settle();
-    near(view.range[0], initial[1] - 1.399);
+    near(view.range[0], retainedStart);
     near(view.range[1] - view.range[0], .399);
     assert.ok(view.waveletDrawSnapshot);
     assert.equal(view.getVisibleFrameIndex(), 399, 'navigation uses the displayed historical window');
@@ -469,10 +472,13 @@ test('a live wavelet zoom follows incoming samples and its scrollbar navigates r
     view.resetZoom(); await settle();
     view.setZoom([initial[0] + .1, initial[1] - .02], [10, 80]); await settle();
     const zoom = [...view.range];
+    const liveTime = view.waveletDrawSnapshot.liveTime;
     fill(1400, 1600); await settle();
-    near(view.range[0] - zoom[0], .2);
-    near(view.range[1] - zoom[1], .2);
     assert.ok(view.waveletDrawSnapshot);
+    const advance = view.waveletDrawSnapshot.liveTime - liveTime;
+    assert.ok(Math.abs(advance - .2) <= view.waveletDrawSnapshot.result.hop / 1000);
+    near(view.range[0] - zoom[0], advance);
+    near(view.range[1] - zoom[1], advance);
     assert.deepEqual([...view.range.slice(2)], zoom.slice(2));
     view.setZoom([initial[0] - .5, initial[1]], null); await settle();
     near(view.range[1] - view.range[0], .899);
@@ -495,6 +501,43 @@ test('wavelet uses raw packet order instead of reading a synchronized table for 
     assert.equal(result.columns, 128);
     assert.equal(result.frequencies.at(-1), 400 - 800 / 128);
     frames.dispose();
+});
+
+test('direct PCM wavelet splits its transform at an explicit sample ordinal gap', () => {
+    const { FrameBuffer } = require('../frameBuffer');
+    const { WaveletWindow } = require('../waveletPlot');
+    const frames = new FrameBuffer(1, 32);
+    const samples = Float32Array.from({ length: 16 }, (_, i) => Math.cos(Math.PI * i / 4));
+    frames.appendAudio([samples], 100, 1, 1);
+    frames.stftCuts = [16];
+    frames.appendAudio([samples], 200, 1, 17);
+    const window = new WaveletWindow(null, () => {});
+    window.update(frames, 0, frames.length, i => ({ rate: 1000, time: i / 1000, pcm: true }),
+        { channel: 0, basis: 'morlet' }, null, false);
+    assert.deepEqual(window.snapshot.result.runs.map(({ start, end }) => [start, end]), [[0, 16], [16, 32]]);
+    assert.equal(window.snapshot.lastTime, .031);
+});
+
+test('tiled PCM wavelet history keeps the runs separate at a retained sample ordinal gap', async () => {
+    const { FrameBuffer } = require('../frameBuffer');
+    const { WaveletWindow } = require('../waveletPlot');
+    const frames = new FrameBuffer(1, 256);
+    const samples = Float32Array.from({ length: 128 }, (_, i) => Math.cos(Math.PI * i / 4));
+    frames.appendAudio([samples], 100, 1, 1);
+    frames.stftCuts = [128];
+    frames.appendAudio([samples], 500, 1, 129);
+    const window = new WaveletWindow(null, () => {});
+    const clock = i => ({ rate: 1000, time: i / 1000, pcm: true });
+    const settings = { channel: 0, basis: 'morlet', computeWindowPoints: 64, frequencyRows: 2 };
+    for (let i = 0; i < 8; i++) {
+        window.update(frames, 0, frames.length, clock, settings, null, false, { windowPoints: 256, presentationSeconds: .256 });
+        await new Promise(setImmediate);
+    }
+    assert.equal(window.snapshot.tiled, true);
+    const { runs } = window.snapshot.result;
+    assert.ok(runs.some(run => run.start < 128 && run.end === 128));
+    assert.ok(runs.some(run => run.start === 128 && run.end > 128));
+    assert.ok(runs.every(run => run.end <= 128 || run.start >= 128));
 });
 
 test('retained native samples keep their own frequency section when panning backwards from 1 kHz to 400 Hz', () => {
@@ -572,7 +615,7 @@ test('wavelet widget accepts one channel, switches phase, exports, and restores 
         widgets: [], workspace: { step: 10, rects: {} }, nextNumber: 1 });
     t.after(() => f.app.dispose());
     assert.ok(f.document.querySelector('[data-add-widget="wavelet"]'));
-    const widget = f.app.widgets.create({ type: 'wavelet', settings: { channel: 1 } });
+    const widget = f.app.widgets.create({ type: 'wavelet', settings: { channel: 1, viewMode: 'magnitude' } });
     const canvas = widget.view.waveletCanvas = f.document.createElement('canvas');
     canvas.getContext = () => ({ createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData() {} });
     canvas.toDataURL = () => { throw new Error('live rendering must not encode PNG'); };
@@ -585,6 +628,7 @@ test('wavelet widget accepts one channel, switches phase, exports, and restores 
         widget.source.frames.append(samples, undefined, '', i + 1, 2000 + i);
     }
     widget.source.sampleRate.rate = 1000;
+    f.click('btn-pause');
     await f.tick();
     await f.tick();
     await f.tick();
@@ -596,6 +640,13 @@ test('wavelet widget accepts one channel, switches phase, exports, and restores 
     await f.tick();
     assert.equal(widget.settings.viewMode, 'phase');
     assert.equal(widget.view.wavelet.snapshot.result, coefficients);
+    assert.equal(f.get('wavelet-pixelScaleMode').value, 'auto');
+    f.change('wavelet-pixelScaleMode', 'manual');
+    f.change('wavelet-pixelMax', '5');
+    await f.tick();
+    assert.equal(widget.settings.pixelMax, 5);
+    assert.equal(widget.view.wavelet.snapshot.result, coefficients);
+    assert.match(widget.view.svg.querySelector('[data-wavelet-brightness-scale]').textContent, /5/);
     const view = widget.view, originalRange = [...view.range], a = view.area;
     assert.equal(view.svg.querySelector('[data-wavelet-canvas]').children[0], canvas);
     assert.equal(originalRange[3], 500);

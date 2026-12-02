@@ -159,6 +159,7 @@ function bootApplication(config = null, options = {}) {
         setTimeout(fn, delay = 0) { const id = ++nextId; timers.set(id, { fn, due: clock + delay }); return id; },
         clearTimeout: id => timers.delete(id),
         setInterval(fn) { const id = ++nextId; intervals.set(id, fn); return id; }, clearInterval: id => intervals.delete(id),
+        queueMicrotask, AbortController,
         requestAnimationFrame(fn) { const id = ++nextId; rafs.set(id, fn); return id; }, cancelAnimationFrame: id => rafs.delete(id),
         ResizeObserver: class { observe() {} disconnect() {} },
         Event: class { constructor(type, options) { this.type = type; Object.assign(this, options); } }

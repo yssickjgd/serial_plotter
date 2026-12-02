@@ -11,6 +11,43 @@ function processor(count, options) {
     return createWaveletProcessor({ values, rate: 1000, basis: 'morse', ...options });
 }
 
+test('a target band preserves automatic centers and redistributes only explicitly requested rows', () => {
+    const options = { rate: 48000, basis: 'morlet', visibleLength: 1024, frequencyBand: [500, 2000] };
+    for (const frequencyScale of ['log', 'linear']) {
+        const full = waveletResolutionGrid({ ...options, frequencyBand: undefined, frequencyScale });
+        const grid = waveletResolutionGrid({ ...options, frequencyScale });
+        const original = Array.from({ length: full.rows }, (_, row) => full.frequencyAt(row));
+        const selected = original.filter(frequency => frequency >= 500 && frequency <= 2000);
+        assert.equal(grid.rows, selected.length);
+        assert.deepEqual(Array.from({ length: grid.rows }, (_, row) => grid.frequencyAt(row)), selected);
+        assert.ok(grid.bytes < full.bytes);
+    }
+    const manual = waveletResolutionGrid({ ...options, frequencyRows: 4, frequencyScale: 'linear' });
+    assert.deepEqual(Array.from({ length: manual.rows }, (_, row) => manual.frequencyAt(row)), [500, 1000, 1500, 2000]);
+    const sparse = waveletResolutionGrid({ ...options, frequencyBand: [1010, 1011] });
+    assert.deepEqual(Array.from({ length: sparse.rows }, (_, row) => sparse.frequencyAt(row)), [1010, 1011]);
+    const clamped = waveletResolutionGrid({ ...options, frequencyBand: [0, 500], frequencyRows: 2 });
+    assert.equal(clamped.maxHz, 500);
+    assert.ok(clamped.minHz > 185 && clamped.minHz < 186);
+    const empty = waveletResolutionGrid({ ...options, frequencyBand: [5, 6] });
+    assert.equal(empty.rows, 0);
+    assert.throws(() => waveletResolutionGrid({ ...options, frequencyBand: [NaN, 500] }), /频率范围/);
+});
+
+test('target-band coefficients and support match across browser worker row partitions', () => {
+    const values = Float64Array.from({ length: 1100 }, (_, i) => Math.cos(i / 12) + Math.sin(i / 3));
+    values[200] = NaN;
+    const options = { values, rate: 48000, basis: 'morse', visibleStart: 40, visibleLength: 1024,
+        frequencyBand: [500, 2000], cuts: [700], timeStride: 2 };
+    const all = createWaveletProcessor(options), part = createWaveletProcessor(options, { rowStart: 1, rowEnd: 4 });
+    all.step(Infinity); part.step(Infinity);
+    const full = all.result(), slice = part.result();
+    assert.ok(full.frequencies[0] >= 500 && full.frequencies.at(-1) <= 2000);
+    assert.deepEqual(slice.frequencies, full.frequencies.subarray(1, 4));
+    for (const key of ['magnitude', 'phase', 'reference'])
+        assert.deepEqual(slice[key], full[key].subarray(full.columns, 4 * full.columns));
+});
+
 test('a five-second 48 kHz window computes wavelet columns throughout its retained input', () => {
     const count = 240000;
     const job = processor(count, { rate: 48000, frequencyRows: 6 });

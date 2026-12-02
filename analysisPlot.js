@@ -6,8 +6,9 @@
     const navigation = typeof module !== 'undefined' ? require('./frameNavigation') : S.FrameNavigation;
     const { pairSpectrum, countSpectrumBlocks } = typeof module !== 'undefined' ? require('./pairSpectrum') : S;
     const wavelet = typeof module !== 'undefined' ? require('./waveletPlot') : S.WaveletPlot;
+    const { StftStreamView } = typeof module !== 'undefined' ? require('./spectrogramPlot') : S.SpectrogramPlot;
     const { PlotViewport, PlotScrollbar, panPlotAxis } = typeof module !== 'undefined' ? require('./plotViewport') : S;
-    const { nativeChannelEvents, rewindNativeEvents, nativeEventRate } =
+    const { nativeChannelEvents, rewindNativeEvents, nativeEventRate, nativeSampleDiscontinuity, frameSampleCuts } =
         typeof module !== 'undefined' ? require('./analysisSamples') : S.AnalysisSamples;
     const NS = 'http://www.w3.org/2000/svg';
     const background = '#111111', foreground = '#d1d5db', accent = '#38bdf8';
@@ -29,7 +30,8 @@
         i => inclusive ? eventTime(events.at(i)) <= time : eventTime(events.at(i)) < time);
     const { formatDisplayNumber: numberLabel, maxAxisSignificantDigits, readAxisNumberFormat, axisNumberFieldNames,
         formatAxisValue, customAxisNumberFormat, plotSelectionFractions, positiveLogBounds, adaptiveLogScale,
-        axisFraction, axisValueAtFraction, layoutAxisTickLabels, formatPlotAxisCoordinate } = typeof module !== 'undefined' ? require('./plotMath') : S;
+        axisFraction, axisValueAtFraction, layoutAxisTickLabels, layoutTimeAxisTicks, formatPlotAxisCoordinate } =
+        typeof module !== 'undefined' ? require('./plotMath') : S;
     const boundLabel = (value, format, digits) => value === Infinity ? '+∞' : value === -Infinity ? '−∞' : formatAxisValue(value, format, digits);
     const labelWidth = text => Array.from(text).reduce((width, c) => width + (c.charCodeAt(0) > 127 ? 12 : 7), 0);
 
@@ -99,9 +101,7 @@
             const time = eventTime(x), origin = x.origin;
             while (section < sections.length && sections[section].time <= time) { section++; gap = true; }
             if (!origin || !finite(x.value) || !finite(y.value)) { gap = true; previous = null; continue; }
-            if (origin.breakBefore || origin.missingBefore || previous &&
-                (origin.epoch !== previous.epoch || origin.generation !== previous.generation ||
-                    origin.fixedSampleRate !== previous.fixedSampleRate)) gap = true;
+            if (nativeSampleDiscontinuity(previous, origin)) gap = true;
             emit(x.value, y.value, time, gap, false);
             if (gap) { firstPacket = x; count = 0; }
             firstPacket ??= x; lastPacket = x; count++;
@@ -119,12 +119,15 @@
             return { list, cursor: eventBound(list, frames.timestampAt(start)) };
         });
         const sections = gridOnly ? frames.segments : null;
+        const cuts = frameSampleCuts(frames, start, end);
+        let cut = 0;
         let section = sections ? boundary(sections.length, i => sections[i].first <= frames.head + start) : 0;
         let gap = true, previousTime = NaN;
         for (let index = start; index < end; index++) {
             const x = xs ? xs[index - start] : frames.getValue(pair.x, index);
             const y = ys ? ys[index - start] : frames.getValue(pair.y, index);
             const time = frames.timestampAt?.(index) ?? index;
+            if (cuts[cut] === index - start) { cut++; gap = true; }
             let recovered = false;
             for (const lane of events) {
                 while (lane.cursor < lane.list.length) {
@@ -317,8 +320,13 @@
 
     function readTrajectoryPairs(frames, pair, start, end, bounds, emit, nativeLimit) {
         if (frames.forEachFinitePair && !frames.segments && !(frames.events instanceof Map)) {
-            if (validChannel(frames, pair.x) && validChannel(frames, pair.y))
-                frames.forEachFinitePair(pair.x, pair.y, start, end, emit);
+            if (!validChannel(frames, pair.x) || !validChannel(frames, pair.y)) return;
+            let from = start;
+            for (const cut of frameSampleCuts(frames, start, end)) {
+                frames.forEachFinitePair(pair.x, pair.y, from, start + cut, emit);
+                from = start + cut;
+            }
+            frames.forEachFinitePair(pair.x, pair.y, from, end, emit);
         } else readPairs(frames, pair, start, end, bounds, emit, false, nativeLimit);
     }
 
@@ -421,14 +429,15 @@
             if (typeof p.key === 'number') p.key = Math.round(p.sx) + ',' + Math.round(p.sy);
         return { pair, points, samples, limits };
     }
-    function runTrajectoryTask({ pairs, columns, times, budget, viewport, aspect }) {
+    function runTrajectoryTask({ pairs, columns, times, cuts = [], budget, viewport, aspect }) {
         const byChannel = new Map(columns);
         return pairs.map(pair => {
             const x = byChannel.get(pair.x), y = byChannel.get(pair.y);
             return assembleTrajectory(pair, budget, viewport, aspect, emit => {
                 if (!x || !y) return;
-                let gap = true;
+                let gap = true, cut = 0;
                 for (let i = 0; i < times.length; i++) {
+                    if (cuts[cut] === i) { cut++; gap = true; }
                     if (finite(x[i]) && finite(y[i])) {
                         emit(x[i], y[i], times[i], gap, false);
                         gap = false;
@@ -502,10 +511,13 @@
             this.yScrollBar = new PlotScrollbar({ ...bars, reverse: true, track: scrollElements.yScrollWrap, thumb: scrollElements.yScrollThumb,
                 viewport: () => ({ base: this.yZoomBase, view: this.zoom?.y, scale: this.yZoomScale }),
                 onPan: fraction => this.panScrollbar('y', fraction) });
-            if (type === 'wavelet') this.wavelet = new wavelet.WaveletWindow(spectrumPool,
-                () => this.invalidateData(), info => this.onWaveletResolutionInfo?.(info));
+            if (type === 'wavelet') {
+                this.wavelet = new wavelet.WaveletWindow(spectrumPool,
+                    () => this.invalidateData(), info => this.onWaveletResolutionInfo?.(info));
+                this.spectrogram = new StftStreamView(spectrumPool, () => this.invalidateData());
+            }
             svg.setAttribute('role', 'img'); svg.setAttribute('tabindex', '0');
-            svg.setAttribute('aria-label', type === 'xy' ? 'XY 轨迹图' : type === 'wavelet' ? '小波变换图' : '直方图');
+            svg.setAttribute('aria-label', type === 'xy' ? 'XY 轨迹图' : type === 'wavelet' ? '小波与谱图' : '直方图');
             svg.setAttribute('font-family', 'Consolas, monospace');
             this.viewport = new PlotViewport(svg, {
                 listen: (...args) => this.listen(...args),
@@ -546,14 +558,21 @@
             this.cleanups.push(() => this.svg.removeEventListener(type, listener, options));
         }
         displayScale() { return Number(this.svg.closest?.('.workspace-surface')?.dataset.workspaceZoom) || 1; }
+        get showingStft() {
+            return this.type === 'wavelet' && (!this.isPaused || ['spectrogram', 'phaseSpectrogram'].includes(this.settings.viewMode));
+        }
+        get heatmap() { return this.showingStft ? this.spectrogram : this.wavelet; }
+        get heatmapMode() { return this.showingStft ? ['phase', 'phaseSpectrogram'].includes(this.settings.viewMode) ? 'phase' : 'magnitude' : this.settings.viewMode; }
         scrollbarXView() { return this.wavelet ? this.range?.slice(0, 2) : this.zoom?.x; }
         panScrollbar(axis, fraction) {
             if (axis === 'x') {
                 const bounds = panPlotAxis(this.horizontalZoomLimits(), this.scrollbarXView(), fraction);
                 if (bounds) {
-                    const rate = (this.wavelet?.snapshot ?? this.wavelet?.fullSnapshot)?.rate;
+                    const snapshot = this.heatmap?.snapshot ?? this.heatmap?.fullSnapshot;
+                    const rate = snapshot?.rate, presentation = snapshot?.presentation;
                     const count = Math.min(this.windowPoints,wavelet.maxWaveletWindowPoints);
-                    const fullWindow = rate > 0 && Math.abs((bounds[1]-bounds[0])*rate-(count-1)) < 1e-3;
+                    const fullSpan = presentation ? presentation[1] - presentation[0] : (count - 1) / rate;
+                    const fullWindow = rate > 0 && Math.abs(bounds[1] - bounds[0] - fullSpan) * rate < 1e-3;
                     this.setZoom(fraction === 1 && fullWindow ? null : bounds, this.zoom?.y,
                         fraction === 1 ? 'follow' : 'history');
                 }
@@ -573,10 +592,13 @@
             this.height = Math.max(1, Math.round(this.svg.clientHeight || rect.height || 260));
             this.invalidateData();
         }
-        setSettings(settings, windowPoints = this.windowPoints, { preserveViewport = false } = {}) {
+        setSettings(settings, windowPoints = this.windowPoints, { preserveViewport = false, presentationSeconds = this.presentationSeconds } = {}) {
             const next = config.normalize(this.type, settings);
             if (this.wavelet) {
                 const old = this.settings;
+                const previousStft = this.showingStft;
+                const durationChanged = presentationSeconds !== this.presentationSeconds;
+                this.presentationSeconds = presentationSeconds;
                 if (old.channel !== next.channel || old.basis !== next.basis || windowPoints !== this.windowPoints) {
                     this.wavelet.clear();
                     if (!preserveViewport) {
@@ -604,8 +626,14 @@
                     this.waveletFollowFrom = next.freezeXOnZoom ? null : this.waveletAxisLiveTime;
                     this.wavelet.cancel();
                 }
-                if (JSON.stringify(old) !== JSON.stringify(next) || windowPoints !== this.windowPoints) this.paintKey = null;
-                this.settings = next; this.windowPoints = windowPoints; this.invalidateData();
+                if (JSON.stringify(old) !== JSON.stringify(next) || windowPoints !== this.windowPoints || durationChanged) this.paintKey = null;
+                this.settings = next; this.windowPoints = windowPoints;
+                if (previousStft !== this.showingStft) this.resetHeatmapAlgorithm();
+                const prefix = this.showingStft ? 'stftY' : 'y';
+                if (this.showingStft && (old.stftFrequencyScale !== next.stftFrequencyScale ||
+                    ['Auto', 'Min', 'Max'].some(key => old[prefix + key] !== next[prefix + key]))) this.resetHeatmapY();
+                if (old.channel !== next.channel) this.spectrogram.clear();
+                this.invalidateData();
                 return;
             }
             for (const axis of ['x', 'y']) for (const name of axisNumberFieldNames) {
@@ -642,17 +670,37 @@
         }
         clear() {
             this.wavelet?.clear(); this.waveletDrawSnapshot = null; this.waveletTimeBounds = null;
+            this.spectrogram?.clear();
             this.cancelTrajectory(); this.trajectoryResultKey = this.trajectoryBackend = null; this.traces = null;
             this.histogram = null; this.dataKey = this.paintKey = null; this.resetSpectrum();
             this.zoom = null; this.xZoomBase = null; this.yZoomBase = null; this.drag = null; this.pointer = null; this.followLatest();
         }
         invalidateLabels() { this.paintKey = null; this.invalidateData(); }
+        resetHeatmapY() {
+            if (this.zoom) this.zoom.y = null;
+            this.yZoomBase = null;
+        }
+        resetHeatmapAlgorithm() {
+            this.resetHeatmapY(); this.paintKey = null;
+            if (this.showingStft) this.wavelet.cancel();
+            else if (this.zoom) {
+                this.zoom.x = this.range?.slice(0, 2) ?? this.zoom.x;
+                this.waveletFollowFrom = null;
+            }
+        }
         setPaused(paused) {
+            const previousStft = this.showingStft;
             if (this.isPaused !== paused) {
                 this.cancelSpectrumRequest(); this.wavelet?.cancel(); this.cancelTrajectory();
                 if (this.type === 'xy' && !this.spectral) this.dataKey = null;
             }
-            this.isPaused = paused; this.invalidateData();
+            this.isPaused = paused;
+            if (previousStft !== this.showingStft) this.resetHeatmapAlgorithm();
+            if (paused && this.zoom?.x && finite(this.waveletFollowFrom)) {
+                this.zoom.x = this.range?.slice(0, 2) ?? this.zoom.x;
+                this.waveletFollowFrom = null;
+            }
+            this.invalidateData();
         }
         setVisible(visible) {
             this.visible = visible;
@@ -672,9 +720,7 @@
         invalidateData(analyse = true) {
             if (this.wavelet && analyse) this.waveletAnalysisDirty = true;
             if (!this.visible || this.disposed) return;
-            if (analyse && ['v2', 'v3'].includes(this.wavelet?.snapshot?.result.engine) &&
-                (S.pythonWaveletBackend?.available || this.wavelet.backend?.available) &&
-                !this.wavelet.request && !this.isPaused && this.historyOrdinal == null && !this.zoom?.x)
+            if (analyse && (this.showingStft ? !this.spectrogram.request : this.wavelet && !this.wavelet.request))
                 this.scheduleWaveletAnalysis();
             if (this.pending != null) return;
             const render = () => {
@@ -701,19 +747,21 @@
                 this.updateWavelet(Math.max(0, end - this.windowPoints), end);
                 this.invalidateData(false);
             };
-            if (['v2', 'v3'].includes(this.wavelet?.snapshot?.result.engine) &&
-                (S.pythonWaveletBackend?.available || this.wavelet.backend?.available) &&
-                !this.wavelet.request && !this.isPaused && this.historyOrdinal == null && !this.zoom?.x) {
-                // A live V2 or V3 job reads the appended blocks and posts immediately.
-                // Submit that work before the browser starts a new drawing turn.
+            if (this.showingStft && !this.spectrogram.request) {
                 const ticket = this.waveletAnalysisTimer = Symbol();
                 queueMicrotask(() => { if (this.waveletAnalysisTimer === ticket) analyse(); });
             } else this.waveletAnalysisTimer = setTimeout(analyse, 0);
         }
         updateWavelet(start, end) {
+            if (this.showingStft) {
+                this.spectrogram.update(this.frames, end, this.getSpectrumClock, this.settings, this.zoom?.x,
+                    this.waveletFollowFrom, this.windowPoints, this.presentationSeconds, this.isPaused, this.historyOrdinal == null);
+                return;
+            }
             this.wavelet.update(this.frames, start, end, this.getSpectrumClock, this.settings, this.zoom?.x,
                 this.isPaused || this.historyOrdinal != null, { followFrom: this.waveletFollowFrom,
-                    windowPoints: this.windowPoints, historical: this.historyOrdinal != null, croppedY: !!this.zoom?.y });
+                    windowPoints: this.windowPoints, presentationSeconds: this.presentationSeconds,
+                    historical: this.historyOrdinal != null, croppedY: !!this.zoom?.y, maxComputePoints: 65536 });
         }
         oldestOrdinal() {
             const ordinal = this.frames.frameOrdinalAt?.(0);
@@ -753,7 +801,7 @@
             const ordinal = this.oldestOrdinal() + index;
             if (ordinal !== this.historyOrdinal) {
                 if (this.spectral) this.resetSpectrum();
-                if (this.wavelet) { this.wavelet.clear(); this.zoom = null; this.waveletFollowFrom = null; }
+                if (this.wavelet) { this.wavelet.discardPending(); this.zoom = null; this.waveletFollowFrom = null; }
             }
             this.historyOrdinal = ordinal; this.invalidateData(); return true;
         }
@@ -763,7 +811,7 @@
         followLatest() {
             if (this.spectral && this.historyOrdinal != null) this.resetSpectrum();
             if (this.wavelet && (this.historyOrdinal != null || this.zoom?.x)) {
-                this.wavelet.resumeFullWindow(); this.waveletDrawSnapshot = null;
+                this.heatmap.resumeFullWindow(); this.waveletDrawSnapshot = null;
                 this.zoom = null; this.waveletFollowFrom = null;
             }
             this.historyOrdinal = null; this.setNavigationMarkers({});
@@ -786,7 +834,8 @@
             return [...(s.xAuto ? extent(xMin, xMax) : [s.xMin, s.xMax]), ...(s.yAuto ? extent(yMin, yMax) : [s.yMin, s.yMax])];
         }
         get spectral() { return this.type === 'xy' && this.settings.viewMode !== 'trajectory'; }
-        get fftSize() { return config.spectrumSegmentSize(this.windowPoints, this.settings.fftOverlap); }
+        get spectrumWindowPoints() { return Math.min(this.windowPoints, this.settings.computeWindowPoints || this.windowPoints, 65536); }
+        get fftSize() { return config.spectrumSegmentSize(this.spectrumWindowPoints, this.settings.fftOverlap); }
         get axisFftSize() { return this.spectrumAxisSize ?? this.fftSize; }
         get logFrequency() { return this.settings.freqXScale?.endsWith('-log'); }
         get phaseSpectrum() { return this.settings.viewMode === 'phase'; }
@@ -895,7 +944,7 @@
                     if (x && y) return { pair, workspacePair: [x, y], fftSize: preferredSize, rate };
                 }
                 return readSpectrumInput(frames, pair, start, end, bounds,
-                    preferredSize, fftOverlap, this.windowPoints, this.historyOrdinal != null, rate);
+                    preferredSize, fftOverlap, this.spectrumWindowPoints, this.historyOrdinal != null, rate);
             });
             const gainUnit = this.gainSpectrum ? (this.gainInDb ? this.settings.gainUnit : 'ratio') : null;
             const parameters = fftSize => ({ fftSize, fftWindow, fftOverlap, fftRemoveDc, gainUnit });
@@ -1005,13 +1054,15 @@
         }
         waveletRange() {
             const { settings: s, zoom } = this;
-            const snapshot = this.wavelet.snapshot ?? this.wavelet.requestedWindow;
-            const bounds = snapshot ? [snapshot.t0, snapshot.lastTime] : [0, 1];
+            const snapshot = this.heatmap.snapshot ?? this.heatmap.requestedWindow;
+            const bounds = snapshot ? snapshot.presentation ?? [snapshot.t0, snapshot.lastTime] : [0, 1];
             const frequencies = snapshot?.result?.frequencies;
-            let y = s.yAuto ? frequencies?.length ? [frequencies[0], snapshot.rate / 2] :
-                snapshot?.frequencyRange ?? [1, 10] : [s.yMin, s.yMax];
-            if (s.frequencyScale === 'log' && !(y[0] > 0)) y = [Math.min(1, y[1] / 10), y[1]];
-            this.yScale = s.frequencyScale;
+            const auto = this.showingStft ? s.stftYAuto !== false : s.yAuto;
+            const available = this.showingStft ? snapshot?.frequencyRange : frequencies?.length ? [frequencies[0], snapshot.rate / 2] :
+                snapshot?.frequencyRange;
+            let y = auto ? available ?? [1, 10] : this.showingStft ? [s.stftYMin, s.stftYMax] : [s.yMin, s.yMax];
+            this.yScale = this.showingStft ? snapshot?.result?.frequencyScale ?? s.stftFrequencyScale : s.frequencyScale;
+            if (this.yScale === 'log' && !(y[0] > 0)) y = [Math.min(frequencies?.[0] || 1, y[1] / 10), y[1]];
             this.waveletTimeBounds = snapshot?.retained ?? bounds;
             this.waveletAxisLiveTime = snapshot?.liveTime;
             let x = zoom?.x;
@@ -1019,7 +1070,8 @@
                 // Until the worker publishes a complete image, keep the axis and the image on the same clock.
                 const delta = finite(this.waveletFollowFrom) ? snapshot.liveTime - this.waveletFollowFrom : 0;
                 x = wavelet.selectedTimeRange(x, snapshot.retained, delta, snapshot.rate);
-                if (snapshot.zoom === this.zoom.x && snapshot.followFrom === this.waveletFollowFrom) x = snapshot.selection;
+                if (snapshot.zoom === this.zoom.x && snapshot.followFrom === this.waveletFollowFrom)
+                    x = snapshot.presentationSelection ?? snapshot.selection;
             }
             return [...(x ?? bounds), ...(zoom?.y ?? y)];
         }
@@ -1067,7 +1119,8 @@
             this.trajectoryRequest = request;
             const budget = Math.max(128, this.width * 3), backend = this.spectrumPool.backend;
             const task = { kind: 'trajectory', pairs, viewport, budget, aspect: this.height / this.width };
-            if (bounds && (frames.segments || frames.events instanceof Map || !frames.forEachFinitePair)) {
+            const cuts = frameSampleCuts(frames, start, end);
+            if (bounds && (frames.segments || frames.events instanceof Map || !frames.forEachFinitePair || cuts.length)) {
                 task.paired = pairs.map(pair => {
                     let values = new Float64Array(5 * Math.max(64, Math.min(end - start, 65536))), offset = 0;
                     const range = sameNativePacket(frames, pair)
@@ -1087,6 +1140,7 @@
                 const channels = new Set(pairs.flatMap(pair => [pair.x, pair.y]).filter(channel => validChannel(frames, channel)));
                 task.columns = [...channels].map(channel => [channel, frames.copyChannel(channel, start, end)]);
                 task.times = frames.copyTimestamps(start, end);
+                if (cuts.length) task.cuts = cuts;
             }
             this.spectrumPool.runTask(task, { signal: abort.signal }).then(traces => {
                 if (this.trajectoryRequest !== request) return;
@@ -1111,8 +1165,8 @@
             if (this.wavelet && this.drag && !freezeWavelet) return;
             const { frames, settings: s, width, height, svg } = this;
             const end = this.analysisEndIndex() + 1;
-            let start = Math.max(0, end - this.windowPoints);
-            const xy = this.type === 'xy', spectral = this.spectral, cwt = this.wavelet;
+            const xy = this.type === 'xy', spectral = this.spectral, cwt = this.heatmap;
+            let start = Math.max(0, end - (spectral ? this.spectrumWindowPoints : this.windowPoints));
             let rate = 0;
             if (spectral) {
                 const window = this.spectrumWindow(start, end);
@@ -1221,7 +1275,7 @@
             if (cwt) {
                 this.waveletDrawSnapshot = cwt.displaySnapshot(this.zoom?.x ? range.slice(0, 2) : null, true);
                 this.drawWavelet(group);
-                if (s.showEdgeHatching) {
+                if (!this.showingStft && s.showEdgeHatching) {
                     this.drawWaveletReference(defs);
                     this.drawWaveletNyquistBand();
                 }
@@ -1231,6 +1285,9 @@
                     const notice = label(svg, left + 4, top + 14, '显示上次结果 · ' + message,
                         { 'font-size': 10, fill: '#ffd783', stroke: background, 'stroke-width': 3, 'paint-order': 'stroke' });
                     node(notice, 'title', {}, message);
+                } else if (this.waveletDrawSnapshot?.tiled && cwt.backfilling) {
+                    label(svg, left + 4, top + 14, '正在回填小波历史…',
+                        { 'font-size': 10, fill: '#ffd783', stroke: background, 'stroke-width': 3, 'paint-order': 'stroke' });
                 }
             }
             else if (spectral) this.drawSpectrum(group);
@@ -1289,7 +1346,16 @@
                 label(svg, yLabelX, y, yLabels[i] + ySuffix,
                     { 'text-anchor': 'start', 'dominant-baseline': 'central', fill: '#aaaaaa', 'font-size': 10 });
             }
-            if (this.type === 'xy' || this.wavelet) {
+            const timeAxis = this.wavelet ? layoutTimeAxisTicks(r[0], r[1], a.width, labelWidth,
+                { numberFormat: xFormat, previous: this.timeTickScale }) : null;
+            if (timeAxis) {
+                this.timeTickScale = timeAxis.scale;
+                node(svg, 'line', { x1: a.left, x2: a.left, y1: a.top, y2: a.bottom, ...grid });
+                for (const { x } of timeAxis.ticks) {
+                    if (x == null) continue;
+                    node(svg, 'line', { x1: a.left + x, x2: a.left + x, y1: a.top, y2: a.bottom, ...grid });
+                }
+            } else if (xy || this.wavelet) {
                 const divisions = this.spectral ? Math.min(5, nx) : nx;
                 const last = r[0] === r[1] ? 0 : divisions;
                 const positions = Array.from({ length: last + 1 }, (_, i) => {
@@ -1321,50 +1387,61 @@
                     xTicks.push({ x: x - a.left, pixels: labelWidth(text), text });
                 }
             }
-            for (const { left, text } of layoutAxisTickLabels(xTicks, a.width))
+            for (const { left, text } of timeAxis?.ticks ?? layoutAxisTickLabels(xTicks, a.width))
                 label(svg, a.left + left, a.bottom + 3, text,
                     { 'dominant-baseline': 'text-before-edge', fill: '#aaaaaa', 'font-size': 10 });
             path(svg, marks, { fill: 'none', stroke: '#888' });
         }
         drawWavelet(group) {
-            const job = this.wavelet, snapshot = this.waveletDrawSnapshot, { settings: s, frames, svg } = this;
-            const mode = s.viewMode, phase = mode === 'phase', signed = mode === 'signed';
+            const job = this.heatmap, snapshot = this.waveletDrawSnapshot, { settings: s, frames, svg } = this;
+            const mode = this.heatmapMode, phase = mode === 'phase', signed = mode === 'signed';
             const name = channelLabel(frames, s.channel);
             const sourceColor = this.getChannelColor(s.channel) || '#ffffff';
-            const header = (phase ? '小波相位图' : signed ? '有符号系数图' : '小波幅度图') + ' · ' + name;
+            const header = (this.showingStft ? phase ? '相谱图' : '频谱图' : phase ? '小波相位图' : signed ? '有符号系数图' : '小波幅度图') + ' · ' + name;
             const maxChars = Math.max(6, Math.floor((this.area.width - (this.area.width > 300 ? 120 : 0)) / 12));
             const heading = label(svg, this.area.left, 14, header.length > maxChars ? header.slice(0, maxChars - 1) + '…' : header,
                 { fill: '#d1d5db', 'font-size': 11 });
             node(heading, 'title', {}, header);
             if (!snapshot || !wavelet.hasWaveletCoefficients(snapshot.result)) {
-                this.empty(job.error ? '小波计算失败：' + job.error : job.request || (!snapshot && job.snapshot) ?
-                    '正在计算小波变换…' : job.message);
+                this.empty(job.error ? '计算失败 · ' + job.error : job.request || (!snapshot && job.snapshot) ?
+                    this.showingStft ? '正在计算 STFT…' : '正在计算小波变换…' : job.message);
                 return;
             }
-            if (!this.waveletColors || this.waveletColors.sourceColor !== sourceColor || this.waveletColors.mode !== mode)
-                this.waveletColors = { sourceColor, mode, palette: wavelet.waveletPalette(sourceColor, mode) };
+            const linearPhase = phase && this.showingStft;
+            if (!this.waveletColors || this.waveletColors.sourceColor !== sourceColor || this.waveletColors.mode !== mode ||
+                this.waveletColors.linearPhase !== linearPhase)
+                this.waveletColors = { sourceColor, mode, linearPhase, palette: wavelet.waveletPalette(sourceColor, mode, linearPhase) };
             const { palette } = this.waveletColors;
             const scale = wavelet.heatmapColorScale(this, snapshot, phase);
             const { left, top, width, height, right } = this.area;
             const legendWidth = Math.min(100, width * .2);
-            if (width > 300 && scale.max > 0) {
-                const legend = node(svg, 'g', { 'aria-label': phase ? '从负半周到正半周' : signed ? '视口内有符号系数范围，中间为零' : '视口内幅度范围' });
+            const lower = signed && !scale.manual ? -scale.max : scale.min;
+            if (width > 300 && (phase || (signed ? scale.max > lower : scale.max > 0))) {
+                const legend = node(svg, 'g', { 'aria-label': phase ? '从负半周到正半周' : signed ? '有符号系数色标' : '幅度色标' });
                 const ramp = this.waveletRamp;
-                if (ramp?.palette === palette && ramp.width === legendWidth && ramp.right === right) legend.appendChild(ramp.group);
+                const rangeKey = signed && scale.manual ? lower + '/' + scale.max : '';
+                if (ramp?.palette === palette && ramp.width === legendWidth && ramp.right === right && ramp.rangeKey === rangeKey)
+                    legend.appendChild(ramp.group);
                 else {
                     const group = node(legend, 'g');
                     for (let i = 0, steps = signed ? 33 : 32; i < steps; i++) {
                         const fraction = i / (steps - 1);
-                        const color = palette[phase ? 7 * 64 + (32 + Math.round(fraction * 64)) % 64 : Math.round(fraction * (palette.length - 1))];
+                        const index = phase ? palette.length - 64 + (32 + Math.round(fraction * 64)) % 64 :
+                            signed ? wavelet.signedColorIndex(lower + fraction * (scale.max - lower), scale) :
+                                Math.round(fraction * (palette.length - 1));
+                        const color = palette[index];
                         node(group, 'rect', { x: right - legendWidth + i * legendWidth / steps, y: 7,
                             width: legendWidth / steps + .15, height: 6, fill: 'rgb(' + color.join(',') + ')' });
                     }
-                    this.waveletRamp = { palette, width: legendWidth, right, group };
+                    this.waveletRamp = { palette, width: legendWidth, right, group, rangeKey };
                 }
                 const unit = s.phaseUnit === 'degrees' ? '180°' : 'π';
-                label(legend, right - legendWidth - 4, 14, phase ? '−' + unit : formatAxisValue(signed ? -scale.max : scale.min),
+                label(legend, right - legendWidth - 4, 14, phase ? '−' + unit : formatAxisValue(lower),
                     { 'text-anchor': 'end', 'font-size': 10 });
                 label(legend, right + 4, 14, phase ? '+' + unit : formatAxisValue(scale.max), { 'font-size': 10 });
+                if (phase && scale.manual && top >= 26)
+                    label(svg, right, 25, '亮度幅度 ' + formatAxisValue(lower) + '–' + formatAxisValue(scale.max),
+                        { 'text-anchor': 'end', 'font-size': 9, 'data-wavelet-brightness-scale': '' });
             }
             let canvas, painted = false;
             const resident = snapshot.result.resident;
@@ -1451,7 +1528,10 @@
             const end = Math.min(this.range[3], snapshot.result.frequencies.at(-1));
             if (!(end > start)) return;
             const top = this.py(end), bottom = this.py(start);
-            const band = node(this.svg, 'rect', { x: this.area.left, y: top, width: this.area.width, height: bottom - top,
+            const left = snapshot.presentation ? this.px(Math.max(this.range[0], snapshot.coverage[0])) : this.area.left;
+            const right = snapshot.presentation ? this.px(Math.min(this.range[1], snapshot.coverage[1])) : this.area.right;
+            if (!(right > left)) return;
+            const band = node(this.svg, 'rect', { x: left, y: top, width: right - left, height: bottom - top,
                 fill: '#b6d4eb', 'fill-opacity': .12, 'pointer-events': 'none', 'data-wavelet-nyquist-band': '' });
             node(band, 'title', {}, '浅色区域接近 Nyquist 频率，小波的高频侧响应受限');
         }
@@ -1610,24 +1690,17 @@
             if ([x, y].some(range => range && (!range.every(finite) || !(range[0] < range[1])))) return;
             if (x && !this.wavelet && limits && x[0] === limits[0] && x[1] === limits[1]) x = null;
             if (this.wavelet && !keepX) {
-                const snapshot = this.waveletDrawSnapshot ?? this.wavelet.snapshot;
+                const snapshot = this.waveletDrawSnapshot ?? this.heatmap.snapshot;
                 const follow = navigationMode ? navigationMode === 'follow' :
-                    !this.settings.freezeXOnZoom && this.historyOrdinal == null && (!this.zoom?.x || finite(this.waveletFollowFrom));
+                    !this.isPaused && !this.settings.freezeXOnZoom && this.historyOrdinal == null && (!this.zoom?.x || finite(this.waveletFollowFrom));
                 this.waveletFollowFrom = follow && x ? this.waveletAxisLiveTime : null;
                 if (snapshot && x) {
                     const span = (wavelet.maxWaveletWindowPoints - 1) / snapshot.rate;
                     if (x[1] - x[0] > span) x = [x[1] - span, x[1]];
                 }
                 if (navigationMode) this.historyOrdinal = null;
-                if (x) {
-                    const fullCount = Math.min(this.windowPoints,wavelet.maxWaveletWindowPoints);
-                    const fullScroll = navigationMode === 'history' && snapshot?.result.resident?.active &&
-                        Math.abs((x[1]-x[0])*snapshot.rate-(fullCount-1)) < 1e-3;
-                    // Let the current transform finish so the scroll can use warm Workers.
-                    if (fullScroll || this.wavelet.pool?.available) this.wavelet.discardPending();
-                    else this.wavelet.cancel();
-                }
-                else if (this.zoom?.x) { this.wavelet.resumeFullWindow(); this.waveletDrawSnapshot = null; }
+                if (x && !this.showingStft) this.wavelet.discardPending();
+                else if (!x && this.zoom?.x) { this.heatmap.resumeFullWindow(); this.waveletDrawSnapshot = null; }
             }
             this.xZoomBase = x ? this.xZoomBase ?? limits : null;
             this.yZoomBase = y ? this.yZoomBase ?? this.range.slice(2) : null;
@@ -1749,14 +1822,14 @@
                 });
                 const qualifier = cell?.reference ? '参考' : '';
                 let value = cell?.pending ? '正在读取系数…' : '该位置暂无有效系数';
-                if (this.settings.viewMode === 'phase' && finite(cell?.phase)) {
+                if (this.heatmapMode === 'phase' && finite(cell?.phase)) {
                     const degrees = this.settings.phaseUnit === 'degrees';
                     value = qualifier + '相位 ' + numberLabel(degrees ? cell.phase * 180 / Math.PI : cell.phase, 6) + (degrees ? ' °' : ' rad');
-                } else if (this.settings.viewMode === 'signed' && finite(cell?.signed)) {
+                } else if (this.heatmapMode === 'signed' && finite(cell?.signed)) {
                     value = qualifier + '系数 ' + numberLabel(cell.signed, 6);
-                } else if (this.settings.viewMode === 'magnitude' && finite(cell?.magnitude)) {
+                } else if (this.heatmapMode === 'magnitude' && finite(cell?.magnitude)) {
                     value = qualifier + '幅度 ' + numberLabel(cell.magnitude, 6);
-                } else if (frequency > snapshot?.result.frequencies.at(-1)) {
+                } else if (!this.showingStft && frequency > snapshot?.result.frequencies.at(-1)) {
                     value = '高于最高小波中心频率，暂无系数';
                 }
                 lines = [channelLabel(this.frames, this.settings.channel) + ' · ' + value,
@@ -1790,16 +1863,18 @@
             node(this.overlay, 'rect', { x, y, width, height, rx: 3, fill: '#1b2026', stroke: '#59636e' });
             lines.forEach((line, i) => label(this.overlay, x + 6, y + 15 + i * 16, line));
         }
-        exportSvg(title = this.type === 'xy' ? 'Lissajous 图' : this.wavelet ? '小波变换' : '频度直方图',
+        exportSvg(title = this.type === 'xy' ? 'Lissajous 图' : this.wavelet ? '小波与谱图' : '频度直方图',
             { displayedOnly = false } = {}) {
-            this.renderNow(!displayedOnly, Boolean(this.wavelet?.snapshot));
+            this.renderNow(!displayedOnly, Boolean(this.heatmap?.snapshot));
             if (displayedOnly && !this.wavelet && (this.spectral ? !this.spectrumKey :
                 this.type === 'xy' ? !this.traces : !this.histogram?.remoteValues))
                 throw new Error('请等待图表生成可导出的结果');
             if (this.wavelet && (!this.waveletDrawSnapshot || this.waveletDrawSnapshot !==
-                this.wavelet.displaySnapshot(this.zoom?.x ? this.range.slice(0, 2) : null) ||
+                this.heatmap.displaySnapshot(this.zoom?.x ? this.range.slice(0, 2) : null) ||
                 !wavelet.hasWaveletCoefficients(this.waveletDrawSnapshot.result)))
-                throw new Error(this.wavelet.error || '当前分辨率没有可导出的小波系数');
+                throw new Error(this.heatmap.error || '当前范围没有可导出的系数');
+            if (this.wavelet && !this.showingStft && (this.wavelet.request || this.wavelet.backfilling))
+                throw new Error('请等待当前范围的小波系数计算完成');
             const output = this.svg.ownerDocument.createElementNS(NS, 'svg'), band = 26;
             output.setAttribute('width', this.width); output.setAttribute('height', this.height + band);
             output.setAttribute('viewBox', [0, 0, this.width, this.height + band].join(' '));
@@ -1813,8 +1888,8 @@
                     chart.appendChild(child.cloneNode(true));
                 } else {
                     const group = chart.appendChild(child.cloneNode(false));
-                    const mode = this.settings.viewMode, color = this.getChannelColor(this.settings.channel) || '#ffffff';
-                    this.drawWaveletTiles(group, this.waveletDrawSnapshot, mode, wavelet.waveletPalette(color, mode));
+                    const mode = this.heatmapMode, color = this.getChannelColor(this.settings.channel) || '#ffffff';
+                    this.drawWaveletTiles(group, this.waveletDrawSnapshot, mode, wavelet.waveletPalette(color, mode, this.showingStft));
                 }
             }
             const Serializer = this.win.XMLSerializer ?? root.XMLSerializer;
@@ -1823,7 +1898,7 @@
         }
         dispose() {
             this.viewport.cancel();
-            this.wavelet?.clear(); this.waveletDrawSnapshot = null; this.waveletCanvas = null;
+            this.wavelet?.clear(); this.spectrogram?.clear(); this.waveletDrawSnapshot = null; this.waveletCanvas = null;
             this.waveletV2Gpu?.dispose(); this.waveletV2Gpu = null;
             try { this.waveletGpuCanvas?.getContext('webgpu')?.unconfigure(); }
             catch { /* A browser that rejected context creation has nothing to unconfigure. */ }
@@ -1837,5 +1912,5 @@
     }
     Object.assign(S, { AnalysisPlot, runTrajectoryTask, createTrajectoryTaskSource, runWorkspacePairSpectrum });
     if (typeof module !== 'undefined') module.exports = { AnalysisPlot, HistogramWindow, histogramBins, readPairs, trajectory,
-        equalRanges, runTrajectoryTask, createTrajectoryTaskSource, runWorkspacePairSpectrum };
+        equalRanges, assembleTrajectory, runTrajectoryTask, createTrajectoryTaskSource, runWorkspacePairSpectrum };
 })(globalThis);

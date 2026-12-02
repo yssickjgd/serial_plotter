@@ -1,0 +1,271 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createStftProcessor, resolveStftGrid, stftPhaseAt } = require('../stft');
+
+test('saved STFT pixel limits migrate once from dB to raw magnitudes', () => {
+    const { AnalysisSettings } = require('../analysisSettings');
+    const settings = AnalysisSettings.normalize('wavelet', {
+        stftPixelScaleMode: 'manual', stftMagnitudeScale: 'db20', stftPixelMin: -80, stftPixelMax: 20
+    });
+    assert.equal(settings.stftPixelMin, 0.0001);
+    assert.equal(settings.stftPixelMax, 10);
+    assert.equal(Object.hasOwn(settings, 'stftMagnitudeScale'), false);
+    assert.deepEqual(AnalysisSettings.normalize('wavelet', settings), settings);
+});
+
+test('STFT phase colors have brightness proportional to raw amplitude', () => {
+    const { waveletPalette, heatmapCellColors, packedPalette } = require('../waveletPlot');
+    const snapshot = { result: { stft: true, columns: 3, frequencies: [10],
+        magnitude: Float32Array.of(0, .25, 1), phase: Float32Array.of(0, 0, 0), peak: 1 } };
+    const palette = waveletPalette('#ff0000', 'phase', true), packed = packedPalette(palette);
+    assert.equal(palette.length, 64 * 64);
+    assert.deepEqual([...heatmapCellColors(snapshot, 'phase', palette, { min: 0, max: 1 })],
+        [packed[0], packed[64 * 16], packed[64 * 63]]);
+});
+
+function analyse(overrides = {}) {
+    const size = 16;
+    const values = Float64Array.from({ length: 32 }, (_, i) => 3 + 2 * Math.cos(2 * Math.PI * i / 4 + 0.3));
+    const processor = createStftProcessor({ first: 0, values, windowPoints: size, overlapPercent: 50,
+        windowType: 'rectangular', removeDc: false, ...overrides });
+    while (!processor.step(1)) { /* Simulate a bounded cooperative worker budget. */ }
+    return processor.result();
+}
+
+test('STFT uses actual window size for hop and centres zero-padded FFT columns', () => {
+    assert.deepEqual(resolveStftGrid(48000, 240000, 0, 75), { windowPoints: 65536, fftSize: 65536, hop: 16384 });
+    assert.deepEqual(resolveStftGrid(48000, 240000, 15, 75), { windowPoints: 15, fftSize: 16, hop: 4 });
+    const result = analyse({ windowPoints: 15, overlapPercent: 75 });
+    assert.deepEqual(result.columns.map(column => column.first), [0, 4, 8, 12, 16]);
+    assert.equal(result.nextFirst, 20);
+});
+
+test('STFT calibrates DC and amplitude and references phase without recomputing', () => {
+    const { columns: [column] } = analyse();
+    assert.ok(Math.abs(column.magnitude[0] - 3) < 1e-6);
+    assert.ok(Math.abs(column.magnitude[4] - 2) < 1e-6);
+    assert.ok(Math.abs(column.phase[4] - 0.3) < 1e-6);
+    assert.ok(Number.isNaN(column.phase[1]));
+    assert.ok(Math.abs(stftPhaseAt(column.phase[4], 4, 16, 16, 'center') - (0.3 - Math.PI / 4)) < 1e-6);
+    assert.equal(stftPhaseAt(column.phase[4], 4, 16, 16, 'dominant', 4, column.phase[4]), 0);
+});
+
+test('STFT marks windows crossing gaps and preserves windows that start exactly at a cut', () => {
+    const result = analyse({ cuts: [16] });
+    assert.ok(Number.isFinite(result.columns[0].magnitude[4]));
+    assert.ok(Number.isNaN(result.columns[1].magnitude[4]));
+    assert.ok(Number.isFinite(result.columns[2].magnitude[4]));
+    const values = new Float32Array(32).fill(1);
+    values[31] = NaN;
+    assert.ok(Number.isNaN(analyse({ values }).columns[2].magnitude[0]));
+});
+
+test('the classic Worker runs the same STFT processor and transfers its columns', async () => {
+    const vm = require('node:vm');
+    const { buildHistoryWorkerSource } = require('../historyWorkers');
+    const messages = [];
+    const self = { postMessage: (message, transfers) => messages.push({ message, transfers }) };
+    vm.runInNewContext(buildHistoryWorkerSource(), { self });
+    const task = { kind: 'spectrogram', first: 0, windowPoints: 8, overlapPercent: 50,
+        windowType: 'rectangular', values: Float32Array.from({ length: 16 }, (_, i) => Math.cos(2 * Math.PI * i / 4)) };
+    await self.onmessage({ data: { id: 1, task } });
+    const [{ message, transfers }] = messages;
+    assert.equal(message.result.columns.length, 3);
+    assert.ok(Math.abs(message.result.columns[1].magnitude[2] - 1) < 1e-6);
+    assert.equal(transfers.length, 6);
+});
+
+test('two STFT views share finished and pending columns and export the visible coefficient grid', async t => {
+    const { StftStreamView, spectrogramCsv } = require('../spectrogramPlot');
+    const { FrameBuffer } = require('../frameBuffer');
+    const frames = new FrameBuffer(1, 128);
+    for (let i = 0; i < 40; i++) frames.append([1 + Math.cos(2 * Math.PI * i / 4)], undefined, '', i, i);
+    let submitted = 0;
+    const pool = { async runTask(task) {
+        submitted++;
+        const job = createStftProcessor(task); job.step(Infinity); return job.result();
+    } };
+    const plots = [new StftStreamView(pool, () => {}), new StftStreamView(pool, () => {})];
+    t.after(() => plots.forEach(plot => plot.clear()));
+    const settings = { channel: 0, viewMode: 'phaseSpectrogram', stftWindowPoints: 8,
+        stftWindow: 'rectangular', stftOverlap: 50, stftFrequencyScale: 'linear', stftPhaseReference: 'start' };
+    const draw = (plot, options = {}) => plot.update(frames, frames.length, i => ({ rate: 8, time: i / 8 }),
+        { ...settings, ...options }, null, null, 40, 5, false);
+    plots.forEach(plot => draw(plot));
+    await new Promise(resolve => setImmediate(resolve));
+    plots.forEach(plot => draw(plot, { stftPhaseReference: 'end' }));
+    assert.equal(submitted, 1);
+    assert.equal(plots[0].stream, plots[1].stream);
+    assert.equal(plots[0].snapshot.lastColumnEnd, 40);
+    const lines = [];
+    for await (const line of spectrogramCsv(plots[0].snapshot, [0, 1, 2, 2], 'degrees')) lines.push(line);
+    assert.match(lines.join(''), /^time_s,frequency_hz,amplitude,phase_deg,status\n/);
+    assert.deepEqual(lines.join('').trim().split('\n').slice(1).map(line => line.split(',').slice(0, 2)),
+        [['0.4375', '2'], ['0.9375', '2']]);
+    frames.clear();
+    draw(plots[0]);
+    assert.equal(plots[0].snapshot, null);
+});
+
+test('STFT resumes a failed paused window after the same backend session reconnects', async t => {
+    const { StftStreamView } = require('../spectrogramPlot');
+    const { FrameBuffer } = require('../frameBuffer');
+    const frames = new FrameBuffer(1, 128);
+    for (let i = 0; i < 40; i++) frames.append([Math.cos(i)], undefined, '', i, i);
+    let reads = 0;
+    const backend = {
+        state: 'bound', session: 'same-session', socket: {}, supportsAnalysis: () => true,
+        async runAnalysis(task) {
+            if (task.kind === 'spectrogram-open') return { subscriptionId: 'subscription' };
+            if (task.kind === 'spectrogram-close') return {};
+            if (++reads === 2) {
+                this.state = 'offline';
+                this.socket = null;
+                throw Object.assign(new Error('本地后端会话当前不可用'), { code: 'analysis-session-inactive' });
+            }
+            const job = createStftProcessor(task);
+            job.step(Infinity);
+            const result = job.result();
+            if (reads === 1) result.columns.length = 1;
+            return result;
+        }
+    };
+    const plot = new StftStreamView({ backend }, () => {});
+    t.after(() => plot.clear());
+    const settings = { channel: 0, viewMode: 'phaseSpectrogram', stftWindowPoints: 8,
+        stftWindow: 'rectangular', stftOverlap: 50, stftFrequencyScale: 'linear' };
+    const draw = () => plot.update(frames, frames.length, i => ({ rate: 8, time: i / 8 }),
+        settings, null, null, 40, 5, true);
+    const settled = () => new Promise(resolve => setImmediate(resolve));
+    draw();
+    await settled();
+    draw();
+    await settled();
+    assert.equal(backend.state, 'offline');
+    assert.equal(plot.snapshot.lastColumnEnd, 8);
+    draw();
+    backend.state = 'bound';
+    backend.socket = {};
+    draw();
+    await settled();
+    draw();
+    assert.equal(reads, 3);
+    assert.equal(plot.snapshot.lastColumnEnd, 40);
+    assert.equal(plot.error, '');
+});
+
+test('STFT retries an evicted backend reference using the same locally retained sample window', async t => {
+    const { StftStreamView } = require('../spectrogramPlot');
+    const { FrameBuffer } = require('../frameBuffer');
+    const frames = new FrameBuffer(1, 128);
+    for (let i = 0; i < 40; i++) frames.append([Math.sin(i)], undefined, '', i, i);
+    frames.waveletCaptureReads = [{ first: 0, end: 40, stream: 'pcm', epoch: 1, offset: 0 }];
+    const reads = [];
+    const backend = { state: 'bound', session: 'session', supportsAnalysis: () => true, async runAnalysis(task) {
+        if (task.kind === 'spectrogram-open') return { subscriptionId: '1' };
+        if (task.kind === 'spectrogram-close') return {};
+        reads.push(task);
+        if (task.pcmRead) throw Object.assign(new Error('STFT 样点引用已过期'), { code: 'spectrogram-input-stale' });
+        const job = createStftProcessor(task);
+        job.step(Infinity);
+        return job.result();
+    } };
+    const plot = new StftStreamView({ backend }, () => {});
+    t.after(() => plot.clear());
+    const settings = { channel: 0, viewMode: 'spectrogram', stftWindowPoints: 8,
+        stftWindow: 'rectangular', stftOverlap: 50, stftFrequencyScale: 'linear' };
+    const draw = () => plot.update(frames, frames.length, i => ({ rate: 8, time: i / 8 }),
+        settings, null, null, 40, 5, false);
+    draw();
+    await new Promise(resolve => setImmediate(resolve));
+    draw();
+    assert.equal(reads.length, 2);
+    assert.ok(reads[0].pcmRead);
+    assert.deepEqual(reads[1].values, frames.copyChannel(0));
+    assert.equal(plot.snapshot.lastColumnEnd, 40);
+    assert.equal(plot.error, '');
+});
+
+test('capture and pause switch only the three wavelet modes between analyses', t => {
+    const { AnalysisPlot } = require('../analysisPlot');
+    const { bootArrayApplication } = require('./helpers/widgetAppHarness');
+    const f = bootArrayApplication(); t.after(() => f.app.dispose());
+    const view = new AnalysisPlot(f.document.createElementNS('http://www.w3.org/2000/svg', 'svg'), 'wavelet',
+        f.app.service.numericSource.frames, { channel: 0 });
+    t.after(() => view.dispose());
+    const modes = ['spectrogram', 'phaseSpectrogram', 'magnitude', 'signed', 'phase'];
+    for (const [index, viewMode] of modes.entries()) {
+        view.setSettings({ ...view.settings, viewMode, basis: viewMode === 'signed' ? 'mexicanHat' : 'morlet' });
+        view.setPaused(false);
+        assert.equal(view.showingStft, true);
+        assert.equal(view.heatmapMode, index === 1 || index === 4 ? 'phase' : 'magnitude');
+        view.setPaused(true);
+        assert.equal(view.showingStft, index < 2);
+    }
+});
+
+test('heatmap time labels slide left with their grid lines as the live window advances', async t => {
+    const { AnalysisPlot } = require('../analysisPlot');
+    const { FrameBuffer } = require('../frameBuffer');
+    const { heatmapPixelGrid } = require('../waveletPlot');
+    const { bootArrayApplication } = require('./helpers/widgetAppHarness');
+    const f = bootArrayApplication(); t.after(() => f.app.dispose());
+    const svg = f.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const frames = new FrameBuffer(1, 128);
+    const view = new AnalysisPlot(svg, 'wavelet', frames, {
+        channel: 0, viewMode: 'magnitude', stftWindowPoints: 8, stftOverlap: 50, frequencyRows: 3
+    }, 51, i => ({ time: i / 10, rate: 10 }));
+    t.after(() => view.dispose());
+    const append = end => {
+        for (let i = frames.length; i < end; i++) frames.append([Math.sin(i)], undefined, '', i + 1, i * 100);
+    };
+    const draw = async () => {
+        view.renderNow();
+        await new Promise(resolve => setImmediate(resolve));
+        view.renderNow();
+    };
+    const labelX = () => {
+        const label = svg.querySelectorAll('text').find(node => node.textContent === '4 s');
+        assert.ok(label, 'the same absolute time label remains visible');
+        assert.ok(svg.querySelectorAll('line').some(node => node.getAttribute('x1') === node.getAttribute('x2') &&
+            Math.abs(Number(node.getAttribute('x1')) - view.px(4)) < 1e-9), 'the grid line marks the time of its label');
+        return Number(label.getAttribute('x'));
+    };
+    append(71);
+    await draw();
+    assert.ok(view.waveletDrawSnapshot?.result.stft);
+    const before = labelX();
+    const liveRight = view.range[1];
+    assert.equal(liveRight, view.waveletDrawSnapshot.coverage[1]);
+    assert.equal(heatmapPixelGrid(view, view.waveletDrawSnapshot).columns.at(-1), view.waveletDrawSnapshot.result.columns - 1);
+    assert.ok(liveRight < 7, 'unprocessed samples may be ahead of the rendered edge');
+    let finishBatch;
+    view.spectrogram.pool = { runTask(task) {
+        return new Promise(resolve => {
+            finishBatch = () => {
+                const processor = createStftProcessor(task);
+                processor.step(Infinity);
+                resolve(processor.result());
+            };
+        });
+    } };
+    append(72);
+    view.renderNow();
+    assert.ok(view.spectrogram.request);
+    append(75);
+    view.renderNow();
+    assert.equal(view.range[1], liveRight, 'receiving samples alone must not open a blank strip on the right');
+    finishBatch();
+    await draw();
+    assert.ok(Math.abs((before - labelX()) - view.area.width * .4 / 5) < 1e-9);
+    assert.equal(view.range[1], view.waveletDrawSnapshot.coverage[1]);
+
+    view.setPaused(true);
+    await draw();
+    assert.ok(view.waveletDrawSnapshot && !view.waveletDrawSnapshot.result.stft);
+    assert.ok(Math.abs(view.range[0] - 2.4) < 1e-9);
+    assert.equal(view.range[1], 7.4);
+    const paused = labelX();
+    await draw();
+    assert.equal(labelX(), paused);
+});

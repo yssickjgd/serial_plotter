@@ -190,7 +190,12 @@
             const keepFrom = Math.max(0, available, end - workspace.capacity);
             const start = previous?.source === source && previous.generation === generation && previous.epoch === epoch
                 ? Math.max(keepFrom, previous.next) : keepFrom;
-            let count = Math.max(0, Math.min(limit, end - start, (boundary?.last ?? Infinity) - start + 1));
+            const stride = sourceFields.length + columns.length + markers.length;
+            const rate = source.sampleRate?.rate;
+            // Catch up with high-rate PCM even when an analysis round trip spans several audio blocks.
+            const audioRows = engine.audioInput && Number.isFinite(rate)
+                ? Math.min(Math.ceil(rate / 2), Math.floor(4 * 1048576 / (stride * Float64Array.BYTES_PER_ELEMENT))) : 0;
+            let count = Math.max(0, Math.min(Math.max(limit, audioRows), end - start, (boundary?.last ?? Infinity) - start + 1));
             const rawPackets = protocol ? [] : undefined;
             if (rawPackets) {
                 let bytes = 0;
@@ -202,7 +207,6 @@
                 count = rawPackets.length;
             }
             if (start + count < end && (!boundaries || boundary?.last >= start + count)) pending = true;
-            const stride = sourceFields.length + columns.length + markers.length;
             const data = count ? new Float64Array(count * stride) : empty;
             const exact = [];
             for (let row = 0; row < count; row++) {
@@ -227,7 +231,7 @@
                     maxFields: engine.recordsSource.parser?.maxDecodedFields }),
                 channelRecords: activeRecords,
                 packetGroups: protocol ? engine.syncSource?.frames.channelPacketGroups : null,
-                offset: settings.timeOffsetMs ?? 0, audio: Boolean(engine.audioInput), rate: source.sampleRate?.rate });
+                offset: settings.timeOffsetMs ?? 0, audio: Boolean(engine.audioInput), rate });
             next.set(id, { source, generation, epoch, next: start + count });
         }
         return { sources: result, inputs, next, pending };
@@ -375,6 +379,7 @@
             this.operations = [];
             this.nextOperation = this.acknowledged = 0;
             this.source.frames.backendCursor = null;
+            delete this.source.frames.backendProtocolKey;
         }
         dispose() {
             const backend = this.backend;
@@ -421,6 +426,7 @@
                 }
                 if (this.revision !== revision || backend.session !== session) return;
                 const keepFrom = frames.head;
+                frames.backendProtocolKey = this.key;
                 applyWorkspaceDelta(this.workspace, delta);
                 if (keepFrom > frames.head) frames.discardOldest(keepFrom - frames.head);
                 this.cursor = delta.cursor;

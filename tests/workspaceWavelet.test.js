@@ -57,6 +57,26 @@ test('workspace worker transfers new samples and retains the original input for 
     assert.equal(backend.worker, null);
 });
 
+test('workspace streaming passes the actual target-band centers and separates band revisions', async () => {
+    let posted;
+    const worker = { postMessage(message) { posted = message; }, terminate() {} };
+    const backend = new WorkspaceWaveletBackend(() => worker);
+    const task = { ...base, liveBlocks: { key: 'pcm/0', first: 5000 }, values: new Float64Array(65792) };
+    const calculate = async input => {
+        const pending = backend.run(input);
+        const grid = waveletResolutionGrid(input);
+        const centers = Float64Array.from({ length: grid.rows }, (_, i) => grid.frequencyAt(i));
+        assert.deepEqual(posted.window.frequencyCenters, centers);
+        worker.onmessage({ data: { id: posted.id, ok: true, result: { ...response(input), frequencies: centers } } });
+        const result = await pending;
+        assert.deepEqual(result.frequencyBand, grid.frequencyBand);
+        return posted.streamRevision;
+    };
+    const first = await calculate({ ...task, frequencyBand: [500, 2000] });
+    const second = await calculate({ ...task, frequencyBand: [600, 2500] });
+    assert.notEqual(first, second);
+});
+
 test('original wavelet window uses V2 for live PCM and keeps exact export and paused history', async t => {
     const legacy = [], dispatched = [];
     const pool = { available: true, async runTask(task) { legacy.push(task); return response(task); } };
@@ -151,28 +171,29 @@ test('clearing an in-flight transform ignores its late result and starts a fresh
     assert.equal((await second).engine, 'v2');
 });
 
-test('a visible live V2 window can start analysis while a paint is pending', () => {
+test('visible STFT can start new columns while a paint is pending', () => {
     let scheduled = 0;
-    const view = { visible: true, pending: 1, wavelet: { backend: { available: true },
-        snapshot: { result: { engine: 'v2' } } }, scheduleWaveletAnalysis() { scheduled++; } };
+    const view = { visible: true, pending: 1, wavelet: {}, spectrogram: {}, showingStft: true,
+        scheduleWaveletAnalysis() { scheduled++; } };
     const invalidate = () => AnalysisPlot.prototype.invalidateData.call(view);
     invalidate();
     assert.equal(scheduled, 1);
     assert.equal(view.pending, 1);
+    view.spectrogram.request = {};
+    invalidate();
+    delete view.spectrogram.request;
+    view.showingStft = false;
     view.wavelet.request = {};
     invalidate();
-    delete view.wavelet.request;
-    view.isPaused = true;
-    invalidate();
-    view.isPaused = false;
+    view.showingStft = true;
     view.visible = false;
     invalidate();
     assert.equal(scheduled, 1);
 });
 
-test('live V2 analysis submits once before the next painting turn and can cancel a queued submission', async () => {
+test('live STFT submits once before the next painting turn and can cancel a queued submission', async () => {
     let submitted = 0;
-    const view = { visible: true, wavelet: { backend: { available: true }, snapshot: { result: { engine: 'v2' } } },
+    const view = { visible: true, wavelet: {}, spectrogram: {}, showingStft: true,
         waveletAnalysisDirty: true, windowPoints: 64, analysisEndIndex: () => 255,
         invalidateData: () => {}, updateWavelet(first, end) {
             assert.deepEqual([first, end], [192, 256]);

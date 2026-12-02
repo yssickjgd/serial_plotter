@@ -3,8 +3,9 @@
     const S = root.SerialPlotter ??= {};
     const { createWaveletProcessor, waveletContextSamples, maxWaveletWindowPoints, waveletResolutionGrid,
         maxWaveletGridBytes, waveletColumnSample } = typeof module !== 'undefined' ? require('./wavelet') : S;
-    const { nativeChannelEvents, nativeEventEnd, nativeEventRate } =
+    const { nativeChannelEvents, nativeEventEnd, nativeEventRate, readNativeWaveletSamples, frameSampleCuts } =
         typeof module !== 'undefined' ? require('./analysisSamples') : S.AnalysisSamples;
+    const { planWaveletTiles, assembleWaveletTiles } = typeof module !== 'undefined' ? require('./waveletHistory') : S;
     const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
     const finite = Number.isFinite;
     const phaseFloor = 1e-4;
@@ -53,22 +54,8 @@
         return { start, end, from, until, rate, firstTime, timeAt, time: timeAt(end - 1),
             indexAt: seconds => (section?.first ?? 0) + (seconds - (section?.time ?? 0)) * rate,
             timestampAt(index) { const event = events.at(lower(index)); return event?.traceTime ?? event?.timestamp; },
-            read(first, last) {
-                const values = new Float64Array(last - first).fill(NaN), cuts = [];
-                let previous = null, gap = false;
-                for (let i = lower(first); i < events.length; i++) {
-                    const { origin, value, sampleOrdinal } = events.at(i);
-                    if (sampleOrdinal > last) break;
-                    if (!origin) { gap = true; continue; }
-                    const index = sampleOrdinal - first - 1;
-                    if (previous && (gap || origin.breakBefore || origin.missingBefore || origin.epoch !== previous.epoch ||
-                        origin.generation !== previous.generation || origin.fixedSampleRate !== previous.fixedSampleRate)) cuts.push(index);
-                    values[index] = value;
-                    previous = origin;
-                    gap = false;
-                }
-                return { values, cuts };
-            } };
+            sectionStart: section?.first ?? 0,
+            read: (first, last) => readNativeWaveletSamples(events, first, last) };
     }
 
     const pcmSnapshotBlockSize = 4096;
@@ -103,6 +90,45 @@
         } };
     }
 
+    function captureReference(frames, channel, first, end, clipFirst, clipEnd) {
+        if (!(clipEnd > clipFirst) || channel >= (frames.rawSignalCount ?? frames.rawChannelCount)) return null;
+        const source = frames.waveletCaptureReads?.findLast(span => span.first <= clipFirst && span.end >= clipEnd);
+        if (!source || end - first > 2500000) return null;
+        const { offset, stream, epoch } = source;
+        const key = source.kind === 'array' ? 'arrayRead' : 'pcmRead';
+        return { [key]: { stream, epoch, channel, first: first + offset, end: end + offset,
+            clipFirst: clipFirst + offset, clipEnd: clipEnd + offset } };
+    }
+
+    function workspaceReference(frames, native, channel, first, end, clipFirst, clipEnd) {
+        const formula = !native && frames.waveletFormulaRange?.(channel);
+        if (formula && end - first <= 2500000 && finite(formula.offset)) {
+            const { key, token, offset } = formula;
+            return { key, token, computed: true, native: false, channel, first: first + offset, end: end + offset,
+                clipFirst: clipFirst + offset, clipEnd: clipEnd + offset };
+        }
+        const key = frames.backendWorkspaceKey ?? frames.backendProtocolKey;
+        if (!key || !frames.backendCursor?.token || end - first > 2500000) return null;
+        return { key, token: frames.backendCursor.token, protocol: !frames.backendWorkspaceKey,
+            native, channel, first, end, clipFirst, clipEnd };
+    }
+    const hasWaveletReference = task => Boolean(task.pcmRead || task.arrayRead || task.workspaceRead);
+
+    function tileInput(frames, input, channel, tile, from, until) {
+        const ordinal = frames.length ? frames.frameOrdinalAt?.(0) ?? frames.head ?? 0 : frames.head ?? 0;
+        const first = Math.max(from, tile.inputFirst, input ? 0 : ordinal);
+        const last = Math.min(until, tile.inputEnd, input ? Infinity : ordinal + frames.length);
+        if (last <= first) return { values: new Float64Array(tile.inputEnd - tile.inputFirst).fill(NaN), cuts: [] };
+        const { values, cuts = [] } = input ? input.read(first, last) :
+            { values: frames.copyChannel(channel, first - ordinal, last - ordinal),
+                cuts: frameSampleCuts(frames, first - ordinal, last - ordinal) };
+        if (first === tile.inputFirst && last === tile.inputEnd) return { values, cuts };
+        const padded = new Float64Array(tile.inputEnd - tile.inputFirst).fill(NaN);
+        const offset = first - tile.inputFirst;
+        padded.set(values, offset);
+        return { values: padded, cuts: cuts.map(cut => cut + offset) };
+    }
+
     // Amplitude and phase are obtained from the same transform. Share only in-flight
     // work for the same source and window; each view owns its viewport and presentation.
     const pendingByPool = new WeakMap();
@@ -116,12 +142,18 @@
             const abort = typeof AbortController === 'function' ? new AbortController() : null;
             const task = makeTask();
             const options = { signal: abort?.signal };
-            const promise = backend ? backend.run(task, options).then(result => {
+            const execute = data => backend ? backend.run(data, options).then(result => {
                 if (options.signal?.aborted) throw options.signal.reason;
                 if (result) return result;
-                const { key, first, magnitude } = task.liveBlocks;
-                return pool.runTask({ ...task, liveBlocks: task.removeDc || !magnitude ? undefined : { key, first } }, options);
-            }) : pool.runTask(task, options);
+                if (hasWaveletReference(data)) return pool.backend.runAnalysis(data, options);
+                const { key, first, magnitude } = data.liveBlocks;
+                return pool.runTask({ ...data, liveBlocks: data.removeDc || !magnitude ? undefined : { key, first } }, options);
+            }) : hasWaveletReference(data) ? pool.backend.runAnalysis(data, options) : pool.runTask(data, options);
+            const result = execute(task);
+            const promise = hasWaveletReference(task) ? result.catch(error => {
+                if (error.code !== 'wavelet-input-stale' || options.signal?.aborted) throw error;
+                return execute(makeTask(false));
+            }) : result;
             job = { promise, abort, task, users: 0 };
             jobs.set(key, job);
             const forget = () => { if (jobs.get(key) === job) jobs.delete(key); };
@@ -145,7 +177,9 @@
             this.backend = backend;
             this.liveStream = ++nextLiveStream;
         }
-        setResolutionInfo(count, rate) {
+        setResolutionInfo(count, rate, grid) {
+            if (grid) this.frequencyInfo = { low: grid.minHz, high: grid.maxHz, rows: grid.rows, key: this.resolutionKey };
+            else if (!(count > 0)) this.frequencyInfo = null;
             if (this.resolutionInfo?.count === count && this.resolutionInfo?.rate === rate) return;
             this.resolutionInfo = count > 0 && rate > 0 ? { count, rate } : null;
             this.onResolutionInfo?.(this.resolutionInfo);
@@ -155,6 +189,7 @@
             this.request = null;
             request?.release?.();
             clearTimeout(request?.timer);
+            if (this.tileHistory) this.tileHistory.failedBatch = null;
         }
         discardPending() {
             if (this.request) this.request.discard = true;
@@ -175,6 +210,8 @@
             this.fullSnapshot = null;
             this.sourceEvents = null;
             this.pcmCache = null;
+            this.tileHistory = null;
+            this.backfilling = false;
             this.error = '';
             this.errorKey = null;
             this.resolutionKey = null;
@@ -183,18 +220,26 @@
         }
         setResolution(settings) {
             const frequencyScale = settings.frequencyScale ?? 'log';
-            const key = [frequencyScale, settings.frequencyRows || 0, settings.timeColumns || 0, settings.timeStride || 0].join('/');
+            const band = settings.yAuto === false ? settings.yMin + '/' + settings.yMax : '';
+            const key = [frequencyScale, settings.frequencyRows || 0, settings.timeColumns || 0,
+                settings.timeStride || 0, settings.computeWindowPoints || 0, band].join('/');
             if (this.resolutionKey === key) return;
             this.cancel();
             this.resolutionKey = key;
             this.error = '';
             this.errorKey = null;
-            if (this.snapshot && this.snapshot.result.frequencyScale !== frequencyScale) this.snapshot = null;
+            if (this.band !== band || this.snapshot && this.snapshot.result.frequencyScale !== frequencyScale) this.snapshot = null;
+            this.band = band;
             this.fullSnapshot = null;
         }
         displaySnapshot(range, allowPrevious = false) {
-            const covers = s => s && (allowPrevious || !this.error && s.resolutionKey === this.resolutionKey) &&
-                (!range || s.coverage[0] <= range[0] + 1e-9 && s.coverage[1] >= range[1] - 1e-9);
+            const covers = s => {
+                if (!s || !allowPrevious && (this.error || s.resolutionKey !== this.resolutionKey)) return false;
+                if (!range) return true;
+                if (s.presentationSelection?.every((value, index) => Math.abs(value - range[index]) <= 1e-9))
+                    return true;
+                return s.coverage[0] <= range[0] + 1e-9 && s.coverage[1] >= range[1] - 1e-9;
+            };
             if (!range) return !this.snapshot?.selection && covers(this.snapshot) ? this.snapshot : null;
             if (covers(this.snapshot)) return this.snapshot;
             if (covers(this.fullSnapshot)) return this.fullSnapshot;
@@ -204,13 +249,143 @@
         }
         async snapshotForExport(snapshot) {
             if (!snapshot.exactTask) return snapshot;
-            const result = await this.pool.runTask({ ...snapshot.exactTask, liveBlocks: undefined });
+            const task = { ...snapshot.exactTask, liveBlocks: undefined };
+            const result = await (hasWaveletReference(task) ? this.pool.backend.runAnalysis(task) : this.pool.runTask(task));
             return { ...snapshot, result };
         }
+        updateTiles(frames, input, settings, gridOptions, position, span) {
+            const { first, end, from, until, anchor, anchorTime, displayPoints } = span;
+            const { rate, basis } = gridOptions;
+            const remote = this.pool?.backend;
+            if (remote?.state === 'offline') return;
+            let plan;
+            try { plan = planWaveletTiles(gridOptions, displayPoints, first, end, position.selection ? [from, until] : null); }
+            catch (error) { this.error = error.message; return; }
+            const { grid, tiles } = plan;
+            this.setResolutionInfo(gridOptions.visibleLength, rate, grid);
+            const seconds = value => anchorTime + (value - anchor) / rate;
+            const t0 = seconds(first), lastTime = seconds(end - 1);
+            const snapshot = { ...position, t0, lastTime, rate, tiled: true, windowOrdinal: first, resolutionKey: this.resolutionKey,
+                coverage: [t0, lastTime], frequencyRange: grid.rows ? [grid.minHz, grid.nyquist] : null };
+            this.requestedWindow = snapshot;
+            if (!grid.rows) {
+                this.snapshot = this.fullSnapshot = null;
+                this.message = settings.yAuto === false ? '自定义纵轴范围超出可分析频带' : '等待有效频率范围';
+                this.onResolutionInfo?.(this.resolutionInfo);
+                return;
+            }
+            if (!tiles.length) return;
+            const channel = settings.channel, identity = [this.resolutionKey, rate, basis, channel, plan.hop,
+                tiles[0].task.first, gridOptions.visibleLength, settings.edgeExtension, settings.removeDc,
+                frames.generation, input?.sectionStart].join('|');
+            if (this.tileHistory?.key !== identity) {
+                this.cancel();
+                this.tileHistory = { key: identity, tiles: new Map(), revision: 0 };
+            }
+            const history = this.tileHistory;
+            const firstIndex = tiles[0].index, lastIndex = tiles.at(-1).index;
+            for (const index of history.tiles.keys())
+                if (index < firstIndex || index > lastIndex) history.tiles.delete(index);
+            this.backfilling = tiles.length > 2 && tiles.slice(0, -2).some(tile => !history.tiles.has(tile.index));
+            const visibleKey = [identity, first, end, history.revision].join('|');
+            if (this.snapshot?.key !== visibleKey) {
+                const result = assembleWaveletTiles(plan, history.tiles);
+                if (result) {
+                    this.snapshot = { ...snapshot, result, key: visibleKey };
+                    if (!position.zoom) this.fullSnapshot = this.snapshot;
+                    this.onResolutionInfo?.(this.resolutionInfo);
+                }
+            }
+            if (this.request) return;
+            const size = Math.max(1, Math.min(16, Math.floor(4194304 / (8 * gridOptions.visibleLength))));
+            const pending = [];
+            for (let i = tiles.length - 1; i >= 0 && pending.length < size; i--) {
+                let tile = tiles[i];
+                const before = Math.max(from, tile.inputFirst), after = Math.min(until, tile.inputEnd);
+                const stamp = before + '/' + after, previous = history.tiles.get(tile.index);
+                if (!(after > before) || previous?.stamp === stamp) continue;
+                const gapFirst = tile.inputEnd - (tile.last - tile.first + plan.hop);
+                if (gapFirst < tile.inputFirst && gapFirst > from && tile.inputFirst < until && plan.columns > 1) {
+                    // Sparse output centers can be farther apart than their analysis inputs.
+                    // Confirm the intervening raw interval before painting across it.
+                    const { values, cuts } = tileInput(frames, input, channel,
+                        { inputFirst: gapFirst - 1, inputEnd: tile.inputFirst + 1 }, from, until);
+                    tile = { ...tile, bridgeBefore: !cuts.length && values.every(finite) };
+                }
+                pending.push({ tile, stamp, before, after, stable: tile.inputEnd <= until && tile.inputFirst >= from });
+            }
+            if (!pending.length) return;
+            const batchKey = pending.map(({ tile, stamp }) => tile.index + ':' + stamp).join('|');
+            if (history.failedBatch === batchKey) return;
+            if (settings.removeDc && history.dcOffset === undefined) {
+                const last = Math.min(until, from + gridOptions.visibleLength);
+                const { values } = tileInput(frames, input, channel, { inputFirst: from, inputEnd: last }, from, until);
+                let count = 0, mean = 0;
+                for (const value of values) if (finite(value)) mean += (value - mean) / ++count;
+                history.dcOffset = mean;
+            }
+            this.message = '正在分块计算小波历史…';
+            this.error = '';
+            const abort = new AbortController();
+            const generation = frames.generation;
+            const request = this.request = { release: () => abort.abort() };
+            const compiled = (entry, useReference) => {
+                const { tile, before, after, stable } = entry;
+                const task = { kind: 'wavelet', ...gridOptions, ...tile.task, visibleStart: 0,
+                    minimumHop: 1, edgeExtension: settings.edgeExtension, residentColors: false };
+                const ordinal = frames.frameOrdinalAt?.(0) ?? frames.head ?? 0;
+                const readByReference = useReference && (input || !frameSampleCuts(frames, before - ordinal, after - ordinal).length);
+                const captureRead = readByReference && !input && captureReference(frames, channel, tile.inputFirst, tile.inputEnd, before, after);
+                const workspaceRead = readByReference && !captureRead && workspaceReference(frames, Boolean(input), channel,
+                    tile.inputFirst, tile.inputEnd, before, after);
+                if (!captureRead && !workspaceRead) Object.assign(task, tileInput(frames, input, channel, tile, before, after));
+                if (history.dcOffset) {
+                    if (useReference) task.dcOffset = history.dcOffset;
+                    else for (let i = 0; i < task.values.length; i++) task.values[i] -= history.dcOffset;
+                }
+                return { tile: String(tile.index), stable, task, ...captureRead, ...(workspaceRead && { workspaceRead }) };
+            };
+            const remoteBatch = useReference => remote.runAnalysis({ kind: 'wavelet-history',
+                blocks: pending.map(entry => compiled(entry, useReference)) }, { signal: abort.signal });
+            const work = () => remote?.session && remote.supportsAnalysis({ kind: 'wavelet-history' })
+                ? remoteBatch(true).catch(error => {
+                    if (error.code !== 'wavelet-input-stale' || abort.signal.aborted) throw error;
+                    if (frames.generation !== generation) return [];
+                    return remoteBatch(false);
+                })
+                : Promise.all(pending.map(entry => {
+                    const { task, tile } = compiled(entry, false);
+                    const result = this.pool ? this.pool.runTask(task, { signal: abort.signal }) : Promise.resolve().then(() => {
+                        const processor = createWaveletProcessor(task);
+                        processor.step(Infinity); return processor.result();
+                    });
+                    return result.then(value => ({ tile, result: value }));
+                }));
+            Promise.resolve().then(work).then(results => {
+                if (this.request !== request) return;
+                this.request = null;
+                if (request.discard || frames.generation !== generation) { this.redraw(); return; }
+                history.failedBatch = null;
+                for (let i = 0; i < pending.length; i++) {
+                    const { tile, stamp } = pending[i];
+                    if (results[i]?.tile === String(tile.index)) history.tiles.set(tile.index, { tile, stamp, result: results[i].result });
+                }
+                history.revision++;
+                this.redraw();
+            }, error => {
+                if (this.request !== request) return;
+                this.request = null;
+                history.failedBatch = batchKey;
+                this.error = error.message;
+                this.redraw();
+            });
+        }
         update(frames, start, end, clock, settings, zoom, paused,
-            { historical, followFrom, croppedY, windowPoints = end - start } = {}) {
+            { historical, followFrom, croppedY, windowPoints = end - start, presentationSeconds,
+                maxComputePoints = maxWaveletWindowPoints } = {}) {
             const { channel, basis, edgeExtension = 'mirror', removeDc = false, frequencyScale = 'log',
                 frequencyRows = 0, timeColumns = 0, timeStride = 0 } = settings;
+            const computeWindowPoints = settings.computeWindowPoints || (windowPoints > maxComputePoints ? maxComputePoints : 0);
             this.message = channel == null ? '请选择一个输入通道' : '等待有效数值样点';
             if (channel == null || channel >= frames.channelCount || frames.isSignal?.(channel) === false) {
                 this.clear();
@@ -222,7 +397,10 @@
                 this.sourceEvents = events;
             }
             this.setResolution(settings);
-            windowPoints = Math.min(maxWaveletWindowPoints, windowPoints);
+            const presentationPoints = windowPoints;
+            const useSourceDuration = computeWindowPoints && presentationSeconds > 0;
+            windowPoints = Math.min(maxComputePoints, useSourceDuration ? Infinity : presentationPoints,
+                computeWindowPoints || Infinity);
             const liveInput = events && nativeWaveletInput(events, windowPoints, Infinity);
             let input = liveInput && historical ? nativeWaveletInput(events, windowPoints, frames.timestampAt(end - 1)) : liveInput;
             if (events && !input || !events && end <= start) {
@@ -244,6 +422,7 @@
             const liveTime = liveInput ? liveInput.time : frameTime(frames.length - 1);
             const retained = [liveInput ? liveInput.firstTime : frameTime(0), liveTime];
             let selection = selectedTimeRange(zoom, retained, finite(followFrom) ? liveTime - followFrom : 0, liveRate);
+            const presentationSelection = computeWindowPoints ? selection : null;
             if (input && selection) input = nativeWaveletInput(events, windowPoints, Infinity, selection[1]);
             if (input) { start = input.start; end = input.end; }
             if (selection) {
@@ -270,6 +449,8 @@
                 }
             }
             const ordinal = input ? 0 : frames.frameOrdinalAt?.(0) ?? frames.head ?? 0;
+            const displayPoints = useSourceDuration ? Math.max(2, Math.round(presentationSeconds * rate)) : presentationPoints;
+            windowPoints = Math.min(windowPoints, displayPoints);
             const wholeWindow = selection && rate > 0 &&
                 Math.abs((selection[1]-selection[0])*rate-(windowPoints-1)) < 1e-3;
             if (selection) {
@@ -284,21 +465,23 @@
                     // Snap the end to the nearest sample and retain exactly one analysis window.
                     const timeAt = input ? input.timeAt : frameTime;
                     if (end-2 >= from && Math.abs(timeAt(end-2)-selection[1]) < Math.abs(timeAt(end-1)-selection[1])) end--;
-                    end = Math.min(until, Math.max(end, from + windowPoints));
+                    if (!computeWindowPoints) end = Math.min(until, Math.max(end, from + windowPoints));
                     start = Math.max(from, end-windowPoints);
-                } else if (anchor && rate === anchor.rate && anchoredStart >= from && anchoredEnd <= until &&
+                } else if (anchor && !anchor.tiled && (!computeWindowPoints || anchor.windowCount <= windowPoints) &&
+                    rate === anchor.rate && anchoredStart >= from && anchoredEnd <= until &&
                     selection[0] >= anchor.t0 + shift / rate - tolerance &&
                     selection[1] <= anchor.lastTime + shift / rate + tolerance) {
                     start = anchoredStart; end = anchoredEnd;
                 } else {
                     const selectedPoints = Math.ceil((selection[1] - selection[0]) * rate) + 1;
-                    const points = Math.min(maxWaveletWindowPoints, Math.max(windowPoints, selectedPoints + 1));
-                    end = Math.min(until, Math.max(end, from + points));
+                    const points = computeWindowPoints ? windowPoints :
+                        Math.min(maxComputePoints, Math.max(windowPoints, selectedPoints + 1));
+                    if (!computeWindowPoints) end = Math.min(until, Math.max(end, from + points));
                     start = Math.max(from, end - points);
                 }
                 time = input ? input.timeAt(end - 1) : frameTime(end - 1);
-            } else if (end - start > windowPoints) {
-                start = end - windowPoints;
+            } else if (useSourceDuration || end - start > windowPoints) {
+                start = Math.max(0, end - windowPoints);
             }
             if (!(rate > 0) || !finite(rate)) {
                 this.message = '等待来源采样率';
@@ -307,21 +490,48 @@
             this.message = '等待更多有效样点';
             start = Math.max(start, from);
             const count = end - start;
-            this.setResolutionInfo(count, rate);
-            if (count < 16) return;
+            if (count < 16) { this.setResolutionInfo(count, rate); return; }
             const lastTime = finite(time) ? time : (frames.frameOrdinalAt?.(end - 1) ?? end - 1) / rate;
             const t0 = lastTime - (count - 1) / rate;
+            const presentation = computeWindowPoints
+                ? [Math.max(retained[0], lastTime - (displayPoints - 1) / rate), lastTime] : null;
+            if (useSourceDuration && displayPoints > windowPoints && windowPoints >= 16) {
+                if (channel >= frames.rawChannelCount && (frames.rebuilding || frames.backendEdit)) return;
+                const formula = !input && frames.waveletFormulaRange?.(channel);
+                if (formula) until = Math.min(until, formula.ready);
+                const anchor = ordinal + end - 1, viewRange = presentationSelection ?? presentation;
+                const scanFrom = ordinal + from, scanUntil = ordinal + until;
+                const first = Math.max(scanFrom, Math.ceil(anchor + (viewRange[0] - lastTime) * rate - 1e-5));
+                const last = Math.min(scanUntil, Math.floor(anchor + (viewRange[1] - lastTime) * rate + 1e-5) + 1);
+                if (first < last) {
+                    const selected = presentationSelection && [lastTime + (first - anchor) / rate, lastTime + (last - 1 - anchor) / rate];
+                    this.updateTiles(frames, input, settings, { rate, basis, visibleLength: windowPoints, timeColumns,
+                        timeStride, frequencyRows, frequencyScale,
+                        ...(settings.yAuto === false && { frequencyBand: [settings.yMin, settings.yMax] }) },
+                        { liveTime, retained, zoom, followFrom, selection: selected, presentation, presentationSelection: selected,
+                            viewNativeTime: input?.timestampAt(last - 1), viewOrdinal: input ? null : last - 1,
+                            windowOrdinal: ordinal + start, windowCount: windowPoints },
+                        { first, end: last, from: scanFrom, until: scanUntil, anchor, anchorTime: lastTime, displayPoints });
+                    return;
+                }
+            }
+            this.backfilling = false;
             if (selection) selection = wholeWindow ? [t0,lastTime] : selectedTimeRange(selection, [t0, lastTime], 0, rate);
             const first = selection ? clamp(Math.floor((selection[0] - t0) * rate) - 1, 0, count - 1) : 0;
             const last = selection ? clamp(Math.ceil((selection[1] - t0) * rate) + 1, first, count - 1) : count - 1;
             const minimumHop = paused ? 1 : Math.max(1, count / 8192);
             const context = waveletContextSamples(count);
-            const inputStart = Math.max(0, from, start - context), inputEnd = Math.min(until, end + context, input ? Infinity : frames.length);
+            const before = Math.min(context, start - from);
+            const after = Math.min(context, Math.max(0, Math.min(until, input ? Infinity : frames.length) - end));
+            const budget = Math.max(0, (computeWindowPoints || maxComputePoints) - count);
+            const left = Math.min(before, Math.max(Math.ceil(budget / 2), budget - after));
+            const inputStart = start - left, inputEnd = end + Math.min(after, budget - left);
+            const cuts = input ? [] : frameSampleCuts(frames, inputStart, inputEnd);
             const stableHistory = (selection && !finite(followFrom) || historical) && !frames.rebuilding &&
                 finite(frames.generation) && (events || frames.raw || frames.segments);
             const revision = stableHistory ? [frames.generation, frames.revision, frames.storageRevision] : frames.version;
             const magnitudeView = settings.viewMode === 'magnitude';
-            const liveBlocks = pcm && this.pool?.available && !paused && !selection && !historical &&
+            const liveBlocks = pcm && !cuts.length && this.pool?.available && !paused && !selection && !historical &&
                 (magnitudeView || settings.viewMode === 'phase' && (S.pythonWaveletBackend?.available || this.backend?.available)) && basis === 'morlet' &&
                 !frames.rebuilding && channel < frames.rawChannelCount && count >= 65536 && !timeColumns && !timeStride &&
                 frequencyRows <= 128 && {
@@ -336,7 +546,7 @@
             const viewNativeTime = input?.timestampAt(viewIndex);
             const viewOrdinal = input ? null : frames.frameOrdinalAt?.(viewIndex) ?? ordinal + viewIndex;
             const position = { liveTime, retained, zoom, followFrom, selection, viewNativeTime, viewOrdinal,
-                windowOrdinal: ordinal + start, windowCount: count };
+                presentation, presentationSelection, windowOrdinal: ordinal + start, windowCount: count };
             if (!zoom && this.fullSnapshot?.key === key && this.snapshot !== this.fullSnapshot) {
                 this.cancel();
                 this.snapshot = this.fullSnapshot;
@@ -349,8 +559,18 @@
                 return;
             }
             if (this.request || this.errorKey === key) return;
-            const gridOptions = { rate, basis, first, last, visibleLength: count, minimumHop, timeColumns, timeStride, frequencyRows, frequencyScale };
+            const gridOptions = { rate, basis, first, last, visibleLength: count, minimumHop,
+                timeColumns: Math.min(timeColumns, count), timeStride, frequencyRows, frequencyScale,
+                ...(settings.yAuto === false && { frequencyBand: [settings.yMin, settings.yMax] }) };
             const grid = waveletResolutionGrid(gridOptions);
+            this.setResolutionInfo(count, rate, grid);
+            if (!grid.rows && settings.yAuto === false) {
+                this.snapshot = this.fullSnapshot = null;
+                this.message = '自定义纵轴范围超出可分析频带';
+                this.requestedWindow = { ...position, rate, t0, lastTime };
+                this.onResolutionInfo?.(this.resolutionInfo);
+                return;
+            }
             const alternate = S.pythonWaveletBackend;
             if (alternate?.client.state === 'offline') return;
             const selectedBackend = alternate?.available ? alternate : this.backend;
@@ -367,11 +587,18 @@
             this.errorKey = null;
             const needMagnitudes = !!selection && !wholeWindow || !!croppedY || settings.yAuto === false;
             const phaseSummary = settings.viewMode === 'phase' && !needMagnitudes;
-            const makeTask = () => {
+            const makeTask = (useReference = true) => {
                 const task = { kind: 'wavelet', ...gridOptions, edgeExtension, removeDc, visibleStart: start - inputStart,
                     ...(liveBlocks && (backend || magnitudeView && !removeDc) && { liveBlocks }),
                     residentColors: !this.cpuDisplayOnly, needMagnitudes, phaseSummary,
                     previousPhasePeak: phaseSummary ? this.snapshot?.result.peak : undefined };
+                if (useReference && !cuts.length && alternate?.client?.supportsAnalysis?.({ kind: 'wavelet-history' })) {
+                    const first = ordinal + inputStart, end = ordinal + inputEnd;
+                    const captureRead = !input && captureReference(frames, channel, first, end, first, end);
+                    if (captureRead) return { ...task, ...captureRead };
+                    const workspaceRead = workspaceReference(frames, Boolean(input), channel, first, end, first, end);
+                    if (workspaceRead) return { ...task, workspaceRead };
+                }
                 if (backend && !input && frames.values && Number.isSafeInteger(ordinal) && frames.copyChannel) {
                     let cache = this.pcmCache;
                     if (!cache || cache.frames !== frames || cache.storage !== frames.values || cache.channel !== channel)
@@ -381,6 +608,7 @@
                     return { ...task, liveBlocks: { ...liveBlocks, samples }, get values() { return full ??= samples.read(0); } };
                 }
                 const samples = input ? input.read(inputStart, inputEnd) : {
+                    cuts,
                     values: frames.copyChannel?.(channel, inputStart, inputEnd) ??
                         Float64Array.from({ length: inputEnd - inputStart }, (_, i) => frames.getValue(channel, inputStart + i)) };
                 return { ...task, ...samples };
@@ -459,7 +687,7 @@
     function tint(rgb, level) {
         return rgb.map(value => Math.round(17 + level * (value - 17)));
     }
-    function waveletPalette(color, mode) {
+    function waveletPalette(color, mode, linearPhase = false) {
         const rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
         if (mode !== 'phase' && mode !== true) {
             const max = Math.max(...rgb);
@@ -473,9 +701,10 @@
             return Array.from({ length: 64 }, (_, i) => tint(brightest, i / 63));
         }
         const hue = channelHue(rgb);
-        return Array.from({ length: 64 * 8 }, (_, i) => {
+        const levels = linearPhase ? 64 : 8;
+        return Array.from({ length: 64 * levels }, (_, i) => {
             const color = hueColor((hue + (i % 64) / 64 * 6 + 6) % 6);
-            return tint(color, Math.floor(i / 64) / 7);
+            return tint(color, Math.floor(i / 64) / (levels - 1));
         });
     }
     function visibleMagnitude(result, index, phase) {
@@ -484,7 +713,15 @@
             return phase && (!(magnitude >= result.peak * phaseFloor) || !(magnitude > 0)) ? NaN : magnitude;
         }
         const magnitude = result.magnitude[index];
-        return phase && (!(magnitude >= result.peak * phaseFloor) || !finite(result.phase[index])) ? NaN : magnitude;
+        return phase && ((!result.stft && !(magnitude >= result.peak * phaseFloor)) || !finite(result.phase[index])) ? NaN : magnitude;
+    }
+    function signedColorIndex(value, scale) {
+        const min = scale.manual ? scale.min : -scale.max, { max } = scale;
+        if (!(max > min)) return 63;
+        if (min >= 0) return 63 + Math.round(63 * clamp((value - min) / (max - min), 0, 1));
+        if (max <= 0) return 63 - Math.round(63 * clamp((max - value) / (max - min), 0, 1));
+        return value < 0 ? 63 - Math.round(63 * Math.min(1, value / min))
+            : 63 + Math.round(63 * Math.min(1, value / max));
     }
     function cellIndex(result, index, mode, scale) {
         const phase = mode === true || mode === 'phase';
@@ -492,13 +729,12 @@
         if (!finite(magnitude)) return -1;
         if (mode === 'signed') {
             if (!result.sign) return -1;
-            const level = scale.max > 0 ? Math.round(63 * Math.min(1, magnitude / scale.max)) : 0;
-            return 63 + result.sign[index] * level;
+            return signedColorIndex(magnitude * result.sign[index], scale);
         }
         const ratio = scale.max > scale.min ? clamp((magnitude - scale.min) / (scale.max - scale.min), 0, 1) : Number(magnitude > 0);
         if (!phase) return Math.round(63 * ratio);
         const hue = Math.round((result.phase[index] / (2 * Math.PI) + 1) * 64) % 64;
-        const strength = Math.min(7, Math.floor(8 * ratio ** .25));
+        const strength = result.stft ? Math.round(63 * ratio) : Math.min(7, Math.floor(8 * ratio ** .25));
         return strength * 64 + hue;
     }
     function frequencyMidpoint(result, lowerRow) {
@@ -508,7 +744,8 @@
     function frequencyBoundaries(result) {
         const { frequencies } = result;
         const edges = new Float64Array(frequencies.length + 1);
-        edges[0] = frequencies[0]; edges[frequencies.length] = frequencies.at(-1);
+        edges[0] = result.stft && frequencies.length === 1 ? frequencies[0] / 2 : frequencies[0];
+        edges[frequencies.length] = frequencies.at(-1);
         for (let i = 1; i < frequencies.length; i++) edges[i] = frequencyMidpoint(result, i - 1);
         return edges;
     }
@@ -556,15 +793,22 @@
         });
     }
     function hasWaveletCoefficients(result) {
-        return result && (result.minMagnitude === undefined ? result.magnitude.some(finite) : finite(result.minMagnitude));
+        return result && (result.hasSamples || (result.minMagnitude === undefined ? result.magnitude.some(finite) : finite(result.minMagnitude)));
     }
     function heatmapColorScale(plot, snapshot, phase) {
+        const settings = plot.settings;
+        const stft = snapshot.result.stft;
+        if (stft && settings.stftPixelScaleMode === 'manual')
+            return { min: settings.stftPixelMin, max: settings.stftPixelMax, manual: true };
+        if (!stft && settings?.pixelScaleMode === 'manual') return settings.viewMode === 'signed'
+            ? { min: settings.pixelSignedMin, max: settings.pixelSignedMax, manual: true }
+            : { min: settings.pixelMin, max: settings.pixelMax, manual: true };
         const { result } = snapshot, { frequencies, columns } = result;
         const [xMin, xMax, yMin, yMax] = plot.range;
-        if ((!phase || result.resident?.phaseScale) && finite(result.minMagnitude) && xMin <= snapshot.t0 + waveletColumnSample(result, 0) / snapshot.rate + 1e-10 &&
+        if ((!phase || result.stft || result.resident?.phaseScale) && finite(result.minMagnitude) && xMin <= snapshot.t0 + waveletColumnSample(result, 0) / snapshot.rate + 1e-10 &&
             xMax >= snapshot.t0 + waveletColumnSample(result, columns - 1) / snapshot.rate - 1e-10 &&
             yMin <= frequencies[0] && yMax >= frequencies.at(-1))
-            return phase ? result.resident.phaseScale : { min: result.minMagnitude, max: result.peak };
+            return phase && !result.stft ? result.resident.phaseScale : { min: result.minMagnitude, max: result.peak };
         const key = [phase, xMin, xMax, yMin, yMax].join('|');
         if (snapshot.scaleKey === key) return snapshot.visibleScale;
         if (result.resident && !result.resident.magnitudesReady) result.resident.ensureAll();
@@ -721,7 +965,8 @@
     }
     function heatmapCellColors(snapshot, mode, palette, scale) {
         const cached = snapshot.cellColors;
-        if (cached?.mode === mode && cached.palette === palette && cached.min === scale.min && cached.max === scale.max)
+        if (cached?.mode === mode && cached.palette === palette && cached.min === scale.min &&
+            cached.max === scale.max && cached.manual === scale.manual)
             return cached.values;
         const { result } = snapshot, colors = packedPalette(palette);
         const values = new Uint32Array(result.columns * result.frequencies.length);
@@ -729,7 +974,7 @@
             const color = cellIndex(result, i, mode, scale);
             if (color >= 0) values[i] = colors[color];
         }
-        snapshot.cellColors = { mode, palette, min: scale.min, max: scale.max, values };
+        snapshot.cellColors = { mode, palette, min: scale.min, max: scale.max, manual: scale.manual, values };
         return values;
     }
     function paintHeatmap(plot, snapshot, mode, palette, canvas, scale) {
@@ -743,7 +988,7 @@
         if (canvas.height !== height) canvas.height = height;
         let buffer = imageBuffers.get(canvas);
         if (!resized && buffer?.grid === grid && buffer.mode === mode && buffer.palette === palette &&
-            buffer.minimum === scale.min && buffer.maximum === scale.max) return true;
+            buffer.minimum === scale.min && buffer.maximum === scale.max && buffer.manual === scale.manual) return true;
         if (!buffer || buffer.width !== width || buffer.height !== height) {
             const image = ctx.createImageData(width, height);
             if (!image?.data) return false;
@@ -775,13 +1020,13 @@
             y = bottom;
         }
         ctx.putImageData(image, 0, 0);
-        Object.assign(buffer, { grid, mode, palette, minimum: scale.min, maximum: scale.max });
+        Object.assign(buffer, { grid, mode, palette, minimum: scale.min, maximum: scale.max, manual: scale.manual });
         return true;
     }
     function waveletCell(snapshot, time, frequency, requestRow) {
         const { result, t0, rate } = snapshot, { frequencies, columns } = result;
         if (!frequencies.length || time < t0 || time > snapshot.lastTime ||
-            frequency < frequencies[0] || frequency > frequencies.at(-1)) return null;
+            frequency < (result.stft ? snapshot.frequencyRange[0] : frequencies[0]) || frequency > frequencies.at(-1)) return null;
         if (result.positions && snapshot.coverage && (time < snapshot.coverage[0] || time > snapshot.coverage[1])) return null;
         let lo = 0, hi = frequencies.length - 1;
         while (lo < hi) {
@@ -801,7 +1046,7 @@
         resident?.ensureRow(row);
         const magnitude = (result.resident?.cpuMagnitude ?? result.magnitude)[index];
         const phases = result.resident?.cpuPhase ?? result.phase;
-        const phase = phases && magnitude >= result.peak * phaseFloor ? phases[index] : NaN;
+        const phase = phases && (result.stft || magnitude >= result.peak * phaseFloor) ? phases[index] : NaN;
         const signed = result.sign ? magnitude * result.sign[index] : NaN;
         return { magnitude, phase, signed, frequency: frequencies[row], reference: Boolean(result.reference[index]) };
     }
@@ -855,7 +1100,8 @@
         }
     }
 
-    S.WaveletPlot = { WaveletWindow, selectedTimeRange, maxWaveletWindowPoints, waveletPalette, heatmapColorScale, hasWaveletCoefficients,
+    S.WaveletPlot = { WaveletWindow, selectedTimeRange, maxWaveletWindowPoints, waveletPalette, heatmapColorScale, signedColorIndex, hasWaveletCoefficients,
+        nativeWaveletInput, captureReference, workspaceReference,
         heatmapPaths, heatmapReferenceAreas, paintHeatmap, heatmapPixelGrid, heatmapCellColors, packedPalette, waveletCell,
         waveletCsv, waveletCsvInBackend };
     if (typeof module !== 'undefined') module.exports = S.WaveletPlot;

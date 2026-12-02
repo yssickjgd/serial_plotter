@@ -24,6 +24,7 @@ class SerialSourceView {
         this.managerClose = get('serial-manager-close');
         this.managerButton = get('serial-manager-open');
         this.form = get('serial-config-form');
+        this.formControls = get('serial-config-controls');
         this.enginePanel = get('connection-engine-panel');
         this.engineBack = get('connection-engine-back');
         this.title = get('serial-config-title');
@@ -256,7 +257,7 @@ class SerialSourceView {
             this.onSelect(this.selectedSource);
         }
         for (const [key, row] of this.rows) {
-            row.section.hidden = key !== id;
+            row.section.hidden = row.controls.hidden = key !== id;
             if (key === id) row.choice.setAttribute('aria-current', 'true');
             else row.choice.removeAttribute('aria-current');
         }
@@ -532,8 +533,13 @@ class SerialSourceView {
         binding.id = prefix + '-binding'; binding.className = 'hint-text serial-source-binding';
         binding.setAttribute('role', 'status');
         status.id = prefix + '-status'; status.className = 'hint-text serial-source-status';
-        section.append(heading, binding, buttons, status); this.root.append(section); this.root.hidden = false;
-        this.rows.set(id, { source, section, navRow, navError, choice, choiceName, choiceState, name, summary, bind, binding, connect, navConnect, remove, status });
+        const controls = document.createElement('div');
+        controls.className = 'serial-source-controls';
+        controls.append(binding, buttons);
+        this.formControls.append(controls);
+        section.append(heading, status); this.root.append(section); this.root.hidden = false;
+        this.rows.set(id, { source, section, controls, navRow, navError, choice, choiceName, choiceState,
+            name, summary, bind, binding, connect, navConnect, remove, status });
         this.selectSource(this.selectedId ?? id);
         this.refresh(source);
         return connect;
@@ -598,7 +604,8 @@ class SerialSourceView {
         const restoreFocus = row?.navRow.contains(this.root.ownerDocument.activeElement);
         const { tab } = this.enginePosition();
         if (this.enginePage?.sourceId === id) this.closeEnginePage();
-        row?.section.remove(); row?.navRow.remove(); this.rows.delete(id); this.enginePositions.delete(id); this.formDrafts.delete(id);
+        row?.section.remove(); row?.controls.remove(); row?.navRow.remove();
+        this.rows.delete(id); this.enginePositions.delete(id); this.formDrafts.delete(id);
         this.root.hidden = this.rows.size === 0;
         if (this.selectedId === id) {
             this.selectedId = null;

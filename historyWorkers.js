@@ -12,7 +12,7 @@ const waveletExpandedFftScratchBytes = 32 * 1048576;
 const waveletRowArrays = ['frequencies', 'magnitude', 'phase', 'sign', 'reference', 'blockMin', 'blockMax'];
 
 function* waveletRowBatches(grid, lanes, maxRows, inverseStride) {
-    const { rows, frequencyScale, minHz, maxHz, octaves } = grid;
+    const { rows, frequencyAt, maxHz } = grid;
     if (inverseStride < 8 || rows > lanes * maxRows) {
         const batchRows = Math.min(Math.ceil(rows / lanes), maxRows);
         for (let rowStart = 0; rowStart < rows; rowStart += batchRows)
@@ -20,12 +20,8 @@ function* waveletRowBatches(grid, lanes, maxRows, inverseStride) {
         return;
     }
     // With the inverse FFT folded, the wider filters at high frequencies take a larger share of each row's work.
-    const lowest = minHz / maxHz, filterCost = Math.log2(inverseStride);
-    const costs = Float64Array.from({ length: rows }, (_, i) => {
-        const fraction = i / (rows - 1);
-        const frequency = frequencyScale === 'linear' ? lowest + fraction * (1 - lowest) : lowest * 2 ** (fraction * octaves);
-        return 1 + filterCost * frequency;
-    });
+    const filterCost = Math.log2(inverseStride);
+    const costs = Float64Array.from({ length: rows }, (_, i) => 1 + filterCost * frequencyAt(i) / maxHz);
     let rowStart = 0, remainingCost = costs.reduce((total, cost) => total + cost, 0);
     for (let remaining = lanes; remaining > 1; remaining--) {
         const minimum = Math.max(rowStart + 1, rows - (remaining - 1) * maxRows);
@@ -57,6 +53,7 @@ function validateProtocolHistoryTask(task) {
     }
 }
 function createHistoryTaskProcessor(task, dependencies) {
+    if (task?.kind === 'spectrogram') return dependencies.createStftProcessor(task, dependencies.fftInPlace, dependencies.windowCoefficient);
     if (task?.kind === 'monitor-search') return dependencies.createMonitorSearchProcessor(task, dependencies.Protocol);
     if (task?.kind === 'hex-export' || task?.kind === 'csv-export') {
         const csv = task.kind === 'csv-export', lines = [];
@@ -325,6 +322,7 @@ function historyWorkerDependencies() {
     const layout = typeof module !== 'undefined' ? require('./monitorView').MonitorTextLayout
         : globalThis.SerialPlotter.MonitorTextLayout;
     const spectrum = typeof module !== 'undefined' ? require('./spectrum') : globalThis.SerialPlotter;
+    const stft = typeof module !== 'undefined' ? require('./stft') : globalThis.SerialPlotter.Stft;
     const pairs = typeof module !== 'undefined' ? require('./pairSpectrum') : globalThis.SerialPlotter;
     const wavelet = typeof module !== 'undefined' ? require('./wavelet') : globalThis.SerialPlotter;
     const gpu = typeof module !== 'undefined' ? require('./waveletGpu') : globalThis.SerialPlotter.WaveletGpu;
@@ -339,7 +337,7 @@ function historyWorkerDependencies() {
     const { formatDisplayNumber } = typeof module !== 'undefined' ? require('./plotMath') : globalThis.SerialPlotter;
     const workspace = typeof module !== 'undefined' ? require('./workspaceChannels') : globalThis.SerialPlotter;
     const analysis = typeof module !== 'undefined' ? require('./analysisPlot') : globalThis.SerialPlotter;
-    return { ...codec, ...numeric, ...layout, ...spectrum, unwrapPhaseDegrees: phase.unwrapPhaseDegrees,
+    return { ...codec, ...numeric, ...layout, ...spectrum, ...stft, unwrapPhaseDegrees: phase.unwrapPhaseDegrees,
         expandWorkspaceFftSamples: workspace.expandWorkspaceFftSamples, createWorkspaceFftSampleSource: workspace.createWorkspaceFftSampleSource,
         runTrajectoryTask: analysis.runTrajectoryTask, createTrajectoryTaskSource: analysis.createTrajectoryTaskSource,
         runWorkspacePairSpectrum: analysis.runWorkspacePairSpectrum, workspaceFftFrames: workspace.workspaceFftFrames,
@@ -359,7 +357,7 @@ function buildHistoryWorkerSource(dependencies = historyWorkerDependencies(), ff
         `const monitorDisplayUtils = { textTokenDisplay: ${display.textTokenDisplay.toString()} };\n` +
         `const HISTORY_TYPE_LENGTH = ${JSON.stringify(dependencies.TYPE_LENGTH)};\n` +
         `const FFT_WINDOWS = ${JSON.stringify(dependencies.FFT_WINDOWS)};\n` +
-        ['nextPow2', 'fftInPlace', 'windowCoefficient', 'prepareFrequencySeries', 'unwrapPhaseDegrees']
+        ['nextPow2', 'fftInPlace', 'windowCoefficient', 'prepareFrequencySeries', 'unwrapPhaseDegrees', 'resolveStftGrid', 'createStftProcessor']
             .map(name => dependencies[name].toString()).join('\n') + '\n' +
         `const pairSpectrum = ${dependencies.createPairSpectrumSource()};\n` +
         `const createWaveletProcessor = ${dependencies.createWaveletSource()};\n` +
@@ -387,6 +385,7 @@ function buildHistoryWorkerSource(dependencies = historyWorkerDependencies(), ff
         `\nself.onmessage = createHistoryWorkerHandler({
             TextCharacterCounter, MappedTextDecoder, textCells, appendCompactTokens,
             TYPE_LENGTH: HISTORY_TYPE_LENGTH, decodeNumericPayload, prepareFrequencySeries, unwrapPhaseDegrees,
+            createStftProcessor, fftInPlace, windowCoefficient,
             pairSpectrum, createWaveletProcessor, expandWorkspaceFftSamples, runTrajectoryTask,
             Protocol, createMonitorSearchProcessor, scanTimestampRange, formatCsvExportRow, formatHexExportRecord
         }, gpuWavelet, ${JSON.stringify(fftModule)}, (...args) => self.postMessage(...args));\n`;
@@ -409,6 +408,8 @@ function createHistoryWorkerHandler(dependencies, gpuWavelet, fftModule, send) {
             const transfer = ArrayBuffer.isView(result) ? [result.buffer] : [];
             if (data.task.kind === 'fft') transfer.push(result.mags.buffer, result.phases.buffer,
                 result.logMags.buffer, result.unwrappedPhases.buffer);
+            if (data.task.kind === 'spectrogram') for (const column of result.columns)
+                transfer.push(column.magnitude.buffer, column.phase.buffer);
             if (data.task.kind === 'pairSpectrum') {
                 transfer.push(result.phase.buffer, result.coherence.buffer);
                 if (result.gain) transfer.push(result.gain.buffer);
@@ -582,6 +583,9 @@ class HistoryWorkerPool {
     /** Stream checks can report intermediate byte offsets. The result means the full input was checked. */
     runTask(task, { onProgress, signal } = {}) {
         if (this.disposed || signal?.aborted) return Promise.reject(historyAbortError());
+        if (task?.kind === 'spectrogram' && (!(task.values instanceof Float32Array || task.values instanceof Float64Array) ||
+            !Number.isSafeInteger(task.windowPoints) || task.windowPoints < 2 || task.windowPoints > 65536))
+            return Promise.reject(new TypeError('STFT 输入需要有效的采样数组和窗口点数'));
         if (['fft', 'time-scan', 'csv-export', 'wavelet', 'histogram'].includes(task?.kind) && !(task.values instanceof Float64Array) &&
             !(task.kind === 'fft' && (task.workspaceSamples || task.workspaceRead)))
             return Promise.reject(new TypeError(task.kind === 'fft' ? 'FFT values must be a Float64Array' : '历史采样必须是双精度浮点数数组'));
@@ -599,7 +603,7 @@ class HistoryWorkerPool {
         if (task?.kind === 'trajectory' && task.paired && (!Array.isArray(task.paired) ||
             task.paired.some(([, values]) => !(values instanceof Float64Array) || values.length % 5)))
             return Promise.reject(new TypeError('Lissajous 配对输入无效'));
-        if (!['fft', 'pairSpectrum', 'time-scan', 'csv-export', 'hex-export', 'protocol-decode', 'monitor-search', 'wavelet', 'trajectory', 'histogram'].includes(task?.kind) &&
+        if (!['fft', 'pairSpectrum', 'time-scan', 'csv-export', 'hex-export', 'protocol-decode', 'monitor-search', 'wavelet', 'spectrogram', 'trajectory', 'histogram'].includes(task?.kind) &&
             !(task?.bytes instanceof Uint8Array))
             return Promise.reject(new TypeError('History task bytes must be a Uint8Array'));
         if (task.kind === 'hex-assemble' && (!Array.isArray(task.parts) ||
@@ -626,7 +630,7 @@ class HistoryWorkerPool {
         const active = this.workers.reduce((total, slot) => total + Number(Boolean(slot.job)), 0);
         const free = (this.workerLimit ?? this.maxWorkers) - active - this.queue.length;
         if (free < 2) return;
-        const { waveletResolutionGrid, waveletContextSamples, maxWaveletGridBytes, maxWaveletTemporaryFftSize } =
+        const { waveletResolutionGrid, maxWaveletGridBytes, maxWaveletTemporaryFftSize } =
             typeof module !== 'undefined' ? require('./wavelet') : globalThis.SerialPlotter;
         const { visibleLength = task.values.length } = task;
         let grid;
@@ -649,7 +653,7 @@ class HistoryWorkerPool {
         if (denseGrid || largeInverse || longWindow) {
             const { nextPow2 } = typeof module !== 'undefined' ? require('./spectrum') : globalThis.SerialPlotter;
             // Bound one worker's FFT workspace using the longest possible extended run and fold alignment.
-            const padding = Math.min(task.values.length - 1, waveletContextSamples(visibleLength) + 1);
+            const padding = Math.min(task.values.length - 1, grid.supportSamples + 1);
             const fftSize = nextPow2(2 * (task.values.length + 2 * padding + inverseStride - 1));
             const temporaryPlanBytes = grid.positions && inverseStride === 1 && fftSize <= maxWaveletTemporaryFftSize &&
                 columns <= fftSize / 16 ? 20 * fftSize + 128 : 0;
@@ -834,7 +838,8 @@ class HistoryWorkerPool {
                 const cancel = () => {
                     this.queue = this.queue.filter(queued => queued !== job);
                     // A dense transform runs synchronously inside its worker. Release its grid before starting another.
-                    if (task.kind === 'wavelet' && (task.waveletRows || task.frequencyRows || task.timeColumns || task.timeStride)) {
+                    if (task.kind === 'wavelet' && (task.waveletRows || task.frequencyRows || task.frequencyBand ||
+                        task.timeColumns || task.timeStride)) {
                         const index = this.workers.findIndex(worker => worker.job === job);
                         if (index >= 0) {
                             this._closeWorker(this.workers[index]);
@@ -903,10 +908,10 @@ class HistoryWorkerPool {
                 slot.job = job;
                 if (stream) slot.waveletStream = stream;
                 try {
-                    const kind = job.task.kind, samples = ['fft', 'time-scan', 'csv-export', 'wavelet'].includes(kind);
+                    const kind = job.task.kind, samples = ['fft', 'time-scan', 'csv-export', 'wavelet', 'spectrogram'].includes(kind);
                     const protocol = kind === 'protocol-decode', search = kind === 'monitor-search', hex = kind === 'hex-export';
                     const pair = kind === 'pairSpectrum';
-                    const data = samples ? job.task.workspaceSamples ? null : new Float64Array(job.task.values)
+                    const data = samples ? job.task.workspaceSamples ? null : kind === 'spectrogram' ? job.task.values.slice() : new Float64Array(job.task.values)
                         : protocol || search || hex || pair || kind === 'trajectory' ? null : new Uint8Array(job.task.bytes);
                     const task = data ? { ...job.task, [samples ? 'values' : 'bytes']: data } : { ...job.task };
                     const transfer = data ? [data.buffer] : [];

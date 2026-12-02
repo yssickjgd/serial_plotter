@@ -312,3 +312,14 @@ test('legacy names newly reserved by the common catalog keep their channel ident
     assert.equal(saved.global.channelDefinitions[0].expression, 'CH00001+1');
     assert.deepEqual(validateWorkspaceConfig(saved), saved);
 });
+test('import clamps old calculation limits and keeps saved wavelet mode and title', () => {
+    const config = { version: 3, global: {}, widgets: [
+        { id: 'wave', type: 'wave', title: '波形', settings: { computeWindowPoints: 65537 } },
+        { id: 'xy', type: 'xy', title: 'Lissajous 图', settings: { computeWindowPoints: 65537 } },
+        { id: 'cwt', type: 'wavelet', title: '我的图', settings: { computeWindowPoints: 65537, viewMode: 'phase' } }
+    ] };
+    const restored = validateWorkspaceConfig(config).widgets;
+    assert.deepEqual(restored.map(widget => widget.settings.computeWindowPoints), [65536, 65536, 65536]);
+    assert.equal(restored[2].settings.viewMode, 'phase');
+    assert.equal(restored[2].title, '我的图');
+});

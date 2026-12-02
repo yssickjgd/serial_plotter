@@ -218,7 +218,7 @@
                 const engine = this.engine, previous = engine.config, rebuild = this.rebuildHistoryDraft();
                 if (engine.service.captureBackend) {
                     if (engine.service.captureBackend.state !== 'bound')
-                        throw new Error('Python 后端未在线，请恢复绑定后再应用解析规则');
+                        throw new Error('本地后端未在线，请恢复绑定后再应用解析规则');
                     releaseHandoff = engine.service.beginHistoryHandoff();
                     await engine.service.waitForBackendProjections();
                     if (this.disposed || engine.service.disposed || this.engine !== engine) return false;

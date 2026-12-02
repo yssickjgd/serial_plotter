@@ -30,6 +30,24 @@ const state = () => ({
 });
 const viewportApi = () => require('../widgetViewport');
 
+test('live frequency and phase viewports roundtrip against the effective FFT bin count', () => {
+    const { captureWidgetViewport, restoreWidgetViewport } = viewportApi();
+    const source = createPlotter();
+    source.setComputeWindowPoints(32);
+    Object.assign(source.vp.frequency, { displayCount: 5, scrollOffset: 6, autoFollow: false });
+    Object.assign(source.vp.phase, { displayCount: 9, scrollOffset: 2, autoFollow: false });
+
+    const saved = captureWidgetViewport(source);
+    assert.equal(saved.frequency.startFraction, .5);
+    assert.equal(saved.phase.startFraction, .25);
+
+    const restored = createPlotter(256);
+    restored.setComputeWindowPoints(32);
+    assert.equal(restoreWidgetViewport(restored, saved), true);
+    assert.equal(restored.vp.frequency.scrollOffset, 6);
+    assert.equal(restored.vp.phase.scrollOffset, 2);
+});
+
 test('a live time zoom roundtrips its offset in samples and duration in milliseconds', () => {
     const { captureWidgetViewport, restoreWidgetViewport, normalizeWidgetViewport } = viewportApi();
     const first = createPlotter();

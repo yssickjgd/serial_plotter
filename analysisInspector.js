@@ -1,10 +1,11 @@
-/** Display and channel controls for the two scalar analysis widgets. */
+/** Display and channel controls for scalar analysis widgets. */
 (function (root) {
     const S = root.SerialPlotter ??= {};
     const settingsApi = typeof module !== 'undefined' ? require('./analysisSettings').AnalysisSettings : S.AnalysisSettings;
     const bindField = typeof module !== 'undefined' ? require('./autoApply').bindSettingField : S.bindSettingField;
     const ChannelPages = typeof module !== 'undefined' ? require('./channelPages').ChannelPages : S.ChannelPages;
     const { maxAxisSignificantDigits } = typeof module !== 'undefined' ? require('./plotMath') : S;
+    const { resolveComputeWindowPoints } = typeof module !== 'undefined' ? require('./configValidation') : S;
     const { waveletTimeStrides, waveletMaxFrequencyRows } = typeof module !== 'undefined' ? require('./wavelet') : S;
     const panels = new WeakMap();
 
@@ -96,6 +97,11 @@
             return button;
         }
         draw(restoreFocus = true) {
+            const draw = () => this.drawContents(restoreFocus);
+            if (this.options.preserveScroll) this.options.preserveScroll(draw);
+            else draw();
+        }
+        drawContents(restoreFocus) {
             this.version++;
             this.refreshResolution = null;
             this.windowStatus = null;
@@ -112,13 +118,19 @@
             const content = this.widget.type !== 'histogram' ? this.group(this.display, '显示内容') : null;
             if (this.options.setWindowSeconds) {
                 const group = this.group(this.display, '采样窗口');
-                const input = this.field(group, this.widget.type + '-window', '采样窗口时长（s）', 'number',
+                const input = this.field(group, this.widget.type + '-window', '呈现窗口时长（s）', 'number',
                     this.options.windowSeconds, value => this.options.setWindowSeconds(value));
                 const label = input.parentElement.querySelector('label');
                 label.textContent += ' ';
                 label.append(this.element('span', 'scope-badge', '全局共用'));
                 input.min = '0';
                 this.windowStatus = this.element('p', 'hint-text', this.options.windowStatus);
+                if (this.widget.type === 'wavelet') {
+                    this.windowLimit(group, 'computeWindowPoints', '小波窗口采样点数');
+                    this.windowLimit(group, 'stftWindowPoints', 'STFT 窗口采样点数');
+                } else if (this.widget.type === 'xy') {
+                    this.windowLimit(group, 'computeWindowPoints', '计算窗口采样点数');
+                }
                 group.append(this.windowStatus);
             }
             if (this.widget.type === 'xy') this.xy(content);
@@ -150,6 +162,10 @@
             return this.field(parent, this.widget.type + '-' + key, title, type, this.settings[key],
                 value => this.update({ [key]: value }));
         }
+        windowLimit(parent, key, label) {
+            const input = this.property(parent, key, label, 'number');
+            input.min = '0'; input.max = String(S.Limits.maxPlotWindowPoints); input.step = '1';
+        }
         waveformSelect(id) {
             const select = this.document.getElementById(id);
             return {
@@ -163,7 +179,7 @@
         }
         axisStrategy(parent, axis, key, mode, change) {
             const { title, choices } = this.waveformSelect('plot-y-scale-mode');
-            const axisText = text => axis === 'X' ? text.replace('Y 轴', 'X 轴') : text;
+            const axisText = text => text.replace('纵轴', axis);
             this.field(parent, this.widget.type + '-' + key, axisText(title),
                 choices.map(([value, label]) => [value, axisText(label)]), mode, change);
         }
@@ -171,7 +187,7 @@
             const row = this.element('div', 'row');
             parent.append(row);
             const inputs = [['Min', '最小值', min], ['Max', '最大值', max]].map(([edge, label, value]) => {
-                const input = this.field(row, this.widget.type + '-' + key + edge, axis + ' 轴' + label,
+                const input = this.field(row, this.widget.type + '-' + key + edge, axis + label,
                     'number', value, () => change(...inputs.map(readNumericInput)));
                 input.step = this.document.getElementById('plot-y-min').step;
                 return input;
@@ -193,10 +209,6 @@
             const input = this.property(parent, axis + (decimal ? 'DecimalPlaces' : 'SignificantDigits'),
                 decimal ? '小数位数' : '有效数字位数', 'number');
             input.min = '0'; input.max = String(maxAxisSignificantDigits); input.step = '1';
-            const hint = this.element('span', 'hint-text', decimal ? '科学计数法下设置尾数的小数位数。' : '0 为自动。适用于刻度和悬浮值。');
-            hint.id = input.id + '-hint';
-            input.setAttribute('aria-describedby', hint.id);
-            input.parentElement.append(hint);
             this.waveformProperty(parent, axis + 'NumberNotation', 'plot-' + axis + '-number-notation');
         }
         page(parent, key, length, size, change) {
@@ -237,15 +249,15 @@
         }
         xy(display) {
             const trajectory = this.settings.viewMode === 'trajectory';
-            this.property(display, 'viewMode', '显示模式', [['trajectory', 'Lissajous 图'], ['gain', '幅度比频谱图'],
+            this.property(display, 'viewMode', '绘图模式', [['trajectory', 'Lissajous 图'], ['gain', '幅度比频谱图'],
                 ['phase', '相位差频谱图'], ['coherence', '相干度频谱图']]);
             this.waveformProperty(display, 'traceMode', 'plot-trace-mode');
             if (trajectory) {
-                this.property(display, 'equalAspect', 'X、Y 轴使用相同单位长度', 'checkbox');
+                this.property(display, 'equalAspect', '横轴与纵轴使用相同单位长度', 'checkbox');
                 for (const axis of ['x', 'y']) {
                     const group = this.group(this.display, axis === 'x' ? '横轴设置' : '纵轴设置');
                     this.axisPrecision(group, axis);
-                    this.xyAxisRange(group, axis.toUpperCase(), axis);
+                    this.xyAxisRange(group, axis === 'x' ? '横轴' : '纵轴', axis);
                 }
             } else this.xySpectrum();
             const pairs = this.settings.pairs, size = 4;
@@ -273,7 +285,6 @@
             const xAxis = this.group(this.display, '横轴设置');
             this.axisPrecision(xAxis, 'x');
             this.waveformProperty(xAxis, 'freqXScale', 'plot-freq-x-scale');
-            xAxis.append(this.element('p', 'hint-text', '频谱 Hz 按所用数据的采样率换算。对数横轴从 Bin 1 开始。'));
 
             const yAxis = this.group(this.display, '纵轴设置');
             this.axisPrecision(yAxis, 'y');
@@ -292,53 +303,55 @@
                 this.property(yAxis, 'phaseUnwrap', '展开相位', 'checkbox');
                 yAxis.append(this.element('span', 'hint-text', '取消勾选时折叠至 −180°～180°（−π～π rad）。'));
             }
-            this.xyAxisRange(yAxis, 'Y', settingsApi.spectrumYRangeKey(settings));
-            if (settings.viewMode === 'gain' && settings.gainUnit === 'ratio-log') {
-                const hint = this.document.getElementById('plot-log-axis-hint').textContent.replace('原幅值', '幅度比');
-                yAxis.append(this.element('span', 'hint-text', hint));
-            }
+            this.xyAxisRange(yAxis, '纵轴', settingsApi.spectrumYRangeKey(settings));
 
             const fft = this.group(this.display, 'FFT 设置');
-            const setOverlap = fftOverlap => {
-                if (fftOverlap !== this.settings.fftOverlap) this.update({ fftOverlap });
-            };
-            const overlap = this.field(fft, 'xy-fftOverlap', '分段重叠率（%）', 'number', settings.fftOverlap, setOverlap);
-            overlap.min = '0'; overlap.max = String(settingsApi.maxFftOverlap); overlap.step = '1';
-            const slider = this.element('input');
-            slider.type = 'range'; slider.id = 'xy-fftOverlap-slider';
-            slider.min = overlap.min; slider.max = overlap.max; slider.step = overlap.step; slider.value = overlap.value;
-            slider.setAttribute('aria-label', '分段重叠率滑块（%）');
-            const field = overlap.parentElement, row = this.element('div', 'range-number-controls');
-            row.append(slider, overlap); field.append(row);
+            const overlap = this.overlapField(fft, 'fftOverlap');
+            const field = overlap.parentElement.parentElement;
             const overlapHint = this.element('p', 'hint-text',
                 '相邻 FFT 窗口复用的样本比例，两路使用相同的分段位置。重叠率须低于 100%，分段窗口才能向前移动。为控制实时计算开销，本程序上限为 ' + settingsApi.maxFftOverlap + '%。');
             overlapHint.id = 'xy-fftOverlap-hint';
             field.append(overlapHint);
             overlap.setAttribute('aria-describedby', overlapHint.id);
-            slider.setAttribute('aria-describedby', overlapHint.id);
-            slider.addEventListener('input', () => { overlap.value = slider.value; });
-            slider.addEventListener('change', this.checkedAction(field, () => setOverlap(Number(slider.value))));
-            overlap.addEventListener('input', () => {
-                const value = Number(overlap.value);
-                if (overlap.value !== '' && Number.isInteger(value) && value >= 0 && value <= settingsApi.maxFftOverlap)
-                    slider.value = overlap.value;
-            });
+            field.querySelector('#xy-fftOverlap-slider').setAttribute('aria-describedby', overlapHint.id);
             this.waveformProperty(fft, 'fftWindow', 'plot-fft-window');
             this.property(fft, 'fftRemoveDc', '频域去直流', 'checkbox');
-            const size = settingsApi.spectrumSegmentSize(this.options.windowPoints, settings.fftOverlap);
+            const points = resolveComputeWindowPoints(this.options.windowPoints ?? 0, settings.computeWindowPoints);
+            const size = settingsApi.spectrumSegmentSize(points, settings.fftOverlap);
             const segment = this.options.windowPoints ? '每段最多 ' + size + ' 点。' : '';
             fft.append(this.element('p', 'hint-text',
-                '每段长度按窗口采样点数和重叠率自动计算。' + segment + '样本不足时自动缩短，至少需凑齐 2 个完整分段。'));
+                '每段长度按计算窗口采样点数和重叠率自动计算。' + segment + '样本不足时自动缩短，至少需凑齐 2 个完整分段。'));
+        }
+        overlapField(parent, key) {
+            const id = this.widget.type + '-' + key;
+            const apply = value => { if (value !== this.settings[key]) this.update({ [key]: value }); };
+            const overlap = this.field(parent, id, '分段重叠率（%）', 'number', this.settings[key], apply);
+            overlap.min = '0'; overlap.max = String(settingsApi.maxFftOverlap); overlap.step = '1';
+            const slider = this.element('input');
+            slider.type = 'range'; slider.id = id + '-slider';
+            slider.min = overlap.min; slider.max = overlap.max; slider.step = overlap.step; slider.value = overlap.value;
+            slider.setAttribute('aria-label', '分段重叠率滑块（%）');
+            const field = overlap.parentElement, row = this.element('div', 'range-number-controls');
+            row.append(slider, overlap); field.append(row);
+            slider.addEventListener('input', () => { overlap.value = slider.value; });
+            slider.addEventListener('change', this.checkedAction(field, () => apply(Number(slider.value))));
+            overlap.addEventListener('input', () => {
+                const value = readNumericInput(overlap);
+                if (Number.isInteger(value) && value >= 0 && value <= settingsApi.maxFftOverlap) slider.value = overlap.value;
+            });
+            return overlap;
         }
         wavelet(content) {
             const settings = this.settings;
             const basisChoices = settingsApi.waveletBases.map(([key, label]) =>
                 [key, label + (settingsApi.waveletCoefficientMode(key) === 'signed' ? '（实数域）' : '（复数域）')]);
             this.property(content, 'basis', '小波基', basisChoices);
-            const mode = this.property(content, 'viewMode', '图模式', settingsApi.waveletViews);
+            const mode = this.property(content, 'viewMode', '绘图模式', settingsApi.waveletViews);
+            const stft = this.widget.view?.showingStft ?? settingsApi.isStftMode(settings.viewMode);
+            const phase = settingsApi.isPhaseHeatmap(settings.viewMode);
             const coefficientMode = settingsApi.waveletCoefficientMode(settings.basis);
             for (const option of mode.options)
-                option.disabled = option.value !== 'magnitude' && option.value !== coefficientMode;
+                option.disabled = !settingsApi.isStftMode(option.value) && option.value !== 'magnitude' && option.value !== coefficientMode;
             if (coefficientMode === 'signed') {
                 const hint = this.element('p', 'hint-text', '有符号系数图中，正值用通道色，负值用互补色，越亮表示绝对值越大。黑白灰通道用白色表示正值、天蓝色表示负值。');
                 hint.id = mode.id + '-hint';
@@ -346,29 +359,50 @@
                 content.append(hint);
             }
             this.property(content, 'showEdgeHatching', '显示边缘参考斜纹和高频受限提示带', 'checkbox');
-            if (settings.viewMode === 'phase')
+            if (phase)
                 this.property(content, 'phaseUnit', '数值单位', this.waveformSelect('plot-phase-unit').choices);
             const x = this.group(this.display, '横轴设置'), y = this.group(this.display, '纵轴设置');
             this.axisPrecision(x, 'x');
             this.property(x, 'freezeXOnZoom', '缩放冻结横轴', 'checkbox');
-            x.append(this.element('p', 'hint-text', '缩放时间范围后，默认随新样点前移。勾选后会停在选中的时间范围。拖动底部滚动条可查看已保留的历史，右键返回实时窗口。'));
             this.axisPrecision(y, 'y');
             const hzScales = this.waveformSelect('plot-freq-x-scale').choices
                 .filter(([key]) => key.startsWith('hz-')).map(([key, label]) => [key.slice(3), label]);
-            this.property(y, 'frequencyScale', '纵轴刻度', hzScales);
-            this.xyAxisRange(y, 'Y', 'y');
+            this.property(y, stft ? 'stftFrequencyScale' : 'frequencyScale', '纵轴刻度', hzScales);
+            this.xyAxisRange(y, '纵轴', stft ? 'stftY' : 'y');
+            const bandStatus = this.element('p', 'hint-text');
+            bandStatus.hidden = stft;
+            y.append(bandStatus);
+            const pixels = this.group(this.display, '像素轴设置');
+            const pixelStrategy = stft ? 'stftPixelScaleMode' : 'pixelScaleMode';
+            this.property(pixels, pixelStrategy, '像素轴策略',
+                [['auto', '自动缩放像素轴'], ['manual', '自定义像素轴范围']]);
+            if (settings[pixelStrategy] === 'manual') {
+                const key = stft ? 'stftPixel' : settings.viewMode === 'signed' ? 'pixelSigned' : 'pixel';
+                const keys = [key + 'Min', key + 'Max'];
+                this.axisBounds(pixels, '像素轴', stft ? 'stftPixel' : 'pixel', keys.map(name => settings[name]),
+                    (min, max) => this.update({ [keys[0]]: min, [keys[1]]: max }));
+            }
+            if (stft) pixels.append(this.element('p', 'hint-text',
+                (phase ? '色相表示相位。' : '') + '亮度按原始幅值线性映射。'));
+            else if (phase) pixels.append(this.element('p', 'hint-text', '色相表示相位。像素轴按幅度调整亮度。'));
+            const fft = this.group(this.display, 'STFT 设置');
+            this.overlapField(fft, 'stftOverlap');
+            this.waveformProperty(fft, 'stftWindow', 'plot-fft-window');
+            this.property(fft, 'stftRemoveDc', '频域去直流', 'checkbox');
+            if (phase) this.property(fft, 'stftPhaseReference', '相位参考', settingsApi.stftPhaseReferences);
             const group = this.group(this.display, '小波设置');
             this.property(group, 'edgeExtension', '时域延拓策略', settingsApi.waveletEdgeExtensions);
             const removeDc = this.property(group, 'removeDc', '频域去直流', 'checkbox');
-            const dcHint = this.element('p', 'hint-text', '勾选后，先计算当前分析窗口内有效样点的均值，再从参与变换的样值中减去该均值。');
+            const dcHint = this.element('p', 'hint-text',
+                '整窗计算时减去当前窗口的均值。分块时从各块减去同一段样点的参考均值，减少块间接缝。');
             dcHint.id = removeDc.id + '-hint';
             removeDc.setAttribute('aria-describedby', dcHint.id);
             group.append(dcHint);
-            this.waveletResolution(group);
-            const binding = this.group(this.bindings, '小波分析通道');
+            this.waveletResolution(group, bandStatus);
+            const binding = this.group(this.bindings, '小波与谱图通道');
             this.channel(binding, 'wavelet-channel', '输入通道', settings.channel, channel => this.update({ channel }));
         }
-        waveletResolution(group) {
+        waveletResolution(group, bandStatus) {
             let previewInput = null;
             const makeSlider = (key, label, numberLabel, validFrom, describe) => {
                 const minimum = validFrom - 1;
@@ -449,15 +483,24 @@
                 const saved = !previewInput && this.settings.timeColumns > maxColumns ? '，已设 ' + this.settings.timeColumns + ' 列' : '';
                 return mode + '（最多 ' + maxColumns + ' 列' + saved + '）';
             });
-            group.append(this.element('p', 'hint-text', '0 表示自动。时间列数用于整个采样窗口，例如 5000 个样点设为 1200 列，整窗就计算 1200 列。列数等于样点数时逐点计算。'));
-            group.append(this.element('p', 'hint-text', '自动列数使用规则步长，可缩短逆 FFT。手动列数精确按整窗分配样点，即使列数较少也可能更慢。实时观察时可将列数设为 0，并减少频率行数。'));
+            group.append(this.element('p', 'hint-text', '0 表示自动。时间列数最多等于小波窗口采样点数，此时对小波窗口逐点计算。'));
+            group.append(this.element('p', 'hint-text', '自动列数使用规则步长，可缩短逆 FFT。手动列数精确按整窗分配样点，即使列数较少也可能更慢。'));
             this.refreshResolution = () => {
                 // Keep thumb positions mapped to the same settings throughout a drag as new samples arrive.
                 if (previewInput) return;
                 const view = this.widget.view, cwt = view?.wavelet, info = cwt?.resolutionInfo;
+                const band = cwt?.frequencyInfo?.key === cwt?.resolutionKey ? cwt?.frequencyInfo : null;
                 snapshot = cwt?.snapshot?.resolutionKey === cwt?.resolutionKey ? cwt?.snapshot : null;
-                maxColumns = info?.count ?? this.options.windowPoints ?? 5000;
-                maxRows = waveletMaxFrequencyRows(maxColumns);
+                const engine = snapshot?.result.computeEngine;
+                const engineText = engine === 'cuda' ? ' · Python CUDA' : engine === 'cpu' ? ' · Python CPU' :
+                    engine === 'mixed' ? ' · Python CPU／CUDA' : '';
+                const bandText = band?.rows
+                    ? '计算频带 ' + Number(band.low.toPrecision(6)) + '–' + Number(band.high.toPrecision(6)) + ' Hz · ' + band.rows + ' 行' + engineText
+                    : band?.rows === 0 && !this.settings.yAuto ? '自定义范围超出可分析频带' : '等待样点以确定计算频带';
+                if (bandStatus.textContent !== bandText) bandStatus.textContent = bandText;
+                const available = info?.count ?? this.options.windowPoints ?? 5000;
+                maxColumns = Math.max(2, resolveComputeWindowPoints(this.settings.computeWindowPoints || available));
+                maxRows = waveletMaxFrequencyRows(Math.min(available, maxColumns));
                 frequency(maxRows, Math.min(maxRows, this.settings.frequencyRows));
                 const legacyStep = this.settings.timeStride;
                 const legacyColumns = legacyStep ? Math.ceil(maxColumns / Math.min(legacyStep, waveletTimeStrides(maxColumns)[0])) : 0;
@@ -484,10 +527,10 @@
             const yAxis = this.group(this.display, '纵轴设置');
             this.axisPrecision(yAxis, 'y');
             this.property(yAxis, 'scale', '纵轴刻度', [['count', '频数'], ['percent', '百分比（占窗口内全部有限样本）']]);
-            this.axisStrategy(yAxis, 'Y', 'yRange', settings.yRange, yRange => this.update({ yRange }));
+            this.axisStrategy(yAxis, '纵轴', 'yRange', settings.yRange, yRange => this.update({ yRange }));
             if (settings.yRange === 'manual') {
                 const bounds = settingsApi.histogramYBounds(settings, this.options.windowPoints);
-                this.axisBounds(yAxis, 'Y', 'y', bounds, (min, max) => {
+                this.axisBounds(yAxis, '纵轴', 'y', bounds, (min, max) => {
                     this.update(settings.scale === 'percent' ? { yPercentMin: min, yPercentMax: max } :
                         { yCountMin: min, yCountMax: max });
                 });

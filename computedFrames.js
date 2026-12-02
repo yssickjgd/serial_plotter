@@ -113,6 +113,13 @@ class ComputedFrames {
         const backend = this.backend?.();
         return backend?.session && backend.supportsAnalysis({ kind: 'workspace-sync' }) ? backend : null;
     }
+    waveletFormulaRange(channel) {
+        const state = this.backendState;
+        if (channel < this.rawChannelCount || !state || this.backendEdit || state.session !== state.backend.session) return null;
+        const first = this.serial - this.length;
+        return { key: state.key, token: String(state.revision), offset: first - this.raw.frameOrdinalAt(0),
+            ready: Math.max(0, state.visibleNext - first) };
+    }
     getBackendState(backend) {
         if (this.backendState?.session === backend.session) return this.backendState;
         return this.backendState = { key: 'computed-' + ++computedBackendSequence, session: backend.session,
@@ -215,7 +222,7 @@ class ComputedFrames {
         }
     }
     _updateBackendDefinitions(backend, next, options) {
-        if (backend.state !== 'bound') throw new Error('Python 后端未在线，无法修改来源运算通道');
+        if (backend.state !== 'bound') throw new Error('本地后端未在线，无法修改来源运算通道');
         const state = this.getBackendState(backend), through = this.serial;
         const generation = ++this.generation;
         this._cancelYields();

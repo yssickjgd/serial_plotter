@@ -225,6 +225,50 @@ function plotWheelAxis(x, y, { left = 0, top = 0, right, width, height }) {
     return x > right ? 'y' : 'x';
 }
 
+function layoutTimeAxisTicks(first, last, width, measure, { unit = 'seconds', numberFormat, previous } = {}) {
+    const span = last - first;
+    if (!Number.isFinite(span) || span <= 0) return null;
+
+    const seconds = unit !== 'samples';
+    const custom = seconds && numberFormat && customAxisNumberFormat(numberFormat);
+    const format = (value, precision) => seconds
+        ? (custom ? formatAxisValue(value, numberFormat) : Number(value.toFixed(precision))) + ' s' : String(value);
+    const precisionFor = step => Math.max(0, Math.min(15, -Math.floor(Math.log10(step))));
+    const maxPrecision = precisionFor(span / 10);
+    const measureLimit = value => measure(seconds && !custom ? value.toFixed(maxPrecision) + ' s' : format(value, maxPrecision));
+    const labelWidth = Math.max(measureLimit(first), measureLimit(last));
+    const divisions = Math.max(1, Math.min(10, width / (labelWidth + 8)));
+    const required = Math.max(seconds ? 0 : 1, span / divisions);
+    const magnitude = 10 ** Math.floor(Math.log10(required));
+    let step = ([1, 2, 5, 10].find(factor => factor * magnitude >= required) ?? 10) * magnitude;
+
+    // Keep the coarser step through small changes in span or label width.
+    if (previous?.width === width && previous.unit === unit && previous.step > step && required > step * 0.8)
+        step = previous.step;
+
+    const precision = precisionFor(step);
+    const firstTick = Math.ceil(first / step), lastTick = Math.floor(last / step);
+    const ticks = [];
+    let boundary = -Infinity;
+    const visibleTicks = Math.min(10, lastTick - firstTick);
+    for (let i = 0; i <= visibleTicks; i++) {
+        const value = (firstTick + i) * step;
+        const text = format(value, precision), pixels = measure(text);
+        const x = (value - first) / span * width, left = x - pixels / 2;
+        // A tick leaves the axis only at its own edge.
+        if (left < 0 || left + pixels > width || left < boundary || text === ticks.at(-1)?.text) continue;
+        ticks.push({ text, left, x });
+        boundary = left + pixels + 8;
+    }
+    if (!ticks.length) {
+        const middle = (first + last) / 2;
+        const text = format(seconds ? middle : Math.round(middle), Math.max(precision, maxPrecision));
+        const pixels = measure(text);
+        if (pixels <= width) ticks.push({ text, left: (width - pixels) / 2, x: null });
+    }
+    return { ticks, scale: { width, unit, step } };
+}
+
 function layoutAxisTickLabels(ticks, width) {
     const candidates = [];
     for (const { text, x, pixels } of ticks) {
@@ -348,12 +392,14 @@ if (typeof module !== 'undefined') module.exports = {
     adaptiveLogScale, positiveLogBounds, axisFromDomain, axisToDomain, axisFraction, axisValueAtFraction,
     bucketAxisExtrema, bucketExtrema, bucketTraceExtrema, csvField, formatChannelId, zoomRectToBounds,
     formatDisplayNumber, maxAxisSignificantDigits, axisNumberFieldNames, readAxisNumberFormat, normalizeAxisNumberSettings,
-    customAxisNumberFormat, formatAxisValue, formatPlotAxisCoordinate, plotWheelAxis, layoutAxisTickLabels, zoomAxisBounds, plotSelectionFractions
+    customAxisNumberFormat, formatAxisValue, formatPlotAxisCoordinate, plotWheelAxis, layoutAxisTickLabels, layoutTimeAxisTicks,
+    zoomAxisBounds, plotSelectionFractions
 };
 globalThis.SerialPlotter ??= {};
 Object.assign(globalThis.SerialPlotter, {
     adaptiveLogScale, positiveLogBounds, axisFromDomain, axisToDomain, axisFraction, axisValueAtFraction,
     bucketAxisExtrema, bucketExtrema, bucketTraceExtrema, csvField, formatChannelId, zoomRectToBounds,
     formatDisplayNumber, maxAxisSignificantDigits, axisNumberFieldNames, readAxisNumberFormat, normalizeAxisNumberSettings,
-    customAxisNumberFormat, formatAxisValue, formatPlotAxisCoordinate, plotWheelAxis, layoutAxisTickLabels, zoomAxisBounds, plotSelectionFractions
+    customAxisNumberFormat, formatAxisValue, formatPlotAxisCoordinate, plotWheelAxis, layoutAxisTickLabels, layoutTimeAxisTicks,
+    zoomAxisBounds, plotSelectionFractions
 });

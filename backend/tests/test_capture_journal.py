@@ -75,6 +75,32 @@ class CaptureJournalTests(unittest.TestCase):
         self.assertEqual((batch.floor, batch.head, batch.next_after), (2, 3, 3))
         self.assertEqual([event.packet for event in batch.events], [b"b", b"c"])
 
+    def test_diagnostics_count_budget_eviction_separately_from_explicit_clear(self):
+        journal = CaptureJournal(max_bytes=4)
+        journal.append("serial", b"aa", frames=2)
+        journal.append("pcm", b"bbbb", frames=1)
+        journal.append("pcm", b"too long", frames=3)
+        stats = journal.diagnostics()
+        self.assertEqual(stats["retainedBytes"], 0)
+        self.assertEqual(stats["streams"]["serial"]["evictedFrames"], 2)
+        self.assertEqual(stats["streams"]["pcm"]["evictedFrames"], 1)
+        self.assertEqual(stats["streams"]["pcm"]["oversizedFrames"], 3)
+        journal.append("serial", b"x", frames=1)
+        journal.clear()
+        stats = journal.diagnostics()
+        self.assertEqual(stats["streams"]["serial"]["evictedFrames"], 2)
+        self.assertEqual((stats["streams"]["serial"]["floor"], stats["streams"]["serial"]["head"]), (3, 2))
+
+    def test_exact_event_access_does_not_advance_or_restore_evicted_cursors(self):
+        journal = CaptureJournal(max_events=2)
+        self.assertEqual(journal.bounds("serial"), (1, 0))
+        for data in (b"a", b"b", b"c"):
+            journal.append("serial", data)
+        self.assertEqual(journal.bounds("serial"), (2, 3))
+        self.assertIsNone(journal.event_at("serial", 1))
+        self.assertEqual(journal.event_at("serial", 2).packet, b"b")
+        self.assertEqual(journal.bounds("serial"), (2, 3))
+
     def test_oversized_packet_records_gap_without_evicting_other_streams(self):
         journal = CaptureJournal(max_bytes=3)
         journal.append("serial", b"a")

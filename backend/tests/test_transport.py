@@ -63,6 +63,7 @@ class NetworkTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.write(b"second\xff")
         await writer.drain()
         self.assertEqual(await collect_bytes(incoming, 7), b"second\xff")
+        self.assertEqual(source.capture_diagnostics()["receivedBytes"], 13)
         await source.send(b"reply")
         self.assertEqual(await within(reader.readexactly(5)), b"reply")
 

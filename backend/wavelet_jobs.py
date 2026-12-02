@@ -1,18 +1,26 @@
 """Continuous wavelet jobs on the browser worker's sample and frequency grids."""
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+from threading import Lock
 
 import numpy as np
 from scipy import fft
 
+from .wavelet_grid import MINIMUM_CYCLES as _MINIMUM_CYCLES, NO_FREQUENCY_BAND, frequency_grid
+
 
 _MAX_POINTS = 3_600_000  # projectLimits.js
 _MAX_TIME_STRIDE = 1 << ((_MAX_POINTS - 1).bit_length() - 1)
-_MINIMUM_CYCLES = 2.2
 _MAX_GRID_BYTES = 384 * 1024**2
 _CUTOFF = 1e-12
+_FILTER_CACHE_LIMIT = 32 * 1024**2
+_INVERSE_BATCH_LIMIT = 8 * 1024**2
+_FILTER_CACHE = OrderedDict()
+_FILTER_LOCK = Lock()
+_filter_cache_bytes = 0
 _HAAR_PEAK = 1.1655611852072113
 _HAAR_GAIN = math.sin(_HAAR_PEAK)**2 / _HAAR_PEAK
 
@@ -153,6 +161,13 @@ def _response(basis, ratio):
 
 
 def _kernel(basis, profile, size, center):
+    global _filter_cache_bytes
+    key = (basis, size, center)
+    with _FILTER_LOCK:
+        cached = _FILTER_CACHE.get(key)
+        if cached is not None:
+            _FILTER_CACHE.move_to_end(key)
+            return cached
     if profile.edge_ratio is None:
         low = _crossing(basis, _CUTOFF, True, 6, 54)
         high = _crossing(basis, _CUTOFF, False, 6, 54)
@@ -165,7 +180,18 @@ def _kernel(basis, profile, size, center):
     weights = _response(basis, np.arange(first, last + 1) / center)
     if profile.edge_ratio is None:
         weights[weights < _CUTOFF] = 0
-    return first, last, weights
+    result = first, last, weights
+    cost = weights.nbytes + 256
+    if cost <= _FILTER_CACHE_LIMIT:
+        weights.setflags(write=False)
+        with _FILTER_LOCK:
+            if key not in _FILTER_CACHE:
+                while _filter_cache_bytes + cost > _FILTER_CACHE_LIMIT:
+                    _, evicted = _FILTER_CACHE.popitem(last=False)
+                    _filter_cache_bytes -= evicted[2].nbytes + 256
+                _FILTER_CACHE[key] = result
+                _filter_cache_bytes += cost
+    return result
 
 
 def _pow2(value):
@@ -245,11 +271,11 @@ def _prepare_run(values, start, end, first, last, window_radius, fold_hop, first
     return fft.rfft(data), size, offset, left, right
 
 
-def _inverse_row(spectrum, size, fold_hop, first, last, weights, analytic):
-    out_size = size // fold_hop
-    folded = np.zeros(out_size, dtype=np.complex128)
+def _fold_row(folded, spectrum, size, first, last, weights, analytic):
+    out_size = folded.size
+    folded.fill(0)
     if not weights.size:
-        return folded
+        return
     weighted = 2 * spectrum[first:last + 1] * weights
     if last == size // 2:
         weighted[-1] *= .5
@@ -265,11 +291,67 @@ def _inverse_row(spectrum, size, fold_hop, first, last, weights, analytic):
         folded += remainder[:complete * out_size].reshape(complete, out_size).sum(axis=0)
     tail = remainder[complete * out_size:]
     folded[:len(tail)] += tail
-    return fft.ifft(folded) / fold_hop
 
 
-def wavelet_job(task):
-    """Run the browser's CWT worker contract on the Python CPU backend."""
+def _cuda_worthwhile(width, rows, columns):
+    # A long inverse transform with relatively few output columns amortizes both transfers.
+    # Keep the enabled sizes within the interval measured with the V3 replay's audio rate.
+    return 131072 <= width <= 524288 and rows >= 24 and columns <= 4096
+
+
+@lru_cache(maxsize=1)
+def _cupy_runtime():
+    try:
+        import cupy
+
+        return cupy if cupy.cuda.runtime.getDeviceCount() else None
+    except (ImportError, OSError, RuntimeError):
+        return None
+
+
+def _frequency_batches(basis, profile, centers, frequencies, radii, spectrum, size, fold_hop, rate,
+                       start, end, left, right, begin, stop, offset, requested_cuda):
+    width = size // fold_hop
+    rows = len(frequencies)
+    batch_rows = min(rows, 32, max(1, _INVERSE_BATCH_LIMIT // (16 * width)))
+    candidates = np.empty((batch_rows, width), dtype=np.complex128)
+    cupy = _cupy_runtime() if requested_cuda and _cuda_worthwhile(width, rows, stop - begin) else None
+    for base in range(0, rows, batch_rows):
+        selections = []
+        for row in range(base, min(rows, base + batch_rows)):
+            radius = radii[row]
+            lower, upper = np.searchsorted(centers, [start - left + radius, end + right - radius])
+            lower, upper = max(begin, lower), min(stop, upper)
+            if lower >= upper:
+                continue
+            first_bin, last_bin, weights = _kernel(basis, profile, size, frequencies[row] * size / rate)
+            _fold_row(candidates[len(selections)], spectrum, size, first_bin, last_bin, weights, profile.analytic)
+            selections.append((row, radius, lower, upper))
+        if not selections:
+            continue
+        if cupy is not None:
+            first_column = min(lower for _, _, lower, _ in selections)
+            last_column = max(upper for _, _, _, upper in selections)
+            indices = (offset + centers[first_column:last_column] - start) // fold_hop
+            try:
+                inverse = cupy.fft.ifft(cupy.asarray(candidates[:len(selections)]), axis=1)
+                selected = cupy.asnumpy(inverse[:, cupy.asarray(indices)])
+            except (cupy.cuda.runtime.CUDARuntimeError, cupy.cuda.memory.OutOfMemoryError, RuntimeError):
+                cupy = None
+            else:
+                for (row, radius, lower, upper), data in zip(selections, selected):
+                    yield row, radius, lower, data[lower - first_column:upper - first_column] / fold_hop, "cuda"
+                continue
+        inverse = fft.ifft(candidates[:len(selections)], axis=1, overwrite_x=True)
+        for (row, radius, lower, upper), data in zip(selections, inverse):
+            indices = (offset + centers[lower:upper] - start) // fold_hop
+            yield row, radius, lower, data[indices] / fold_hop, "cpu"
+
+
+def wavelet_job(task, *, engine=None):
+    """Run a CWT worker task and optionally report the requested execution path."""
+    if engine not in (None, "cpu", "cuda"):
+        raise ValueError("小波执行方式无效")
     basis = task.get("basis")
     rate = task.get("rate", 0)
     scale = task.get("frequencyScale", "log")
@@ -290,13 +372,10 @@ def wavelet_job(task):
         raise ValueError("小波频率行数无效")
     first, hop, columns, full_columns, positions = _time_grid(task, visible_length)
 
-    minimum_hz = _MINIMUM_CYCLES * profile.support * rate / visible_length if visible_length else math.inf
-    maximum_hz = rate / 2 - rate / visible_length if visible_length else -math.inf
-    full_rows = 0
-    if visible_length >= 16 and maximum_hz > minimum_hz:
-        octaves = math.log2(maximum_hz / minimum_hz)
-        automatic = min(96, max(2, math.ceil(octaves * (7 + math.log2(visible_length) / 2))))
-        full_rows = min(_pow2(visible_length) // 2 + 1, frequency_rows or automatic)
+    frequency_band = task.get("frequencyBand", NO_FREQUENCY_BAND)
+    full_frequencies, effective_band = frequency_grid(
+        visible_length, rate, profile.support, scale, frequency_rows, frequency_band)
+    full_rows = full_frequencies.size
     limits = task.get("waveletRows") or {}
     row_start = _integer(limits.get("rowStart", 0), "频率行起点", 0, full_rows)
     row_end = _integer(limits.get("rowEnd", full_rows), "频率行终点", row_start, full_rows)
@@ -307,15 +386,7 @@ def wavelet_job(task):
     if bytes_needed + (positions.nbytes if positions is not None else 0) > _MAX_GRID_BYTES:
         raise ValueError("小波系数网格超过 384 MiB，请缩小时间范围或降低分辨率")
 
-    frequencies = np.empty(rows, dtype=np.float64)
-    if rows:
-        fraction = np.arange(row_start, row_end) / (full_rows - 1)
-        frequencies[:] = (minimum_hz + fraction * (maximum_hz - minimum_hz)
-                          if scale == "linear" else minimum_hz * np.exp2(fraction * octaves))
-        if row_start == 0:
-            frequencies[0] = minimum_hz
-        if row_end == full_rows:
-            frequencies[-1] = maximum_hz
+    frequencies = full_frequencies[row_start:row_end]
     edge_ratio = profile.edge_ratio or _crossing(basis, .1, False, 4, 30)
     high_band_start = rate / 2 / edge_ratio
     magnitude = np.full((rows, columns), np.nan)
@@ -323,6 +394,7 @@ def wavelet_job(task):
     sign = None if profile.analytic else np.zeros((rows, columns), dtype=np.int8)
     reference = np.zeros((rows, columns), dtype=np.uint8)
     runs = []
+    engines_used = set()
     dc = None
     if rows and task.get("removeDc"):
         dc_reference = mean_delta = 0.
@@ -339,7 +411,7 @@ def wavelet_job(task):
     if rows and columns:
         centers = visible_start + (positions if positions is not None else first + np.arange(columns) * hop)
         fold_hop = int(hop) & -int(hop) if hop % 1 == 0 and full_columns > 1 else 1
-        window_radius = math.ceil(profile.support * rate / minimum_hz)
+        window_radius = math.ceil(profile.support * rate / full_frequencies[0])
         radii = np.ceil(profile.support * rate / frequencies).astype(int)
         for start, end in _finite_runs(values, task.get("cuts", ())):
             begin, stop = map(int, np.searchsorted(centers, [start, end]))
@@ -353,14 +425,10 @@ def wavelet_job(task):
                 values, int(start), int(end), int(run_first), int(run_last), window_radius,
                 fold_hop, visible_start + first, dc, edge,
             )
-            for row, (frequency, radius) in enumerate(zip(frequencies, radii)):
-                lower, upper = np.searchsorted(centers, [start - left + radius, end + right - radius])
-                lower, upper = max(begin, lower), min(stop, upper)
-                if lower >= upper:
-                    continue
-                first_bin, last_bin, weights = _kernel(basis, profile, size, frequency * size / rate)
-                indices = (offset + centers[lower:upper] - start) // fold_hop
-                coeffs = _inverse_row(spectrum, size, fold_hop, first_bin, last_bin, weights, profile.analytic)[indices]
+            for row, radius, lower, coeffs, actual_engine in _frequency_batches(
+                    basis, profile, centers, frequencies, radii, spectrum, size, fold_hop, rate,
+                    start, end, left, right, begin, stop, offset, engine == "cuda"):
+                engines_used.add(actual_engine)
                 modulus = np.abs(coeffs if profile.analytic else coeffs.real)
                 valid = np.isfinite(modulus)
                 selected = np.flatnonzero(valid) + lower
@@ -387,9 +455,11 @@ def wavelet_job(task):
         "first": first, "hop": hop, "columns": columns, "fullColumns": full_columns,
         "positions": positions, "rowStart": row_start, "fullRows": full_rows,
         "frequencies": frequencies, "frequencyScale": scale, "highBandStart": high_band_start,
+        **({"frequencyBand": effective_band} if frequency_band is not NO_FREQUENCY_BAND else {}),
         "runs": runs, "magnitude": magnitude.ravel(),
         "phase": phase.ravel() if phase is not None else None,
         "sign": sign.ravel() if sign is not None else None,
         "reference": reference.ravel(), "peak": peak, "minMagnitude": minimum,
         "blockWidth": block_width, "blockMin": block_min, "blockMax": block_max,
+        **({"computeEngine": "mixed" if len(engines_used) > 1 else next(iter(engines_used), "cpu")} if engine else {}),
     }

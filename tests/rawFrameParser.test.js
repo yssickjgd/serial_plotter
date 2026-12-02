@@ -123,7 +123,7 @@ test('strict Data_Raw preserves physical idle gaps and byte order through recove
     assert.equal(remote.parser.pendingIdleFrame().bytes.length, 2);
     await remote.parser.finishBackendRawRecovery({ arrival: 27 }, request);
     assert.deepEqual(events, [ ['bytes', [1, 2]], ['idle', [1, 2]], ['bytes', [3]], ['bytes', [4]], ['idle', [3, 4]] ]);
-    assert.throws(() => remote.parser.appendData(Uint8Array.of(5)), /Python/);
+    assert.throws(() => remote.parser.appendData(Uint8Array.of(5)), /本地后端断帧/);
 });
 
 test('strict raw replay discards a late recovery result after a reset', async () => {

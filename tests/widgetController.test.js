@@ -621,3 +621,50 @@ test('user wheel zoom and thumb pan persist the viewport while capture alone nev
     f.app.serialAdapter.onDataCallback(new Uint8Array(128)); await f.tick(200);
     assert.equal(f.writes, afterPan);
 });
+test('each widget inspector remembers the scroll positions of its actual tabs', t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const types = ['wave', 'byte', 'pose', 'xy', 'histogram', 'wavelet', 'wave'];
+    const widgets = types.map(type => f.app.widgets.create({ type,
+        ...(type === 'byte' ? { settings: { captureMode: 'engine' } } : {}) }));
+    const channelTabs = { wave: 'tab-waveform-channels', byte: 'tab-monitor-channels', pose: 'tab-pose-channels' };
+    const selectChannels = widget => {
+        const tab = channelTabs[widget.type] ?? 'tab-analysis-channels';
+        f.app.widgets.selectTab(tab);
+        assert.equal(widget.lastTab, tab);
+        return f.get(tab);
+    };
+    const exportTab = f.get('tab-widget-export');
+    widgets.forEach((widget, index) => {
+        f.app.widgets.activate(widget.id);
+        f.app.widgets.selectTab('tab-widget-export');
+        exportTab.scrollTop = 100 + index;
+    });
+    widgets.forEach((widget, index) => {
+        f.app.widgets.activate(widget.id);
+        assert.equal(exportTab.scrollTop, 100 + index);
+        f.app.widgets.selectTab(null);
+        const panel = f.get(widget.lastTab);
+        assert.equal(panel.scrollTop, 0);
+        panel.scrollTop = 10 + index;
+        const channels = selectChannels(widget);
+        assert.equal(channels.scrollTop, 0);
+        channels.scrollTop = 20 + index;
+        f.app.widgets.selectTab('tab-widget-export');
+    });
+    widgets.forEach((widget, index) => {
+        f.app.widgets.activate(widget.id);
+        assert.equal(selectChannels(widget).scrollTop, 20 + index);
+        f.app.widgets.selectTab(null);
+        assert.equal(f.get(widget.lastTab).scrollTop, 10 + index);
+    });
+    f.click('sidebar-close-right');
+    const active = widgets.at(-1);
+    const activePanel = f.get(active.lastTab);
+    activePanel.scrollTop = 0;
+    f.app.widgets.activate(active.id);
+    f.click('workspace-toggle-right');
+    assert.equal(activePanel.scrollTop, 16);
+    f.app.widgets.remove(active.id);
+    const replacement = f.app.widgets.create({ type: 'wave', id: active.id });
+    assert.equal(f.get(replacement.lastTab).scrollTop, 0);
+});

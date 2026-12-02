@@ -3,6 +3,188 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
+function fftFixture({ capacity = 32, window = 6, overlap = 50, workerPool, synchronized = false } = {}) {
+    const ctx = new Proxy({}, { get: (_, key) => key === 'measureText'
+        ? () => ({ width: 20 }) : () => {} });
+    const document = { defaultView: {} };
+    const canvas = { ownerDocument: document, parentElement: {
+        getBoundingClientRect: () => ({ width: 600, height: 320 })
+    }, getContext: () => ctx };
+    const files = ['projectLimits.js', 'frameBuffer.js', 'plotMath.js', 'channelTransform.js',
+        'spectrum.js', 'plotViewport.js', 'plotter.js'];
+    if (synchronized) files.push('reservedNames.js', 'channelRegistry.js', 'channelSymbols.js',
+        'channelOperations.js', 'engineFrames.js');
+    const context = vm.createContext({ performance, requestAnimationFrame() {} });
+    for (const file of files)
+        vm.runInContext(fs.readFileSync(require.resolve(`../${file}`), 'utf8'), context, { filename: file });
+    const { FrameBuffer, Plotter, SynchronizedFrames, prepareFrequencySeries } = context.SerialPlotter;
+    const frames = synchronized ? new SynchronizedFrames(1, capacity) : new FrameBuffer(1, capacity);
+    const plotter = new Plotter(canvas, frames, { viewOnly: true, fftWorkerPool: workerPool });
+    plotter.setChannelCount(1);
+    plotter.setChannelVisible(0, true);
+    plotter.setMaxPoints(capacity);
+    plotter.setPlotWindowPoints(window);
+    plotter.setDisplayOptions({ displayMode: 'frequency', freqXScale: 'linear',
+        fftWindow: 'rectangular', fftOverlap: overlap });
+    let next = 0;
+    const append = count => {
+        for (let i = 0; i < count; i++, next++) {
+            if (synchronized) frames.ingest(next, [[0, next]], { order: next });
+            else frames.append([next], undefined, '', next, next);
+        }
+        plotter.invalidateData();
+    };
+    return { plotter, frames, append, FrameBuffer, prepareFrequencySeries };
+}
+
+test('FFT overlap advances by actual sample count and shares the hop grid with phase', () => {
+    const { plotter, append } = fftFixture({ window: 10 });
+    plotter.setComputeWindowPoints(6);
+    append(6);
+    plotter.draw();
+    const first = plotter._frequencyForChannel(0);
+    assert.equal(first.fftSize, 8);
+    assert.equal(first.mags[0], 2.5);
+    const drawCount = plotter.completedDraws;
+    append(2);
+    plotter.renderLoop();
+    assert.equal(plotter.completedDraws, drawCount);
+    assert.equal(plotter._frequencyForChannel(0), first);
+    append(5);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 8.5,
+        'the newest complete aligned window ends at sample 11 even though sample 12 is retained');
+    plotter.setDisplayOptions({ displayMode: 'phase' });
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 8.5);
+});
+
+test('75% FFT overlap rounds the overlap down with synchronized sample ordinals', () => {
+    const { plotter, append } = fftFixture({ overlap: 75, capacity: 8, synchronized: true });
+    append(6);
+    const first = plotter._frequencyForChannel(0);
+    assert.equal(first.mags[0], 2.5);
+    append(1);
+    assert.equal(plotter._frequencyForChannel(0), first);
+    append(3);
+    const latest = plotter._frequencyForChannel(0);
+    assert.equal(latest.mags[0], 6.5);
+    append(1);
+    assert.equal(plotter._frequencyForChannel(0), latest, 'retention offsets do not change the absolute FFT window');
+});
+
+test('0% overlap uses adjacent fixed windows while disabled FFT follows the latest samples', () => {
+    const { plotter, append } = fftFixture({ overlap: 0 });
+    append(6);
+    const first = plotter._frequencyForChannel(0);
+    append(5);
+    assert.equal(plotter._frequencyForChannel(0), first);
+    append(1);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 8.5);
+    plotter.setDisplayOptions({ fftOverlap: null });
+    append(1);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 9.5);
+});
+
+test('FFT overlap reanchors at the live edge when a due window is evicted in a one-window ring', () => {
+    const { plotter, append } = fftFixture({ capacity: 6 });
+    append(6);
+    const first = plotter._frequencyForChannel(0);
+    append(2);
+    assert.equal(plotter._frequencyForChannel(0), first, 'the next hop has not arrived');
+    append(2);
+    const latest = plotter._frequencyForChannel(0);
+    assert.equal(latest.mags[0], 6.5, 'the aligned window was already evicted');
+    append(2);
+    assert.equal(plotter._frequencyForChannel(0), latest, 'the full window became the new hop reference');
+    append(1);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 9.5);
+});
+
+test('FFT overlap keeps its clock through retention resize and resets on source clear or replacement', () => {
+    const { plotter, frames, append, FrameBuffer } = fftFixture();
+    append(6);
+    const first = plotter._frequencyForChannel(0);
+    frames.resize(64);
+    append(2);
+    assert.equal(plotter._frequencyForChannel(0), first);
+    const replacement = new FrameBuffer(1, 32);
+    for (let i = 0; i < 8; i++) replacement.append([20 + i]);
+    frames.replaceFrom(replacement);
+    plotter.invalidateData();
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 24.5);
+    frames.clear();
+    for (let i = 0; i < 9; i++) frames.append([40 + i]);
+    plotter.invalidateData();
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 45.5);
+    const other = new FrameBuffer(1, 32);
+    for (let i = 0; i < 10; i++) other.append([60 + i]);
+    plotter.setFrames(other);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 66.5);
+});
+
+test('FFT overlap gives jumps and pause their exact window and resumes at the live edge', () => {
+    const { plotter, append } = fftFixture();
+    append(6);
+    plotter._frequencyForChannel(0);
+    append(5);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 5.5);
+    plotter.jumpToFrame(2);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 2.5);
+    plotter.followLatest();
+    plotter.togglePause();
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 7.5);
+    plotter.togglePause();
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 7.5);
+    append(2);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 7.5);
+});
+
+test('a pending FFT coalesces live hops and keeps statistics tied to the completed input', async () => {
+    const requests = [];
+    const workerPool = { requestFft(source, options, readValues) {
+        const values = readValues();
+        return new Promise(resolve => requests.push({ values, resolve }));
+    } };
+    const { plotter, append, prepareFrequencySeries } = fftFixture({ capacity: 10, workerPool });
+    let summary;
+    plotter.onStatsUpdate = value => { summary = value; };
+    const complete = async index => {
+        const { values, resolve } = requests[index];
+        resolve(prepareFrequencySeries(values, false, 'rectangular'));
+        await new Promise(resolveTick => setImmediate(resolveTick));
+    };
+    append(6);
+    plotter.draw();
+    append(8);
+    plotter.draw();
+    assert.equal(requests.length, 1);
+    await complete(0);
+    plotter.draw();
+    assert.equal(requests.length, 2);
+    assert.deepEqual([...requests[1].values], [6, 7, 8, 9, 10, 11]);
+    assert.deepEqual([summary.min, summary.max, summary.mean], [0, 5, 2.5]);
+    assert.equal(plotter._drawState.traces[0].points[0].value, 2.5);
+    await complete(1);
+    plotter.draw();
+    assert.equal(requests.length, 2);
+    assert.deepEqual([summary.min, summary.max, summary.mean], [6, 11, 8.5]);
+});
+
+test('waveform FFT and statistics cap compute windows at 65,536 samples', () => {
+    const { frames, plotter } = fftFixture({ capacity: 70000, window: 70000, overlap: null });
+    frames.appendAudio([Float64Array.from({ length: 70000 }, (_, i) => i)], 0, 1, 1);
+    plotter.invalidateData();
+    assert.equal(plotter._frequencyForChannel(0).fftSize, 65536);
+    plotter.setComputeWindowPoints(69000);
+    assert.equal(plotter._frequencyForChannel(0).fftSize, 65536);
+    let summary;
+    plotter.onStatsUpdate = value => { summary = value; };
+    plotter.setDisplayOptions({ displayMode: 'time' });
+    plotter.draw();
+    assert.equal(plotter._drawState.visibleCnt, 70000);
+    assert.equal(summary.min, 4464);
+    assert.equal(frames.length, 70000);
+});
+
 test('backend waveform statistics follow the refresh interval while the live sample window slides', async () => {
     let time = 0, requests = 0;
     const context = vm.createContext({ SerialPlotter: {}, performance: { now: () => time } });

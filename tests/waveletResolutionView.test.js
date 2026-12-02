@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { FrameBuffer } = require('../frameBuffer');
-const { WaveletWindow, heatmapColorScale } = require('../waveletPlot');
+const { WaveletWindow, heatmapColorScale, waveletCell } = require('../waveletPlot');
 const { createWaveletProcessor } = require('../wavelet');
 
 const source = count => {
@@ -11,6 +11,186 @@ const source = count => {
 };
 const clock = i => ({ time: i / 1000, rate: 1000 });
 const base = { channel: 0, basis: 'morlet' };
+
+test('a fixed Y range limits calculated wavelet rows and zoom only changes the viewport', t => {
+    const { bootArrayApplication } = require('./helpers/widgetAppHarness');
+    const { AnalysisPlot } = require('../analysisPlot');
+    const f = bootArrayApplication(); t.after(() => f.app.dispose());
+    const view = new AnalysisPlot(f.document.createElementNS('http://www.w3.org/2000/svg', 'svg'),
+        'wavelet', source(512), { ...base, frequencyRows: 4, yAuto: false, yMin: 60, yMax: 220 }, 256, clock);
+    t.after(() => view.dispose());
+    view.setPaused(true);
+    view.renderNow();
+    const { result } = view.wavelet.snapshot;
+    assert.equal(result.frequencies[0], 60);
+    assert.equal(result.frequencies.at(-1), 220);
+    view.zoom = { y: [100, 185] };
+    view.renderNow();
+    assert.equal(view.wavelet.snapshot.result, result);
+    view.setSettings({ ...view.settings, yMin: 600, yMax: 850 });
+    view.renderNow();
+    assert.equal(view.waveletDrawSnapshot, null);
+    assert.match(view.wavelet.message, /超出可分析频带/);
+});
+
+test('wavelet calculation and time resolution stay bounded within a longer presentation and historical selection', t => {
+    const { bootArrayApplication } = require('./helpers/widgetAppHarness');
+    const { AnalysisPlot } = require('../analysisPlot');
+    const f = bootArrayApplication(); t.after(() => f.app.dispose());
+    const frames = source(512);
+    const svg = f.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const settings = { ...base, computeWindowPoints: 96, timeColumns: 128, frequencyRows: 4 };
+    const view = new AnalysisPlot(svg, 'wavelet', frames, settings, 256, clock);
+    t.after(() => view.dispose());
+    view.setPaused(true);
+    view.renderNow();
+    assert.equal(view.wavelet.snapshot.windowCount, 96);
+    assert.equal(view.wavelet.snapshot.result.fullColumns, 96);
+    assert.ok(Math.abs(view.range[0] - .256) < 1e-12);
+    assert.ok(Math.abs(view.wavelet.snapshot.t0 - .416) < 1e-12);
+    view.zoom = { x: [.12, .3] };
+    view.renderNow();
+    assert.equal(view.wavelet.snapshot.windowCount, 96);
+    assert.ok(Math.abs(view.range[0] - .12) < 1e-12);
+    assert.ok(Math.abs(view.range[1] - .3) < 1e-12);
+    assert.ok(view.exportSvg().includes('svg'));
+    view.zoom = { x: [.25, .28] };
+    view.setSettings({ ...view.settings, computeWindowPoints: 64 });
+    view.renderNow();
+    assert.equal(view.wavelet.snapshot.windowCount, 64);
+    assert.equal(view.wavelet.snapshot.result.fullColumns, 64);
+});
+
+test('1024-point transforms backfill a five-second PCM view and reuse already-computed columns', async t => {
+    const rate = 48000, count = rate * 5;
+    const frames = new FrameBuffer(1, count + 12000);
+    const pcmClock = index => ({ time: index / rate, rate, pcm: true });
+    const sample = i => Math.sin(2 * Math.PI * 1024 * i / rate);
+    for (let i = 0; i < count; i++) frames.append([sample(i)], undefined, '', i + 1, i * 1000 / rate);
+    frames.rawSignalCount = 1;
+    frames.waveletCaptureReads = [{ stream: 'mic', epoch: 1, kind: 'pcm', offset: 0, first: 0, end: count }];
+    let requests = 0, computed = 0;
+    const backend = { state: 'bound', session: 'bound', supportsAnalysis: task => task.kind === 'wavelet-history',
+        runAnalysis: async ({ kind, blocks }) => {
+            assert.equal(kind, 'wavelet-history');
+            requests++;
+            return blocks.map(({ tile, task, pcmRead }) => {
+                assert.ok(pcmRead, 'backend receives a capture range instead of copied samples');
+                assert.equal(task.values, undefined);
+                assert.equal(pcmRead.end - pcmRead.first, 1024);
+                computed++;
+                const values = Float64Array.from({ length: 1024 }, (_, i) => {
+                    const ordinal = pcmRead.first + i;
+                    return ordinal >= pcmRead.clipFirst && ordinal < pcmRead.clipEnd ? sample(ordinal) : NaN;
+                });
+                const processor = createWaveletProcessor({ ...task, values });
+                processor.step(Infinity);
+                return { tile, result: processor.result() };
+            });
+        } };
+    const view = new WaveletWindow({ backend, runTask() { assert.fail('bound history should run via the backend'); } }, () => {});
+    t.after(() => view.clear());
+    const run = () => view.update(frames, 0, frames.length, pcmClock, { ...base, computeWindowPoints: 1024,
+        yAuto: false, yMin: 500, yMax: 2000, frequencyRows: 4, timeColumns: 48 }, null, false,
+    { windowPoints: count, presentationSeconds: 5 });
+    const fill = async () => {
+        for (let i = 0; i < 20; i++) {
+            run();
+            if (!view.request) return;
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(view.error, '');
+        }
+        assert.fail('wavelet history still backfilling');
+    };
+    await fill();
+    assert.ok(requests > 1);
+    assert.ok(view.snapshot.coverage[1] - view.snapshot.coverage[0] > 4.999);
+    for (const time of [.15, 1, 2.5, 4.9]) assert.ok(Number.isFinite(waveletCell(view.snapshot, time, 1024)?.magnitude));
+    const before = computed;
+    for (let i = count; i < count + 5000; i++) frames.append([sample(i)], undefined, '', i + 1, i * 1000 / rate);
+    frames.waveletCaptureReads[0].end = count + 5000;
+    await fill();
+    assert.ok(computed - before <= 3);
+    assert.ok(view.snapshot.lastTime > 5.1);
+});
+
+test('history rereads an evicted capture range without shifting the retained samples', async t => {
+    const frames = new FrameBuffer(1, 40);
+    const append = i => frames.append([i], undefined, '', i + 1, i);
+    for (let i = 0; i < 40; i++) append(i);
+    frames.waveletCaptureReads = [{ stream: 'mic', epoch: 1, kind: 'pcm', offset: 0, first: 0, end: 40 }];
+    let reject, fallback;
+    const backend = { state: 'bound', session: 'bound', supportsAnalysis: () => true,
+        runAnalysis: ({ blocks }) => {
+            if (!reject) return new Promise((_, fail) => { reject = fail; });
+            fallback = blocks;
+            return [];
+        } };
+    const view = new WaveletWindow({ backend }, () => {});
+    t.after(() => view.clear());
+    view.updateTiles(frames, null, { ...base, yAuto: true },
+        { ...base, rate: 1000, visibleLength: 16, frequencyRows: 3, timeStride: 2 }, {},
+        { first: 0, end: 16, from: 0, until: 40, anchor: 0, anchorTime: 0, displayPoints: 40 });
+    await Promise.resolve();
+    assert.ok(reject);
+    for (let i = 40; i < 45; i++) append(i);
+    reject(Object.assign(new Error('evicted'), { code: 'wavelet-input-stale' }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(fallback?.length);
+    for (const block of fallback) {
+        const tile = view.tileHistory.tiles.get(Number(block.tile));
+        assert.equal(tile, undefined, 'no result was returned by the fake backend');
+        assert.equal(block.task.values.length, 16);
+        const actual = block.task.values.filter(Number.isFinite);
+        assert.ok(actual.every(sample => sample >= 5));
+        if (actual[0] === 5) {
+            const offset = block.task.values.findIndex(Number.isFinite);
+            assert.ok(offset > 0, 'padding stays before the oldest retained sample');
+        }
+    }
+});
+
+test('a paused wavelet history batch retries on backend reconnection', async t => {
+    const frames = source(300);
+    let attempts = 0;
+    const backend = { state: 'bound', session: 'owner', supportsAnalysis: () => true,
+        async runAnalysis({ blocks }) {
+            if (++attempts === 1) throw new Error('disconnected while computing');
+            return blocks.map(({ tile, task }) => {
+                const processor = createWaveletProcessor(task);
+                processor.step(Infinity);
+                return { tile, result: processor.result() };
+            });
+        } };
+    const view = new WaveletWindow({ backend }, () => {});
+    t.after(() => view.clear());
+    const grid = { ...base, rate: 1000, visibleLength: 64, frequencyRows: 3, timeStride: 8 };
+    const window = { first: 100, end: 225, from: 0, until: 300, anchor: 0, anchorTime: 0, displayPoints: 125 };
+    const draw = () => view.updateTiles(frames, null, base, grid, {}, window);
+    draw();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(view.error, /disconnected/);
+    view.cancel();
+    draw();
+    await new Promise(resolve => setImmediate(resolve));
+    draw();
+    assert.equal(attempts, 2);
+    assert.equal(view.error, '');
+    assert.ok(view.snapshot.result.magnitude.some(Number.isFinite));
+});
+
+test('unbound wavelet history draws subcell zooms from the fixed sample grid', async t => {
+    const frames = source(1200), view = new WaveletWindow(null, () => {});
+    t.after(() => view.clear());
+    const grid = { ...base, rate: 1000, visibleLength: 64, frequencyRows: 3, timeStride: 16 };
+    const position = { zoom: true, selection: [.103, .107] };
+    const span = { first: 103, end: 108, from: 0, until: 1200, anchor: 0, anchorTime: 0, displayPoints: 1000 };
+    view.updateTiles(frames, null, base, grid, position, span);
+    await new Promise(resolve => setImmediate(resolve));
+    view.updateTiles(frames, null, base, grid, position, span);
+    assert.equal(view.snapshot.result.columns, 2);
+    assert.ok(Number.isFinite(waveletCell(view.snapshot, .104, view.snapshot.result.frequencies[1])?.magnitude));
+});
 
 test('wavelet views share pending coefficients only for identical source windows and cancel independently', async t => {
     const queued = [], pool = { runTask(task, { signal }) {
@@ -116,7 +296,7 @@ test('resetting the wavelet widget restores the full grid and publishes its auto
     const { bootArrayApplication } = require('./helpers/widgetAppHarness');
     const f = bootArrayApplication(); t.after(() => f.app.dispose());
     const { source, view } = f.app.widgets.create({ type: 'wavelet', settings: {
-        freezeXOnZoom: true, frequencyRows: 3
+        viewMode: 'magnitude', freezeXOnZoom: true, frequencyRows: 3
     } });
     view.wavelet.pool = null;
     view.setPaused(true);
@@ -139,7 +319,7 @@ test('resetting the wavelet widget restores the full grid and publishes its auto
     view.wavelet.pool = { runTask() { return new Promise(() => {}); } };
     view.followLatest();
     assert.equal(view.wavelet.displaySnapshot(null), null, 'CSV cannot access the previous window after returning to live data');
-    assert.throws(() => view.exportSvg(), /分辨率/);
+    assert.throws(() => view.exportSvg(), /没有可导出/);
     view.renderNow();
     assert.equal(view.waveletDrawSnapshot, null, 'pending current data cannot display the old transform as the latest');
     view.wavelet.cancel(); view.wavelet.pool = null; view.renderNow();
@@ -247,8 +427,9 @@ test('a grid over budget keeps navigable time bounds and can compute a narrow se
 test('changing slider settings on a zoomed plot preserves the viewport and exports only the new result', async t => {
     const { bootArrayApplication } = require('./helpers/widgetAppHarness');
     const f = bootArrayApplication(); t.after(() => f.app.dispose());
-    const widget = f.app.widgets.create({ type: 'wavelet', settings: { freezeXOnZoom: true } });
+    const widget = f.app.widgets.create({ type: 'wavelet', settings: { viewMode: 'magnitude', freezeXOnZoom: true } });
     const { view, source } = widget;
+    f.click('btn-pause');
     source.sampleRate.rate = 1000;
     for (let i = 0; i < 256; i++) source.frames.append([Math.cos(i / 10)], undefined, '', i + 1, i);
     const settle = async () => { for (let i = 0; i < 3; i++) await f.tick(); };
@@ -258,7 +439,7 @@ test('changing slider settings on a zoomed plot preserves the viewport and expor
     const previous = [...view.range];
     view.setSettings({ ...view.settings, timeColumns: 72, frequencyRows: 42 });
     view.renderNow();
-    assert.throws(() => view.exportSvg(), /分辨率/);
+    assert.throws(() => view.exportSvg(), /没有可导出/);
     await settle();
     assert.deepEqual([...view.range], previous);
     assert.equal(view.waveletDrawSnapshot.result.fullColumns, 72);
@@ -271,7 +452,8 @@ test('changing slider settings on a zoomed plot preserves the viewport and expor
 test('wavelet zoom paints the cached coefficients without submitting analysis from the animation frame', async t => {
     const { bootArrayApplication } = require('./helpers/widgetAppHarness');
     const f = bootArrayApplication(); t.after(() => f.app.dispose());
-    const { view, source } = f.app.widgets.create({ type: 'wavelet', settings: { freezeXOnZoom: true } });
+    const { view, source } = f.app.widgets.create({ type: 'wavelet', settings: { viewMode: 'magnitude', freezeXOnZoom: true } });
+    f.click('btn-pause');
     source.sampleRate.rate = 1000;
     for (let i = 0; i < 256; i++) source.frames.append([Math.sin(i / 10)], undefined, '', i + 1, i);
     view.renderNow();
@@ -301,10 +483,10 @@ test('wavelet zoom paints the cached coefficients without submitting analysis fr
 test('editing the wavelet extension invalidates pending work and labels the resulting reference regions', async t => {
     const { bootArrayApplication } = require('./helpers/widgetAppHarness');
     const f = bootArrayApplication(); t.after(() => f.app.dispose());
-    const { view, source } = f.app.widgets.create({ type: 'wavelet', settings: { frequencyRows: 3 } });
+    const { view, source } = f.app.widgets.create({ type: 'wavelet', settings: { viewMode: 'magnitude', frequencyRows: 3 } });
     source.sampleRate.rate = 1000;
     for (let i = 0; i < 256; i++) source.frames.append([Math.sin(i / 10)], undefined, '', i + 1, i);
-    view.setPaused(true);
+    f.click('btn-pause');
     const tasks = [];
     view.wavelet.pool = { runTask(task) {
         return new Promise(resolve => tasks.push({ task, resolve }));
@@ -335,9 +517,10 @@ test('switching the wavelet frequency axis recalculates retained samples and exp
     const { waveletCsv } = require('../waveletPlot');
     const f = bootArrayApplication(); t.after(() => f.app.dispose());
     const widget = f.app.widgets.create({ type: 'wavelet', settings: {
-        channel: 0, basis: 'mexicanHat', frequencyRows: 3, timeColumns: 1, frequencyScale: 'log'
+        channel: 0, viewMode: 'magnitude', basis: 'mexicanHat', frequencyRows: 3, timeColumns: 1, frequencyScale: 'log'
     } });
     const { view, source } = widget;
+    f.click('btn-pause');
     source.sampleRate.rate = 1000;
     for (let i = 0; i < 256; i++) source.frames.append([Math.cos(i / 10)], undefined, '', i + 1, i);
     const settle = async () => { view.renderNow(); for (let i = 0; i < 3; i++) await f.tick(); };
@@ -347,7 +530,7 @@ test('switching the wavelet frequency axis recalculates retained samples and exp
     assert.ok(Math.abs(middle - Math.sqrt(low * high)) < 1e-10);
     for (const scale of ['linear', 'log']) {
         view.setSettings({ ...view.settings, frequencyScale: scale });
-        assert.throws(() => view.exportSvg(), /分辨率/);
+        assert.throws(() => view.exportSvg(), /没有可导出/);
         assert.equal(view.wavelet.displaySnapshot(null, true), null);
         await settle();
         const snapshot = view.waveletDrawSnapshot;

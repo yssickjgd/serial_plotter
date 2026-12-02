@@ -10,6 +10,21 @@ const { bootArrayApplication } = require('./helpers/widgetAppHarness');
 
 const histogram = input => new HistogramWindow(AnalysisSettings.normalize('histogram', input));
 
+test('an explicit calculation window caps a paired spectrum while the XY trajectory shows the whole presentation window', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const frames = framesWith(Array.from({ length: 128 }, (_, i) => [Math.sin(i), Math.cos(i)]));
+    const settings = { viewMode: 'phase', computeWindowPoints: 32 };
+    const view = new AnalysisPlot(svg, 'xy', frames, settings, 128, () => ({ rate: 1000 }));
+    t.after(() => view.dispose());
+    view.renderNow(true);
+    assert.equal(view.spectra[0].samples, 32);
+    assert.equal(view.fftSize, 16);
+    view.setSettings({ ...settings, viewMode: 'trajectory' });
+    view.renderNow(true);
+    assert.equal(view.traces[0].samples.length, 128);
+});
+
 test('only the pointer that started an SVG box zoom can finish it, and pointer cancellation discards it', t => {
     const env = bootArrayApplication(); t.after(() => env.app.dispose());
     const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -628,17 +643,89 @@ function workspace(channelDefinitions = []) {
 function event(time, order, values, extra = {}) {
     return { time, values, origin: { sourceId: 'primary', epoch: 1, order, byteOffset: order, ...extra } };
 }
-test('same-source XY pairs native packet identities and leaves missing slots as gaps', () => {
+test('same-source XY pairs native packet identities and keeps explicit discontinuities', () => {
     const ws = workspace();
     ws.ingest([event(0, 1, [[0, -1], [1, 0]]), event(0, 2, [[0, -1], [1, 2]]),
         event(1, 3, [[0, 1], [1, 3]]), event(3, 5, [[0, -1], [1, 1]], { missingBefore: 1, period: 1 }),
         event(4, 6, [[0, 0], [1, 0]], { breakBefore: true })]);
     const rows = points(ws.numericSource.frames, { x: 0, y: 1 });
     assert.deepEqual(rows, [[-1, 0, 0, true, false], [-1, 2, 0, false, false], [1, 3, 1, false, false],
-        [-1, 1, 3, true, false], [0, 0, 4, true, false]]);
+        [-1, 1, 3, false, false], [0, 0, 4, true, false]]);
     const nativeHist = histogram({ values: [-1, 0, 1] });
     nativeHist.update(ws.numericSource.frames, 0, 5, { first: 0, last: 4 });
     assert.deepEqual([...nativeHist.counts], [3, 1, 1]);
+});
+
+function resynchronizedWorkspaceFrames(t) {
+    const { CaptureHistory } = require('../captureHistory');
+    const ws = new WorkspaceChannelCapture({
+        mappings: [0, 1].map(index => ({ sourceId: 'primary', channelId: 'raw:' + index, number: index + 1,
+            name: 'CH' + index, color: '#123abc' })),
+        timebases: { primary: { mode: 'fixed', sampleRate: 1000, resyncBatches: 1, resyncConfirmationMs: 0 } }
+    }, 64);
+    t.after(() => ws.dispose());
+    const frames = new FrameBuffer(2, 64);
+    for (let i = 0; i < 32; i++) frames.append([i, -i], Uint8Array.of(i), '', i + 1,
+        100 + i + (i >= 16 ? 10 : 0), { byteOffset: i, endByte: i + 1 });
+    ws.collect([{ settings: { id: 'primary' }, capture: { epoch: 1, history: new CaptureHistory(),
+        dataEngine: { mode: 'Data_Array', arraySource: { frames, generation: 1 }, globals: {} } } }], 200);
+    const synchronized = ws.numericSource.frames;
+    assert.equal(synchronized.events.get(0).at(16).origin.missingBefore, 10);
+    return synchronized;
+}
+
+test('same-packet XY draws consecutive source samples across a receive-time resync', t => {
+    const frames = resynchronizedWorkspaceFrames(t);
+    const trace = trajectory(frames, { x: 0, y: 1 }, 0, frames.length, {}, 128, null, 1, 20);
+    assert.deepEqual(trace.points.map(({ x, y, segment }) => [x, y, segment]),
+        Array.from({ length: 20 }, (_, i) => [i + 12, -(i + 12), 1]));
+});
+
+test('same-packet spectra apply presentation and calculation limits to source samples', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const frames = resynchronizedWorkspaceFrames(t);
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const settings = { viewMode: 'phase', computeWindowPoints: 24 };
+    const view = new AnalysisPlot(svg, 'xy', frames, settings, 20);
+    t.after(() => view.dispose());
+    view.renderNow(true);
+    assert.equal(view.spectra[0].samples, 20);
+    view.setSettings({ ...settings, computeWindowPoints: 12 });
+    view.renderNow(true);
+    assert.equal(view.spectra[0].samples, 12);
+});
+
+test('direct PCM trajectory retains matching sample pairs across an explicit discontinuity', () => {
+    const frames = new FrameBuffer(2, 5);
+    frames.appendAudio([Float32Array.of(1, 2, 3), Float32Array.of(11, 12, 13)], 100, 1, 1);
+    frames.stftCuts = [3];
+    frames.appendAudio([Float32Array.of(4, 5, 6), Float32Array.of(14, 15, 16)], 200, 1, 4);
+    const trace = trajectory(frames, { x: 0, y: 1 }, 0, frames.length, {}, 128);
+    assert.deepEqual(trace.points.map(({ x, y, segment }) => [x, y, segment]),
+        [[2, 12, 1], [3, 13, 1], [4, 14, 2], [5, 15, 2], [6, 16, 2]]);
+});
+
+test('same-source paired spectra split at explicit PCM ordinal gaps', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const frames = framesWith(Array.from({ length: 32 }, (_, i) => [Math.sin(i), Math.cos(i)]));
+    frames.stftCuts = [15];
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const view = new AnalysisPlot(svg, 'xy', frames, { viewMode: 'phase', fftOverlap: 0 }, 32, () => ({ rate: 1000 }));
+    t.after(() => view.dispose());
+    view.renderNow(true);
+    assert.equal(view.spectra[0].samples, 32);
+    assert.equal(view.spectra[0].fftSize, 8);
+    assert.equal(view.spectra[0].blocks, 3);
+});
+
+test('native wavelet input keeps the selected sample window continuous across a receive-time resync', t => {
+    const frames = resynchronizedWorkspaceFrames(t);
+    const { nativeWaveletInput } = require('../waveletPlot');
+    const input = nativeWaveletInput(frames.events.get(0), 20, Infinity);
+    const { values, cuts } = input.read(input.start, input.end);
+    assert.deepEqual([...values], Array.from({ length: 20 }, (_, i) => i + 12));
+    assert.deepEqual(cuts, []);
+    assert.equal(input.time, .031);
 });
 
 test('same-source spectra use packet samples and their rate even on the global channel table', t => {

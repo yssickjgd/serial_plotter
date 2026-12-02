@@ -182,7 +182,7 @@ test('XY overlap slider previews whole percentages and stays in sync with typed 
 test('wavelet inspector offers each family and switches coefficient views by basis', t => {
     const f = inspector(t, 'wavelet', { basis: 'morlet', viewMode: 'phase' });
     assert.deepEqual(Array.from(f.get('wavelet-viewMode').options, option => option.value),
-        ['magnitude', 'signed', 'phase']);
+        ['spectrogram', 'phaseSpectrogram', 'magnitude', 'signed', 'phase']);
     const modes = () => Array.from(f.get('wavelet-viewMode').options)
         .filter(option => !option.disabled).map(option => option.value);
     const basisSelect = f.get('wavelet-basis');
@@ -195,10 +195,10 @@ test('wavelet inspector offers each family and switches coefficient views by bas
     assert.deepEqual(options.filter(option => option.textContent.endsWith('（实数域）')).map(option => option.value),
         ['haar', 'gaus1', 'mexicanHat', 'db4', 'sym4', 'coif2', 'meyer']);
     assert.equal(f.get('wavelet-basis-hint'), null);
-    assert.deepEqual(modes(), ['magnitude', 'phase']);
+    assert.deepEqual(modes(), ['spectrogram', 'phaseSpectrogram', 'magnitude', 'phase']);
     f.change('wavelet-basis', 'haar');
     assert.equal(f.widget.settings.viewMode, 'magnitude');
-    assert.deepEqual(modes(), ['magnitude', 'signed']);
+    assert.deepEqual(modes(), ['spectrogram', 'phaseSpectrogram', 'magnitude', 'signed']);
     f.change('wavelet-viewMode', 'signed');
     f.change('wavelet-basis', 'db4');
     assert.equal(f.widget.settings.viewMode, 'signed');
@@ -206,7 +206,7 @@ test('wavelet inspector offers each family and switches coefficient views by bas
     assert.equal(f.get('wavelet-phaseUnit'), null);
     f.change('wavelet-basis', 'shannon');
     assert.equal(f.widget.settings.viewMode, 'magnitude');
-    assert.deepEqual(modes(), ['magnitude', 'phase']);
+    assert.deepEqual(modes(), ['spectrogram', 'phaseSpectrogram', 'magnitude', 'phase']);
     f.change('wavelet-viewMode', 'phase');
     assert.ok(f.get('wavelet-phaseUnit'));
 });
@@ -412,4 +412,36 @@ test('closing the shared inspector removes its controls and resets its temporary
     assert.equal(f.widget.settings.scale, 'count');
     assert.equal(f.bindings.querySelector('[role="alert"]').textContent, '');
     assert.equal(f.get('histogram-channel-search').value, '');
+});
+test('wavelet inspector separates STFT parameters from paused wavelet display', t => {
+    const f = inspector(t, 'wavelet', { viewMode: 'phaseSpectrogram' }, [], {
+        windowPoints: 5 * 48000, windowSeconds: 5, setWindowSeconds: () => {}
+    });
+    const sections = f.display.querySelectorAll('.section-title').map(title => title.textContent);
+    assert.deepEqual(sections, ['显示内容', '采样窗口', '横轴设置', '纵轴设置', '像素轴设置', 'STFT 设置', '小波设置']);
+    assert.equal(f.get('wavelet-viewMode').parentElement.querySelector('label').textContent, '绘图模式');
+    assert.equal(f.get('wavelet-phaseUnit').value, 'radians');
+    assert.equal(f.get('wavelet-stftPhaseReference').value, 'center');
+    assert.equal(f.get('wavelet-stftOverlap').value, '75');
+    assert.equal(f.get('wavelet-stftOverlap').parentElement, f.get('wavelet-stftOverlap-slider').parentElement);
+    assert.equal(f.get('wavelet-stftWindowPoints').max, '65536');
+    f.change('wavelet-stftYAuto', 'manual');
+    assert.equal(f.get('wavelet-stftYMin').parentElement.parentElement, f.get('wavelet-stftYMax').parentElement.parentElement);
+    f.change('wavelet-stftFrequencyScale', 'linear');
+    f.change('wavelet-stftPixelScaleMode', 'manual');
+    f.change('wavelet-stftPixelMin', '0.25');
+    assert.equal(f.get('wavelet-stftMagnitudeScale'), null);
+    assert.equal(f.get('wavelet-stftPixelMin').parentElement.parentElement, f.get('wavelet-stftPixelMax').parentElement.parentElement);
+    f.change('wavelet-basis', 'haar');
+    assert.equal(f.widget.settings.viewMode, 'phaseSpectrogram');
+    f.change('wavelet-viewMode', 'magnitude');
+    assert.equal(f.get('wavelet-frequencyScale').value, 'log');
+    assert.equal(f.get('wavelet-stftPhaseReference'), null);
+    assert.equal(f.widget.settings.stftFrequencyScale, 'linear');
+    f.change('wavelet-pixelScaleMode', 'manual');
+    assert.equal(f.get('wavelet-pixelMin').value, '0');
+    f.change('wavelet-pixelMax', '2');
+    f.change('wavelet-viewMode', 'spectrogram');
+    assert.equal(f.get('wavelet-stftPixelMin').value, '0.25');
+    assert.equal(f.widget.settings.pixelMax, 2);
 });

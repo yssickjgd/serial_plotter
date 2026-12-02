@@ -32,7 +32,7 @@ class WidgetController {
         this.register('pose', { template: 'pose-widget-template', title: '位姿' });
         this.register('xy', { template: 'analysis-widget-template', title: 'Lissajous 图' });
         this.register('histogram', { template: 'analysis-widget-template', title: '频度直方图' });
-        this.register('wavelet', { template: 'analysis-widget-template', title: '小波变换' });
+        this.register('wavelet', { template: 'analysis-widget-template', title: '小波与谱图' });
         this.fieldIds = {
             plotViewMode: 'plot-view-mode', plotTraceMode: 'plot-trace-mode', plotTimeXUnit: 'plot-time-x-unit',
             plotTimeFreezeXOnZoom: 'plot-time-freeze-x-on-zoom',
@@ -41,6 +41,7 @@ class WidgetController {
             xSignificantDigits: 'plot-x-significant-digits', ySignificantDigits: 'plot-y-significant-digits',
             xDecimalPlaces: 'plot-x-decimal-places', yDecimalPlaces: 'plot-y-decimal-places',
             xNumberNotation: 'plot-x-number-notation', yNumberNotation: 'plot-y-number-notation',
+            plotFftStepEnabled: 'plot-fft-step-enabled', plotFftOverlap: 'plot-fft-overlap',
             plotFftWindow: 'plot-fft-window', plotFftRemoveDc: 'plot-fft-remove-dc',
             plotContent: 'plot-content',
             plotPhaseUnwrap: 'plot-phase-unwrap', plotPhaseUnit: 'plot-phase-unit', plotResponseSampleRate: 'plot-response-sample-rate',
@@ -99,8 +100,9 @@ class WidgetController {
         const { capture, source, settings } = widget, engine = capture.dataEngine;
         const response = widget.type === 'wave' && settings.plotContent === 'response';
         const timing = this.getWorkspaceCapture()?.timebases?.[settings.connectionSource ?? 'primary'];
+        // The configured workspace rate may already have changed while the old frame table is still displayed.
         const rate = response ? Number(settings.plotResponseSampleRate) :
-            settings.connectionSource === 'workspace' ? capture.sampleRate :
+            settings.connectionSource === 'workspace' ? source.frames.sampleRate :
                 source === engine?.pcmSource ? source.sampleRate.rate || microphoneSampleRate :
                     source === engine?.syncSource ? source.sampleRate.rate :
                         timing?.mode === 'fixed' ? timing.sampleRate : source.sampleRate?.rate;
@@ -118,9 +120,9 @@ class WidgetController {
         return { rate, points, text };
     }
 
-    refreshSamplingWindow(widget) {
+    refreshSamplingWindow(widget, { frameTableChanged = false } = {}) {
         const response = widget.type === 'wave' && widget.settings.plotContent === 'response';
-        if (!this._supportsWorkspace(widget.type) || response || widget.capture.paused) return;
+        if (!this._supportsWorkspace(widget.type) || response || widget.capture.paused && !frameTableChanged) return;
         const { rate, points, text } = this.samplingWindow(widget);
         if (widget.type === 'wave') {
             if (rate > 0) widget.view.setSampleRateHz(rate);
@@ -342,10 +344,11 @@ class WidgetController {
             view.fixedTimeRate = response || combined ? 0 : audio ? widget.source.sampleRate.rate :
                 timing?.mode === 'fixed' && widget.source !== capture.dataEngine?.syncSource ? timing.sampleRate : 0;
             if (!response && !combined) view.setSampleRateHz(view.fixedTimeRate || widget.source.sampleRate?.rate || 0);
-            if (combined && !response) view.setSampleRateHz(capture.sampleRate);
-            const { points } = this.samplingWindow(widget);
+            const { points, rate } = this.samplingWindow(widget);
+            if (combined && !response) view.setSampleRateHz(rate);
             widget.responseFrames.configure(widget.source.kind === 'numeric' ? widget.source.frames : capture.numericSource.frames,
-                Number(settings.plotResponseTimePoints), Math.min(points, SerialPlotter.Limits.maxPlotWindowPoints));
+                Number(settings.plotResponseTimePoints),
+                Math.min(points, settings.computeWindowPoints || points, SerialPlotter.Limits.maxPlotWindowPoints));
             const target = response ? widget.responseFrames : widget.source.frames;
             const switching = view.frames !== target;
             if (switching) {
@@ -368,6 +371,7 @@ class WidgetController {
             view.maxPoints = response ? 65536 : Number(this.globals.maxPoints);
             // Plotter's window is the time viewport. Static spectra use responseFrames.gridSize separately.
             view.setPlotWindowPoints(response ? Number(settings.plotResponseTimePoints) : points);
+            view.setComputeWindowPoints(settings.computeWindowPoints);
             const db = this._magnitudeUnit(settings) === 'db';
             // A fixed-rate source defaults to seconds until the user chooses a unit.
             const useSeconds = !response && (combined || ((audio || view.fixedTimeRate || view.timeProjection) && !settings.plotTimeXUnitExplicit));
@@ -380,6 +384,7 @@ class WidgetController {
                 phaseUnwrap: settings.plotPhaseUnwrap, phaseUnit: settings.plotPhaseUnit, responseSampleRate: settings.plotResponseSampleRate,
                 yScaleModePhase: settings.plotYScaleModePhase, yMinPhase: settings.plotYMinPhase, yMaxPhase: settings.plotYMaxPhase,
                 fftWindow: settings.plotFftWindow, removeDcForFft: settings.plotFftRemoveDc,
+                fftOverlap: !response && settings.plotFftStepEnabled ? settings.plotFftOverlap : null,
                 yScaleModeTime: settings.plotYScaleModeTime, yScaleModeFreq: settings[db ? 'plotYScaleModeDb' : 'plotYScaleModeFreq'],
                 yMinTime: settings.plotYMinTime, yMaxTime: settings.plotYMaxTime,
                 yMinFreq: settings[db ? 'plotYMinDb' : 'plotYMinFreq'], yMaxFreq: settings[db ? 'plotYMaxDb' : 'plotYMaxFreq'] });
@@ -398,7 +403,9 @@ class WidgetController {
             view.resize();
         } else if (this._isAnalysis(widget.type)) {
             this._refreshWidgetVisibility(widget);
-            view.setSettings(settings, this.samplingWindow(widget).points);
+            view.setSettings(settings, this.samplingWindow(widget).points, {
+                presentationSeconds: Number(this.globals.plotWindowSeconds)
+            });
             view.setPaused(capture.paused);
         } else if (widget.type === 'pose') {
             view.setFrames(widget.source.frames); view.setSettings(settings); view.setPaused(capture.paused); view.resize();
@@ -431,6 +438,8 @@ class WidgetController {
     activate(id) {
         const nextId = this.widgets.has(id) ? id : null;
         if (nextId !== this.activeId) this._commitTitle();
+        this._saveInspectorScroll();
+        this.inspectorTab = null;
         this.activeId = nextId;
         const widget = this.active;
         if (!this._isAnalysis(widget?.type)) SerialPlotter.AnalysisInspector.clear(this.element('tab-analysis-display'));
@@ -772,6 +781,7 @@ class WidgetController {
         this.element('plot-window-points').value = this.active?.type === 'wave' &&
             this.active.settings.plotContent === 'response' && this.active.settings.plotViewMode === 'time'
             ? this.active.settings.plotResponseTimePoints : this.globals.plotWindowSeconds;
+        this.element('plot-compute-window-points').value = String(this.active?.settings.computeWindowPoints ?? 0);
         // Numeric controls are an explicit-apply global draft; selecting widgets cannot overwrite it.
     }
 
@@ -811,6 +821,31 @@ class WidgetController {
         this.onRulesChange(); this.onChange();
     }
 
+    _saveInspectorScroll() {
+        const tab = this.inspectorTab;
+        if (!tab || this.inspectorClosed || tab.panel.hidden || !this.widgets.has(tab.widget.id)) return;
+        tab.widget.inspectorScroll ??= new Map();
+        tab.widget.inspectorScroll.set(tab.panel.id, tab.panel.scrollTop);
+    }
+
+    _restoreInspectorScroll() {
+        const tab = this.inspectorTab;
+        if (!tab || this.inspectorClosed || tab.panel.hidden) return;
+        tab.panel.scrollTop = tab.widget.inspectorScroll?.get(tab.panel.id) ?? 0;
+    }
+
+    _preserveInspectorScroll(draw) {
+        this._saveInspectorScroll();
+        draw();
+        this._restoreInspectorScroll();
+    }
+
+    setInspectorOpen(open) {
+        if (!open) this._saveInspectorScroll();
+        this.inspectorClosed = !open;
+        if (open) this._restoreInspectorScroll();
+    }
+
     selectTab(tab) {
         const widget = this.active;
         if (!widget) return;
@@ -820,6 +855,7 @@ class WidgetController {
             : ['tab-monitor-config', ...(widget.settings.captureMode === 'engine' && ['numeric', 'protocol'].includes(widget.source.kind) ? ['tab-monitor-channels'] : [])]);
         valid.add('tab-widget-export');
         if (!valid.has(tab)) tab = valid.values().next().value;
+        this._saveInspectorScroll();
         if (tab !== 'tab-pose-channels') this.poseConfigView.closePickers();
         if (tab !== 'tab-analysis-channels') SerialPlotter.AnalysisInspector.closePickers(this.element('tab-analysis-display'));
         widget.lastTab = tab;
@@ -831,6 +867,8 @@ class WidgetController {
             panel.hidden = !selected;
             panel.classList.toggle('active', selected);
         }
+        this.inspectorTab = { widget, panel: this.element(tab) };
+        this._restoreInspectorScroll();
     }
 
     _bindYBounds(widget) {
@@ -849,7 +887,6 @@ class WidgetController {
         const workspaceSamples = !response && s.connectionSource === 'workspace';
         this.element('plot-workspace-sampling-hint').hidden = !workspaceSamples;
         this.element('plot-recovered-markers-hint').hidden = !workspaceSamples || s.plotViewMode !== 'time' || s.plotTraceMode === 'line';
-        this.element('plot-sample-axis-hint').hidden = response || workspaceSamples;
         this.element('wrap-fft-window').hidden = response;
         this.element('wrap-magnitude-scale').hidden = s.plotViewMode !== 'frequency';
         this.element('plot-freq-y-scale').value = db ? `db${s.plotDbFactor}` : `amplitude-${s.plotFreqYScale}`;
@@ -861,7 +898,8 @@ class WidgetController {
             this.element('plot-' + axis + '-decimal-places').parentElement.hidden = !decimal;
         }
         this.element('plot-spectrum-settings').hidden = response || s.plotViewMode === 'time';
-        this.element('plot-log-axis-hint').hidden = s.plotViewMode !== 'frequency' || db || s.plotFreqYScale !== 'log';
+        this.element('wrap-plot-fft-overlap').hidden = response || s.plotViewMode === 'time' || !s.plotFftStepEnabled;
+        if (widget.type === 'wave') this.element('plot-fft-overlap-slider').value = s.plotFftOverlap;
         this.element('wrap-phase-options').hidden = !phase;
         this.element('wrap-phase-unit').hidden = !phase;
         this.element('wrap-plot-time-axis').style.display = s.plotViewMode === 'time' && !response ? '' : 'none';
@@ -879,7 +917,11 @@ class WidgetController {
         input.max = independent ? String(SerialPlotter.Limits.maxPlotWindowPoints) : '';
         input.step = independent ? '1' : 'any';
         const pointsLabel = this.element('plot-window-label');
-        pointsLabel.textContent = independent ? '时域采样点数（当前控件）' : '采样窗口时长（s） ';
+        pointsLabel.textContent = independent ? '时域采样点数（当前控件）' : '呈现窗口时长（s） ';
+        this.element('plot-compute-window-control').hidden = s.plotViewMode === 'time';
+        this.element('plot-compute-window-hint').textContent = response
+            ? '0 表示跟随呈现窗口。用于系统响应频谱。'
+            : '0 表示跟随呈现窗口。用于 FFT 和统计。';
         if (!independent) {
             const scope = this.document.createElement('span'); scope.className = 'scope-badge'; scope.textContent = '全局共用';
             pointsLabel.append(scope);
@@ -923,6 +965,31 @@ class WidgetController {
         bindSetting('plot-window-points', () => {
             try { this._applyWindowField(this.element('plot-window-points').value); this._showError(''); }
             catch (error) { this._showError(error.message); }
+        });
+        bindSetting('plot-compute-window-points', () => {
+            const widget = this.active;
+            if (widget?.type !== 'wave' || this.binding) return;
+            const field = this.element('plot-compute-window-points');
+            try {
+                const count = SerialPlotter.parseComputeWindowPoints(field.value);
+                if (count !== widget.settings.computeWindowPoints) {
+                    widget.settings.computeWindowPoints = count;
+                    this.applySettings(widget); this.onChange();
+                }
+                field.value = String(count);
+                this._showError('');
+            } catch (error) { this._showError(error.message); }
+        });
+        const overlapSlider = this.element('plot-fft-overlap-slider'), overlapInput = this.element('plot-fft-overlap');
+        this._listen(overlapSlider, 'input', () => { overlapInput.value = overlapSlider.value; });
+        this._listen(overlapSlider, 'change', () => {
+            overlapInput.value = overlapSlider.value;
+            overlapInput.dispatchEvent(new Event('change'));
+        });
+        this._listen(overlapInput, 'input', () => {
+            const value = Number(overlapInput.value);
+            if (overlapInput.value.trim() && Number.isInteger(value) && value >= 0 && value <= SerialPlotter.Limits.maxFftOverlap)
+                overlapSlider.value = value;
         });
         for (const kind of ['wave', 'byte']) this._listen(this.element(`channel-category-${kind}`), 'change', () => {
             if (!this.active) return;
@@ -1050,7 +1117,8 @@ class WidgetController {
                     this.applySettings(widget);
                     this.onChange();
                 }, { windowPoints: points, windowSeconds: this.globals.plotWindowSeconds, windowStatus: text,
-                    setWindowSeconds: value => this.setPlotWindowSeconds(value) });
+                    setWindowSeconds: value => this.setPlotWindowSeconds(value),
+                    preserveScroll: draw => this._preserveInspectorScroll(draw) });
             return;
         }
         if (widget.type === 'pose') { this.poseConfigView.render(widget); return; }
@@ -1141,7 +1209,7 @@ class WidgetController {
             if (widget.type === 'wave' && widget.settings.plotContent === 'response') continue;
             if (widget.view && widget.view.frames !== widget.source.frames) {
                 widget.view.setFrames(widget.source.frames);
-                if (widget.type === 'wave' && capture === this.getWorkspaceCapture()) widget.view.setSampleRateHz(widget.source.sampleRate.rate);
+                if (capture === this.getWorkspaceCapture()) this.refreshSamplingWindow(widget, { frameTableChanged: true });
                 if (widget.type === 'wave' && widget.settings.connectionSource === 'workspace' && widget.settings.plotViewMode === 'time') {
                     const alignment = widget.refs['plot-alignment-status'];
                     alignment.textContent = capture.alignmentLabel; alignment.title = alignment.textContent;
@@ -1214,10 +1282,11 @@ class WidgetController {
             if (widget.type === 'pose' || this._isAnalysis(widget.type)) widget.view.setPaused(paused);
             if (!paused) {
                 this._cancelViewportRestore(widget); widget.pendingViewport = null;
-                widget.view.followLatest?.();
+                if (widget.type !== 'wavelet') widget.view.followLatest?.();
             }
             widget.view.invalidateData();
         }
+        if (this.active?.type === 'wavelet') this._renderChannels(this.active);
     }
     appendExtra(record, source, capture = this.service) {
         for (const widget of this.widgets.values()) if (widget.type === 'byte' && widget.capture === capture && (!source || source === widget.source)) {
@@ -1268,6 +1337,7 @@ class WidgetController {
         for (const cleanup of widget.cleanups ?? []) cleanup();
         widget.disposed = true; widget.visibility?.disconnect(); widget.chromeObserver?.disconnect(); widget.view.dispose(); widget.responseFrames?.dispose();
         widget.capture.releaseSource(widget.source);
+        delete widget.inspectorScroll;
         this.widgets.delete(id); this.workspace.remove(id);
         if (this.activeId === id) this.activate(null);
         this.element('workspace-empty').hidden = this.widgets.size > 0;

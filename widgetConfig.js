@@ -23,8 +23,10 @@ const GLOBAL_DEFAULTS = {
 };
 const WAVE_DEFAULTS = {
     connectionSource: 'primary', engineSource: null, plotViewMode: 'time', plotTraceMode: 'both',
+    computeWindowPoints: 0,
     plotTimeXUnit: 'samples', plotTimeXUnitExplicit: false, plotTimeFreezeXOnZoom: false, plotFreqXUnit: 'hz', xSignificantDigits: 0, ySignificantDigits: 0,
     plotFreqXScale: 'log', plotFreqYScale: 'linear', plotFftWindow: 'hann', plotFftRemoveDc: true,
+    plotFftStepEnabled: false, plotFftOverlap: 50,
     plotContent: 'samples', plotMagnitudeUnit: 'db', plotDbFactor: '10', plotPhaseUnwrap: true, plotPhaseUnit: 'radians',
     plotResponseSampleRate: '1000', plotResponseTimePoints: '20', responseChannels: [], responseViewport: null,
     plotYScaleModePhase: 'auto', plotYMinPhase: String(-Math.PI), plotYMaxPhase: String(Math.PI),
@@ -96,7 +98,7 @@ function normalizeBufferExportSettings(input, defaultFormat = 'hex-text') {
 }
 
 function normalizeWidgetExportPreferences(input, legacyFormat, legacyProfiles = {}) {
-    const formats = ['binary', 'hex-text', 'text', 'engine-text', 'csv', 'svg', 'wavelet-csv'];
+    const formats = ['binary', 'hex-text', 'text', 'engine-text', 'csv', 'svg', 'wavelet-csv', 'spectrogram-csv'];
     if (input !== undefined && (!input || typeof input !== 'object' || Array.isArray(input) ||
         !formats.includes(input.format) || !input.formats || typeof input.formats !== 'object' ||
         Array.isArray(input.formats) || Object.keys(input.formats).some(key => !formats.includes(key))))
@@ -127,7 +129,9 @@ function normalizeWidgetSettings(type, settings = {}, globals = GLOBAL_DEFAULTS,
         (typeof settings.engineSource !== 'string' || settings.engineSource.length > 512)) throw new Error('控件数据源无效');
     if (['xy', 'histogram', 'wavelet'].includes(type)) {
         const analysis = typeof module !== 'undefined' ? require('./analysisSettings').AnalysisSettings : globalThis.SerialPlotter.AnalysisSettings;
-        return { ...analysis.normalize(type, settings), engineSource: settings.engineSource ?? null, connectionSource };
+        const input = type === 'wavelet' && !restoring && settings.viewMode === undefined
+            ? { ...settings, viewMode: 'spectrogram' } : settings;
+        return { ...analysis.normalize(type, input, { clamp: restoring }), engineSource: settings.engineSource ?? null, connectionSource };
     }
     if (type === 'pose') {
         const originalCount = Number(globals.channelsCount);
@@ -137,6 +141,8 @@ function normalizeWidgetSettings(type, settings = {}, globals = GLOBAL_DEFAULTS,
     }
     if (type === 'wave') {
         const result = pick(settings, WAVE_DEFAULTS);
+        result.computeWindowPoints = widgetConfigUtils.parseComputeWindowPoints(result.computeWindowPoints, { clamp: restoring });
+        result.plotFftOverlap = widgetConfigUtils.parseIntInRange(result.plotFftOverlap, 0, widgetLimits.maxFftOverlap, '分段重叠率');
         if (restoring && settings.plotTimeFreezeXOnZoom === undefined) result.plotTimeFreezeXOnZoom = true;
         const { normalizeAxisNumberSettings } = typeof module !== 'undefined' ? require('./plotMath') : globalThis.SerialPlotter;
         Object.assign(result, normalizeAxisNumberSettings(settings));

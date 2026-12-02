@@ -96,7 +96,13 @@ test('wavelet frequency scale and mean removal use the selected widget settings 
     f.app.widgets.activate(widget.id);
     const sectionTitles = () => Array.from(f.get('tab-analysis-display').querySelectorAll('.section-title'),
         title => title.textContent);
-    const expectedSections = ['显示内容', '采样窗口', '横轴设置', '纵轴设置', '小波设置'];
+    const expectedSections = ['显示内容', '采样窗口', '横轴设置', '纵轴设置', '像素轴设置', 'STFT 设置', '小波设置'];
+    assert.match(widget.title, /^小波与谱图 /);
+    assert.equal(widget.settings.viewMode, 'spectrogram');
+    assert.equal(f.get('wavelet-stftFrequencyScale').value, 'log');
+    f.change('wavelet-stftFrequencyScale', 'linear');
+    f.click('btn-pause');
+    f.change('wavelet-viewMode', 'magnitude');
     assert.deepEqual(sectionTitles(), expectedSections);
     assert.equal(f.get('wavelet-frequencyScale').value, 'log');
     assert.deepEqual(Array.from(f.get('wavelet-frequencyScale').options, option => option.textContent), ['Hz-线性', 'Hz-对数']);
@@ -107,9 +113,13 @@ test('wavelet frequency scale and mean removal use the selected widget settings 
     f.change('wavelet-edgeExtension', 'hold');
     f.change('wavelet-viewMode', 'phase');
     assert.deepEqual(sectionTitles(), expectedSections);
+    f.click('btn-pause');
+    assert.equal(f.get('wavelet-stftFrequencyScale').value, 'linear');
+    assert.equal(f.get('wavelet-frequencyScale'), null);
     f.app.applyConfig(JSON.parse(JSON.stringify(f.app.getConfig())));
     const settings = f.app.widgets.widgets.get(widget.id).settings;
     assert.equal(settings.frequencyScale, 'linear');
+    assert.equal(settings.stftFrequencyScale, 'linear');
     assert.equal(settings.removeDc, true);
     assert.equal(settings.edgeExtension, 'hold');
     assert.equal(settings.viewMode, 'phase');
@@ -193,4 +203,18 @@ test('XY derives a stable power-of-two segment length from window samples and ov
 test('equal edges span opposite extremes without overflow and reject collapsed interior bins', () => {
     assert.deepEqual(equalEdges(-Number.MAX_VALUE, Number.MAX_VALUE, 2), [-Number.MAX_VALUE, 0, Number.MAX_VALUE]);
     assert.throws(() => equalEdges(1, 1 + Number.EPSILON, 2));
+});
+test('calculation windows allow zero or 2 to 65536 samples', () => {
+    const { parseComputeWindowPoints, resolveComputeWindowPoints } = require('../configValidation');
+    for (const value of [0, 2, 65536]) {
+        assert.equal(parseComputeWindowPoints(value), value);
+        assert.equal(normalize('wavelet', { computeWindowPoints: value }).computeWindowPoints, value);
+        assert.equal(normalize('wavelet', { stftWindowPoints: value }).stftWindowPoints, value);
+    }
+    for (const value of [1, 65537, 2.1]) {
+        assert.throws(() => parseComputeWindowPoints(value), /65536/);
+        assert.throws(() => normalize('wavelet', { stftWindowPoints: value }), /STFT/);
+    }
+    assert.equal(resolveComputeWindowPoints(5 * 48000, 0), 65536);
+    assert.equal(resolveComputeWindowPoints(1000, 2048), 1000);
 });

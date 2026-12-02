@@ -60,12 +60,9 @@ function normalizeWidgetViewport(input) {
 function widgetFrequencyTotal(plotter) {
     if (plotter.frames.responseMode) return Math.max(0, ...[...plotter.frames.entries.keys()]
         .map(number => plotter.frames.frequencyForChannel(number - 1).mags.length));
-    const total = plotter.frames.rawMode ? 0 : plotter.frames.length;
-    let count = Math.min(total, plotter.plotWindowPoints);
-    if (plotter.isPaused) {
-        const range = plotter._frequencyInputRange();
-        count = range.end - range.start;
-    }
+    if (plotter.frames.rawMode) return 0;
+    const range = plotter._frequencyInputRange('frequency');
+    const count = range.end - range.start;
     return count >= 2 ? 2 ** Math.ceil(Math.log2(count)) / 2 + 1 : 0;
 }
 

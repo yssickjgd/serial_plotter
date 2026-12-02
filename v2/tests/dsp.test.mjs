@@ -6,7 +6,7 @@ import { spectrum } from '../dsp/spectrum.mjs';
 import { MorletTransform } from '../dsp/morlet.mjs';
 
 const require = createRequire(import.meta.url);
-const { createWaveletProcessor } = require('../../wavelet');
+const { createWaveletProcessor, waveletResolutionGrid } = require('../../wavelet');
 const { prepareFrequencySeries } = require('../../spectrum');
 
 test('real FFT returns every nonnegative bin, including DC and Nyquist', () => {
@@ -45,6 +45,34 @@ test('Morlet matches the explicit row count on linear and logarithmic grids with
             if (!Number.isFinite(expected.magnitude[i])) continue;
             assert.ok(Math.abs(actual.magnitude[i] - expected.magnitude[i]) / expected.peak < 1e-8);
             if (expected.magnitude[i] > expected.peak * 1e-4) {
+                const delta = actual.phase[i] - expected.phase[i];
+                assert.ok(Math.abs(Math.atan2(Math.sin(delta), Math.cos(delta))) < 1e-5);
+            }
+        }
+    }
+});
+
+test('Morlet uses classic target-band centers and their reduced support', () => {
+    const solver = new MorletTransform();
+    const values = Float64Array.from({ length: 8600 }, (_, i) => 5 + Math.sin(i * .47) + Math.cos(i * .016));
+    for (const rows of [0, 12]) {
+        const options = { values, basis: 'morlet', rate: 48000, visibleStart: 408, visibleLength: 8192, cuts: [2200],
+            frequencyRows: rows, frequencyBand: [500, 2000], removeDc: true, edgeExtension: 'hold' };
+        const plan = waveletResolutionGrid(options);
+        const frequencyCenters = Float64Array.from({ length: plan.rows }, (_, i) => plan.frequencyAt(i));
+        const ref = createWaveletProcessor(options);
+        ref.step(Infinity);
+        const expected = ref.result(), actual = solver.calculate({ ...options, frequencyCenters });
+        assert.deepEqual(actual.frequencies, frequencyCenters);
+        assert.deepEqual(actual.frequencies, expected.frequencies);
+        assert.deepEqual(actual.reference, expected.reference);
+        assert.deepEqual(actual.runs, expected.runs);
+        for (let i = 0; i < actual.magnitude.length; i++) {
+            const magnitude = expected.magnitude[i];
+            assert.equal(Number.isFinite(actual.magnitude[i]), Number.isFinite(magnitude));
+            if (!Number.isFinite(magnitude)) continue;
+            assert.ok(Math.abs(actual.magnitude[i] - magnitude) / expected.peak < 1e-8);
+            if (magnitude > expected.peak * 1e-4) {
                 const delta = actual.phase[i] - expected.phase[i];
                 assert.ok(Math.abs(Math.atan2(Math.sin(delta), Math.cos(delta))) < 1e-5);
             }

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { waveletPalette, heatmapPaths, paintHeatmap, waveletCell, waveletCsv } = require('../waveletPlot');
+const { waveletPalette, heatmapPaths, paintHeatmap, waveletCell, waveletCsv, heatmapColorScale } = require('../waveletPlot');
 
 test('signed coefficients use opposite RGB hues at equal strength, with a neutral zero', () => {
     for (const [channel, positive, negative] of [
@@ -35,4 +35,10 @@ test('signed canvas, SVG tiles, hover and CSV agree, including zero and missing 
     const csv = [...waveletCsv(snapshot)].join('').trimEnd().split('\r\n');
     assert.equal(csv[0].split(',').at(-1), 'signed_coefficient');
     assert.deepEqual(csv.slice(1, 5).map(row => row.split(',').at(-1)), ['-3', '0', '3', '']);
+    plot.settings = { viewMode: 'signed', pixelScaleMode: 'manual', pixelSignedMin: -6, pixelSignedMax: 3 };
+    const manual = heatmapColorScale(plot, snapshot, false);
+    assert.deepEqual([manual.min, manual.max], [-6, 3]);
+    assert.deepEqual(heatmapPaths(plot, snapshot, 'signed', palette, manual).map(([rgb]) => rgb),
+        [palette[31], palette[63], palette[126]]);
+    assert.equal(waveletCell(snapshot, 0, 10).signed, -3);
 });

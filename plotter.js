@@ -55,6 +55,26 @@ function sampleTimeBounds(plot, start, end, follow) {
     return Number.isFinite(first) && Number.isFinite(last) && last >= first ? { first, last } : null;
 }
 
+function sameFftWindow(a, b) {
+    return a?.sourceGeneration === b.sourceGeneration && a?.first === b.first && a?.last === b.last;
+}
+
+function summarizePlotSamples(values) {
+    if (!values?.length) return null;
+    let min = Infinity, max = -Infinity, sum = 0, sumSq = 0, count = 0;
+    for (const value of values) {
+        if (!Number.isFinite(value)) continue;
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+        sum += value;
+        sumSq += value * value;
+        count++;
+    }
+    if (!count) return null;
+    const mean = sum / count;
+    return { max, min, pp: max - min, mean, stdDev: Math.sqrt(Math.max(0, sumSq / count - mean * mean)) };
+}
+
 class Plotter {
     /** 初始化画布、通道数组、视口状态、事件监听与滚动条 */
     constructor(canvasId, frames, options = {}) {
@@ -80,12 +100,13 @@ class Plotter {
         this.channels = []; // display metadata; samples live in FrameBuffer
         this.frames = frames;
         this._fftCache = new Map();
+        this._fftStatistics = null;
         this._spectrumDisplayCache = new WeakMap();
         this._frequencyPositions = null;
         this._timeSeriesCache = null;
         this._fftVersion = -1;
-        this._fftInputRange = null;
-        this._fftSourceMode = null;
+        this._fftInput = null;
+        this._fftGrid = null;
         this._fftRevision = 0;
         this._fftGeneration = 0;
         this._fftPending = null;
@@ -102,6 +123,7 @@ class Plotter {
         this.isVisible    = true;
         this.maxPoints    = 1000;
         this.plotWindowPoints = 1000;
+        this.computeWindowPoints = 0;
         this.pX           = 90;  // right margin for Y axis
         this.pY           = 22;  // bottom margin for X axis
         this.displayMode  = 'time';
@@ -119,6 +141,7 @@ class Plotter {
         this.yScaleModes = { time: 'auto', frequency: 'auto', phase: 'auto' };
         this.removeDcForFft = false;
         this.fftWindow = 'hann';
+        this.fftOverlap = null;
         this.onStatsUpdate = null;
         this._drawState = null;
         this._selection = null;
@@ -238,11 +261,13 @@ class Plotter {
         this._scheduleRender();
     }
 
-    _invalidateFft() {
+    _invalidateFft(resetGrid = false) {
         this._fftGeneration++;
         this._fftVersion = -1;
-        this._fftInputRange = null;
+        this._fftInput = null;
+        if (resetGrid) this._fftGrid = null;
         this._fftCache.clear();
+        this._fftStatistics = null;
         this._timeSeriesCache = null;
     }
 
@@ -272,7 +297,7 @@ class Plotter {
         this._sourceFirstOrder = frames.orderAt(0);
         this._timeWindowStartOrder = null;
         this._clearTimeZoomAnchor();
-        this._invalidateFft();
+        this._invalidateFft(true);
         this._drawState = null;
         this._timeCenterOrder = null;
         this._cachedScrollTotal = 0;
@@ -512,6 +537,7 @@ class Plotter {
         const oldMode = this.displayMode;
         const oldDc = this.removeDcForFft;
         const oldWindow = this.fftWindow;
+        const oldOverlap = this.fftOverlap;
         const oldUnit = this.magnitudeUnit, oldFactor = this.dbFactor, oldUnwrap = this.phaseUnwrap;
         const oldScales = { ...this.yScaleModes };
         const oldFreqYScale = this.freqYScale;
@@ -569,6 +595,9 @@ class Plotter {
         if (opts.yMaxPhase !== undefined) this.yBounds.phase.max = Number(opts.yMaxPhase);
         if (opts.removeDcForFft !== undefined) this.removeDcForFft = !!opts.removeDcForFft;
         if (opts.fftWindow) this.fftWindow = opts.fftWindow;
+        if (opts.fftOverlap !== undefined)
+            this.fftOverlap = Number.isInteger(opts.fftOverlap) && opts.fftOverlap >= 0 && opts.fftOverlap <= plotterLimits.maxFftOverlap
+                ? opts.fftOverlap : null;
         if (opts.yMinTime !== undefined && opts.yMinTime !== '') this.yBounds.time.min = parseFloat(opts.yMinTime);
         if (opts.yMaxTime !== undefined && opts.yMaxTime !== '') this.yBounds.time.max = parseFloat(opts.yMaxTime);
         if (opts.yMinFreq !== undefined && opts.yMinFreq !== '') this.yBounds.frequency.min = parseFloat(opts.yMinFreq);
@@ -588,7 +617,8 @@ class Plotter {
                 this._clearYZoom(mode);
         }
         if (oldMode !== this.displayMode || oldDc !== this.removeDcForFft ||
-            oldWindow !== this.fftWindow) this._invalidateFft();
+            oldWindow !== this.fftWindow || oldOverlap !== this.fftOverlap)
+            this._invalidateFft(oldOverlap !== this.fftOverlap);
         this._markViewDirty();
         if (this.isPaused) this.draw();
     }
@@ -628,7 +658,7 @@ class Plotter {
         if (!this.viewOnly) this.frames.clear();
         this._timeTickScale = null;
         this.sampleRateHz = 0;
-        this._invalidateFft();
+        this._invalidateFft(true);
         this._cachedScrollTotal = 0;
         for (const mode of ['time', 'frequency', 'phase']) {
             this.vp[mode].scrollOffset = 0;
@@ -650,6 +680,7 @@ class Plotter {
     /** 切换暂停状态，返回当前是否暂停 */
     togglePause() {
         this.isPaused = !this.isPaused;
+        if (!this.isPaused && this.fftOverlap !== null) this._invalidateFft(true);
         this._markViewDirty();
         return this.isPaused;
     }
@@ -707,6 +738,7 @@ class Plotter {
         this.plotWindowPoints = Math.min(this.plotWindowPoints, size);
         this.vp.time.displayCount = Math.min(this.vp.time.displayCount, this.plotWindowPoints);
         if (windowShrank) {
+            this._fftGrid = null;
             this._clearTimeZoomAnchor();
             this.vp.time.displayCount = this.plotWindowPoints;
             this.vp.time.autoFollow = true;
@@ -725,6 +757,7 @@ class Plotter {
         if (size === this.plotWindowPoints) return;
         const time = this.vp.time, previousSize = this.plotWindowPoints;
         this.plotWindowPoints = size;
+        this._fftGrid = null;
         if (preserveViewport && (!time.autoFollow || time.followLag || time.followTime || time.displayCount !== previousSize)) {
             time.displayCount = Math.min(time.displayCount, size);
             this._markViewDirty();
@@ -740,6 +773,14 @@ class Plotter {
         this._markViewDirty();
         if (this.displayMode === 'time') this._updateScrollbar();
         if (this.isPaused) this.draw();
+    }
+
+    setComputeWindowPoints(size) {
+        size = Number.isInteger(size) && size >= 2 ? Math.min(size, plotterLimits.maxPlotWindowPoints) : 0;
+        if (size === this.computeWindowPoints) return;
+        this.computeWindowPoints = size;
+        this._invalidateFft(true);
+        this._markViewDirty();
     }
 
     jumpToFrame(index) {
@@ -803,7 +844,7 @@ class Plotter {
     /**
      * 汇总单通道的统计信息，多通道返回 null。
      * 基本统计在时域使用当前视口，在频域使用 FFT 输入范围；
-     * 主频/主周期与频谱使用同一输入范围：实时为全量，暂停为时域视口。
+     * 主频和主周期来自当前 FFT。
      */
     _buildSummary(visibleSeries, viewMode, viewport) {
         if (this.frames.responseMode) return null;
@@ -811,47 +852,31 @@ class Plotter {
             return null;
         }
         const series = visibleSeries[0];
-        const range = viewMode !== 'time' ? this._frequencyInputRange() : null;
+        const cached = this._fftCache.get(series.channelIndex);
+        if (viewMode !== 'time') {
+            const stats = cached?.statistics ?? this._fftStatistics;
+            return stats ? this._summaryForDisplay(series, stats, cached) : null;
+        }
+
+        const visibleValues = series.rawValues;
+        const limit = this._computeSampleLimit();
+        const limited = visibleValues?.length > limit;
+        const valuesInWindow = limited ? visibleValues.slice(-limit) : visibleValues;
         const backend = this.fftWorkerPool?.backend;
         const remote = backend?.session && backend.supportsAnalysis?.({ kind: 'signal-summary' });
-        const spectrum = () => {
-            const cached = this._fftCache.get(series.channelIndex);
-            return viewMode === 'time' && !this.isPaused && cached &&
-                performance.now() - this._fftAt < timeSummarySpectrumIntervalMs
-                ? cached : this._frequencyForChannel(series.channelIndex);
-        };
+        const spectrum = () => !this.isPaused && cached && performance.now() - this._fftAt < timeSummarySpectrumIntervalMs
+            ? cached : this._frequencyForChannel(series.channelIndex);
         if (remote) {
             const freq = spectrum();
-            const input = this._frequencyInputRange(), display = range ?? viewport ?? this._timeViewportRange();
-            const sameRange = input.start === display.start && input.end === display.end;
-            const stats = sameRange ? freq.statistics : this._requestVisibleStatistics(backend, series, display);
+            const input = this._frequencyInputRange();
+            const display = this._limitComputeRange(viewport ?? this._timeViewportRange());
+            const sameRange = input.start === display.start && input.end === display.end &&
+                !((this.computeWindowPoints || limited) && series.direct);
+            const stats = sameRange ? freq.statistics : this._requestVisibleStatistics(backend, series, display, valuesInWindow);
             return stats ? this._summaryForDisplay(series, stats, freq) : null;
         }
-        const values = range
-            ? this._transformedChannelSlice(series.channelIndex, range.start, range.end)
-            : series.rawValues;
-        if (!values || values.length === 0) return null;
-
-        // 基本统计：基于视口窗口数据
-        let min = Infinity, max = -Infinity;
-        let sum = 0;
-        let sumSq = 0;
-        let validCount = 0;
-        for (const v of values) {
-            if (!Number.isFinite(v)) continue;
-            min = Math.min(min, v);
-            max = Math.max(max, v);
-            sum += v;
-            sumSq += v * v;
-            validCount++;
-        }
-        if (!validCount) return null;
-        const pp = max - min;
-        const mean = sum / validCount;
-        const variance = Math.max(0, sumSq / validCount - mean * mean);
-        const stdDev = Math.sqrt(variance);
-
-        return this._summaryForDisplay(series, { max, min, pp, mean, stdDev }, spectrum());
+        const stats = summarizePlotSamples(valuesInWindow);
+        return stats ? this._summaryForDisplay(series, stats, spectrum()) : null;
     }
 
     _summaryForDisplay(series, statistics, freqSeries) {
@@ -866,7 +891,7 @@ class Plotter {
         };
     }
 
-    _requestVisibleStatistics(backend, series, range) {
+    _requestVisibleStatistics(backend, series, range, visibleValues = series.rawValues) {
         const source = this.frames, version = source.version, generation = this._fftGeneration, now = performance.now();
         const key = [generation, series.channelIndex, range.start, range.end].join(':');
         const cached = this._visibleStatistics;
@@ -877,7 +902,7 @@ class Plotter {
             now - cached.at >= timeSummarySpectrumIntervalMs;
         if (!this._statisticsPending && backend.state === 'bound' && due) {
             const pending = this._statisticsPending = {};
-            const values = series.rawValues ?? this._transformedChannelSlice(series.channelIndex, range.start, range.end);
+            const values = visibleValues ?? this._transformedChannelSlice(series.channelIndex, range.start, range.end);
             backend.runAnalysis({ kind: 'signal-summary', values }).then(stats => {
                 if (this._disposed || this.frames !== source || this._fftGeneration !== generation) return;
                 this._visibleStatistics = { source, generation, channel: series.channelIndex,
@@ -978,24 +1003,77 @@ class Plotter {
         return { first, last: Math.min(maximum, first + span) };
     }
 
-    /** 实时取最新全局窗口；暂停取实际显示的时域样本范围。 */
-    _frequencyInputRange() {
+    _computeSampleLimit() {
+        return Math.min(this.computeWindowPoints || Infinity, plotterLimits.maxPlotWindowPoints);
+    }
+
+    _limitComputeRange(range) {
+        const limit = this._computeSampleLimit();
+        return range.end - range.start > limit ? { start: range.end - limit, end: range.end } : range;
+    }
+
+    _fftFirstOrdinal() {
+        const first = this.frames.frameOrdinalAt?.(0);
+        return Number.isFinite(first) ? first : Number.isFinite(this.frames.next) ? this.frames.head : 0;
+    }
+
+    get _fftInputRange() {
+        if (!this._fftInput || this._fftInput.sourceGeneration !== this.frames.generation) return null;
+        const first = this._fftFirstOrdinal();
+        return { start: this._fftInput.first - first, end: this._fftInput.last - first };
+    }
+
+    _frequencyInputRange(mode = this.displayMode) {
+        return this._fftWindow(mode).range;
+    }
+
+    /** Align live FFT windows on absolute sample ordinals, independent of ring-buffer offsets. */
+    _fftWindow(mode = this.displayMode) {
+        const sourceGeneration = this.frames.generation;
+        if (this.frames.responseMode) return { range: { start: 0, end: this.frames.count },
+            first: 0, last: this.frames.count, sourceGeneration, grid: null };
         const total = this.frames.length;
-        return this.isPaused ? this._timeViewportRange()
-            : { start: Math.max(0, total - this.plotWindowPoints), end: total };
+        const head = this._fftFirstOrdinal();
+        const overlap = this.fftOverlap !== null && mode !== 'time';
+        const time = this.vp.time;
+        const historical = this.isPaused || overlap && (!time.autoFollow || time.followLag > 0 || time.followTime?.lag > 0);
+        const range = this._limitComputeRange(historical ? this._timeViewportRange()
+            : { start: Math.max(0, total - this.plotWindowPoints), end: total });
+        const count = range.end - range.start;
+        const latest = head + range.end;
+        if (!overlap || historical || count < 2)
+            return { range, first: head + range.start, last: latest, sourceGeneration, grid: null };
+
+        let grid = this._fftGrid;
+        const hop = count - Math.floor(count * this.fftOverlap / 100);
+        if (grid?.sourceGeneration !== sourceGeneration || grid?.count !== count)
+            grid = { sourceGeneration, count, anchor: latest };
+        let last = grid.anchor + Math.floor((latest - grid.anchor) / hop) * hop;
+        const previous = this._fftPending?.input ?? this._fftInput;
+        // Preserve a completed or in-flight window until another hop is due.
+        // If that next aligned window is already gone, start a new grid at the live edge.
+        if (last - count < head && (previous?.grid !== grid || previous.last !== last)) {
+            grid = { sourceGeneration, count, anchor: latest };
+            last = latest;
+        }
+        return { range: { start: last - count - head, end: last - head },
+            first: last - count, last, sourceGeneration, grid };
+    }
+
+    _isFftCurrent(input) {
+        return sameFftWindow(this._fftInput, input) &&
+            (input.grid ? this._fftInput.grid === input.grid : this._fftVersion === this.frames.version);
     }
 
     /** 对所有可见通道的当前输入范围执行 FFT，结果缓存在 Map 中供 draw 复用。 */
     _computeFftForVisibleChannels() {
         if (this.frames.rawMode) { this._fftCache.clear(); return this._fftCache; }
         const now = performance.now();
-        const range = this.frames.responseMode ? { start: 0, end: this.frames.count } : this._frequencyInputRange();
-        const sourceMode = this.frames.responseMode ? 'static' : this.isPaused ? 'paused' : 'live';
-        const sameRange = this._fftInputRange &&
-            this._fftInputRange.start === range.start && this._fftInputRange.end === range.end;
-        if (this._fftVersion === this.frames.version && sameRange) return this._fftCache;
+        const input = this._fftWindow(), { range } = input;
+        if (this._isFftCurrent(input)) return this._fftCache;
         if (this._fftPending) return this._fftCache;
         if (this.fftWorkerPool?.backend?.state === 'offline') return this._fftCache;
+        if (input.grid) this._fftGrid = input.grid;
         if (this.fftWorkerPool && !this.frames.responseMode) {
             const frames = this.frames, version = frames.version, generation = this._fftGeneration;
             const inputs = [];
@@ -1014,54 +1092,77 @@ class Plotter {
                 if (inputs.length === 1 && this.fftWorkerPool.backend?.session &&
                     this.fftWorkerPool.backend.supportsAnalysis?.({ kind: 'signal-summary' }))
                     inputs[0].options.includeSummary = true;
-                const request = {};
+                const request = { input };
+                const valid = () => {
+                    if (this._disposed || this.frames !== frames || this._fftGeneration !== generation ||
+                        frames.generation !== input.sourceGeneration) return false;
+                    if (this.fftOverlap === null || this.displayMode === 'time') return true;
+                    const target = this._fftWindow();
+                    return input.grid ? Boolean(target.grid) && this._fftGrid === input.grid
+                        : !target.grid && sameFftWindow(input, target);
+                };
                 this._fftPending = request;
                 this._fftAt = now;
                 Promise.all(inputs.map(({ idx, options }) => {
-                    const readValues = () => this._transformedChannelSlice(idx, range.start, range.end);
+                    const needsStats = inputs.length === 1 && this.displayMode !== 'time' && !options.includeSummary;
+                    let statistics;
+                    const readValues = () => {
+                        const values = this._transformedChannelSlice(idx, range.start, range.end);
+                        if (needsStats) statistics = summarizePlotSamples(values);
+                        return values;
+                    };
                     const task = this.fftWorkerPool.requestFft
                         ? this.fftWorkerPool.requestFft(frames, options, readValues)
                         : this.fftWorkerPool.runTask({ kind: 'fft', values: readValues(),
                             removeDc: options.removeDc, windowType: options.windowType });
-                    return task.then(result => [idx, result]);
+                    if (needsStats && statistics === undefined) readValues();
+                    return task.then(result => [idx, result, statistics]);
                 })).then(entries => {
                     if (this._fftPending !== request) return;
                     this._fftPending = null;
-                    if (this._disposed || this.frames !== frames || this._fftGeneration !== generation) {
+                    if (!valid()) {
                         if (!this._disposed) this._markViewDirty();
                         return;
                     }
                     this._fftCache = new Map(entries);
+                    this._fftStatistics = entries.length === 1 ? entries[0][2] : null;
                     this._fftVersion = version;
-                    this._fftInputRange = range;
-                    this._fftSourceMode = sourceMode;
+                    this._fftInput = input;
                     this._fftAt = performance.now();
                     this._fftRevision++;
                     this._markViewDirty();
                 }).catch(() => {
                     if (this._fftPending !== request) return;
                     this._fftPending = null;
-                    if (this.fftWorkerPool?.backend?.session) {
-                        this._fftVersion = version;
-                        this._fftInputRange = range;
-                    } else this.fftWorkerPool = null;
+                    if (valid()) {
+                        if (this.fftWorkerPool?.backend?.session) {
+                            this._fftVersion = version;
+                            this._fftInput = input;
+                        } else this.fftWorkerPool = null;
+                    }
                     if (!this._disposed) this._markViewDirty();
                 });
                 return this._fftCache;
             }
         }
         const results = new Map();
+        const needsStats = this.displayMode !== 'time' && this.channels.filter(channel => channel.visible).length === 1;
+        let statistics = null;
         for (let idx = 0; idx < this.channels.length; idx++) {
             const ch = this.channels[idx];
             if (!ch.visible || this.frames.length === 0) continue;
-            results.set(idx, this.frames.responseMode ? this.frames.frequencyForChannel(idx) : globalThis.SerialPlotter.prepareFrequencySeries(
-                this._transformedChannelSlice(idx, range.start, range.end),
-                this.removeDcForFft, this.fftWindow));
+            if (this.frames.responseMode) results.set(idx, this.frames.frequencyForChannel(idx));
+            else {
+                const values = this._transformedChannelSlice(idx, range.start, range.end);
+                const spectrum = globalThis.SerialPlotter.prepareFrequencySeries(values, this.removeDcForFft, this.fftWindow);
+                if (needsStats) statistics = summarizePlotSamples(values);
+                results.set(idx, spectrum);
+            }
         }
         this._fftCache = results;
+        this._fftStatistics = statistics;
         this._fftVersion = this.frames.version;
-        this._fftInputRange = range;
-        this._fftSourceMode = sourceMode;
+        this._fftInput = input;
         this._fftAt = now;
         if (results.size > 0) this._fftRevision++;
         return results;
@@ -1553,10 +1654,12 @@ class Plotter {
             this._updateScrollbar();
             this._scrollbarDirty = false;
         }
-        const spectrumDue = !this._fftPending && this._fftVersion !== this.frames.version;
+        const frequency = this.displayMode !== 'time';
+        const spectrumDue = frequency && !this._fftPending && !this._isFftCurrent(this._fftWindow());
+        if (frequency && !this._viewDirty && !this._fftPending && !spectrumDue) this._dirty = false;
         if ((!this.isPaused || this._viewDirty) && this._dirty &&
             (!this.maxDrawFps || now - this._lastDraw >= 1000 / this.maxDrawFps) &&
-            (this.displayMode === 'time' || this._viewDirty || spectrumDue)) {
+            (!frequency || this._viewDirty || spectrumDue)) {
             // A data-only update can start the next transform without painting the
             // previous spectrum again. Interaction and the first paint still draw immediately.
             if (this.displayMode !== 'time' && !this._viewDirty && this._fftCache.size &&
@@ -1584,7 +1687,7 @@ class Plotter {
         this._sourceFirstOrder = this.frames.orderAt(0);
         this._timeWindowStartOrder = this.frames.orderAt(Math.floor(this.vp.time.scrollOffset));
         this._dirty = this.displayMode !== 'time' && this.frames.length > 0 &&
-            !this.frames.rawMode && this._fftVersion !== this.frames.version;
+            !this.frames.rawMode && !this._isFftCurrent(this._fftWindow());
         this._viewDirty = false;
         if (this._dirty) this._scheduleRender();
         else this._cancelRender();
@@ -1630,7 +1733,7 @@ class Plotter {
         canvas.width = canvas.height = 1;
         const snapshot = Object.assign(Object.create(this), {
             canvas, ctx: canvas.getContext('2d'), gpuRenderer: null, fftWorkerPool: null,
-            _fftPending: null, _fftCache: new Map(), _fftVersion: -1, _spectrumDisplayCache: new WeakMap(),
+            _fftPending: null, _fftCache: new Map(this._fftCache), _spectrumDisplayCache: new WeakMap(),
             _timeSeriesCache: null, scrollbarWrap: null, yScrollbarWrap: null, plotHeader: null, _layoutHeaderHeight: 0,
             onStatsUpdate: null, onStatusUpdate: null
         });
@@ -1904,56 +2007,21 @@ class Plotter {
             : seconds ? (start + offset) / this.sampleRateHz : start;
         const last = aligned ? (aligned.last - plotTimeOrigin(this)) / 1000
             : seconds ? (end - 1 + offset) / this.sampleRateHz : end - 1;
-        const span = last - first;
-        if (!Number.isFinite(span) || span <= 0) return false;
-
         const ctx = this.ctx;
-        const customX = globalThis.SerialPlotter.customAxisNumberFormat(this.axisNumberFormats.x);
-        const format = (value, precision) => seconds
-            ? (customX ? this._formatAxisNumber(value) : Number(value.toFixed(precision))) + ' s' : String(value);
-        const precisionFor = step => Math.max(0, Math.min(15, -Math.floor(Math.log10(step))));
-        const maxPrecision = precisionFor(span / 10);
-        const measure = value => ctx.measureText(seconds && !customX ? value.toFixed(maxPrecision) + ' s'
-            : format(value, maxPrecision)).width;
-        const labelWidth = Math.max(measure(first), measure(last));
-        const divisions = Math.max(1, Math.min(10, width / (labelWidth + 8)));
-        const required = Math.max(seconds ? 0 : 1, span / divisions);
-        const magnitude = 10 ** Math.floor(Math.log10(required));
-        let step = ([1, 2, 5, 10].find(factor => factor * magnitude >= required) ?? 10) * magnitude;
-
-        // Keep the coarser step through small changes in receive-time span or label width.
         const unit = aligned ? 'timestamp' : seconds ? 'seconds' : 'samples';
-        const previous = this._timeTickScale;
-        if (previous?.width === width && previous.unit === unit && previous.step > step && required > step * 0.8)
-            step = previous.step;
-        this._timeTickScale = { width, unit, step };
+        const layout = globalThis.SerialPlotter.layoutTimeAxisTicks(first, last, width, text => ctx.measureText(text).width,
+            { unit, numberFormat: this.axisNumberFormats.x, previous: this._timeTickScale });
+        if (!layout) return false;
+        this._timeTickScale = layout.scale;
 
-        const precision = precisionFor(step);
-        const firstTick = Math.ceil(first / step), lastTick = Math.floor(last / step);
         ctx.textAlign = 'left';
         ctx.beginPath();
-        let boundary = -Infinity, previousLabel;
-        const visibleTicks = Math.min(10, lastTick - firstTick);
-        for (let i = 0; i <= visibleTicks; i++) {
-            const value = (firstTick + i) * step;
-            const text = format(value, precision);
-            const pixels = ctx.measureText(text).width;
-            const x = (value - first) / span * width;
-            const left = x - pixels / 2;
-            // A tick leaves the axis only at its own edge; it never displaces the rest.
-            if (left < 0 || left + pixels > width || left < boundary || text === previousLabel) continue;
-            previousLabel = text;
+        for (const { text, left, x } of layout.ticks) {
             this._drawAxisText(text, left, height + 3, false, x);
-            ctx.moveTo(x, height); ctx.lineTo(x, height + 3);
-            boundary = left + pixels + 8;
+            if (x != null) { ctx.moveTo(x, height); ctx.lineTo(x, height + 3); }
         }
-        if (boundary !== -Infinity) {
+        if (layout.ticks[0]?.x != null) {
             ctx.strokeStyle = '#888'; ctx.lineWidth = 1; ctx.stroke();
-        } else {
-            const middle = (first + last) / 2;
-            const text = format(seconds ? middle : Math.round(middle), Math.max(precision, maxPrecision));
-            const pixels = ctx.measureText(text).width;
-            if (pixels <= width) this._drawAxisText(text, (width - pixels) / 2, height + 3);
         }
         return true;
     }

@@ -17,7 +17,10 @@ async function startSerialPlotterApplication() {
     let nextConnectionSourceNumber = 2;
     const captureQuota = (global, count) => Math.floor(Number(global.captureMemoryMiB) * 1048576 / (count + 1));
     let previousStats = { time: performance.now(), rx: 0, tx: 0, epoch: 0 };
-    const listen = (target, name, fn) => { target?.addEventListener(name, fn); cleanups.push(() => target?.removeEventListener(name, fn)); };
+    const listen = (target, name, fn, options) => {
+        target?.addEventListener(name, fn, options);
+        cleanups.push(() => target?.removeEventListener(name, fn, options));
+    };
     const status = (id, message) => { const node = el(id); if (node) { node.textContent = message; node.hidden = !message; } };
     const report = error => status('cfg-save-status', error.message ?? String(error));
     const bytesLabel = n => n < 1024 ? Math.round(n) + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
@@ -206,7 +209,8 @@ async function startSerialPlotterApplication() {
         },
         onError(error, source) {
             if (error.bytes) widgets?.appendExtra(error, source);
-            else status('format-apply-status', error.message ?? error.reason);
+            else if (error.code !== 'analysis-session-inactive')
+                status('format-apply-status', error.message ?? error.reason);
             scheduleSourceUi();
         }
     });
@@ -803,7 +807,7 @@ async function startSerialPlotterApplication() {
         const usePython = python?.state === 'bound', kind = source.settings.audioKind ?? 'input';
         if (python && !usePython && (python.state === 'offline' || kind === 'output')) {
             select.disabled = el('microphone-devices-refresh').disabled = true;
-            status('microphone-device-status', python.state === 'offline' ? '请恢复后端连接或退出后切换采集模式。' : '设备输出需要登录 Python 后端。');
+            status('microphone-device-status', python.state === 'offline' ? '请恢复后端连接或退出后切换采集模式。' : '设备输出需要登录 本地后端。');
             return;
         }
         const hint = usePython ? '可为每个来源选择不同的音频设备。' : '可添加多个来源，并为每个来源选择不同的麦克风。';
@@ -1132,13 +1136,13 @@ async function startSerialPlotterApplication() {
             if (connected) {
                 if (info?.gap) {
                     source.capture.endStream();
-                    source.bindingMessage = adapter instanceof S.PythonSource ? 'Python · 上一段数据有缺口' :
+                    source.bindingMessage = adapter instanceof S.PythonSource ? '后端 · 上一段数据有缺口' :
                         'Bridge · ' + source.bridgePath + ' · 上一段数据有缺口';
                 }
                 source.connected = true;
             } else if (info?.detached) {
                 source.connected = false;
-                source.bindingMessage = adapter instanceof S.PythonSource ? 'Python · 会话掉线' :
+                source.bindingMessage = adapter instanceof S.PythonSource ? '后端 · 会话掉线' :
                     'Bridge · ' + source.bridgePath + ' · 网页订阅中断';
             } else endConnectionStream(source);
             source.error = error?.message ?? '';
@@ -1483,9 +1487,9 @@ async function startSerialPlotterApplication() {
                         if (isCurrentConnection(source, revision) && source.connected) endConnectionStream(source);
                         return;
                     }
-                    if (python?.state === 'offline') throw new Error('Python 后端已掉线，请恢复绑定或确认切到浏览器');
+                    if (python?.state === 'offline') throw new Error('本地后端已掉线，请恢复绑定或确认切到浏览器');
                     if (python && python.state !== 'bound' && !browserTransportSupported(settings))
-                        throw new Error('此来源需要已绑定的 Python 后端');
+                        throw new Error('此来源需要已绑定的 本地后端');
                     const configureAudio = info => configureSourceAudio(source, info, revision);
                     if (adapter instanceof S.PythonSource) {
                         let options = settings;
@@ -1803,7 +1807,8 @@ async function startSerialPlotterApplication() {
         if (format === 'svg') {
             return typeof widget?.view?.exportSvg === 'function' ? { widget } : null;
         }
-        if (format === 'wavelet-csv') return widget?.type === 'wavelet' ? { widget } : null;
+        if (format === 'wavelet-csv' || format === 'spectrogram-csv')
+            return widget?.type === 'wavelet' && (format === 'spectrogram-csv') === widget.view.showingStft ? { widget } : null;
         if (format !== 'text') {
             if (!refresh) return widgetExportSelection;
             const engine = widget?.capture.dataEngine;
@@ -1814,7 +1819,8 @@ async function startSerialPlotterApplication() {
     }
     function widgetExportIssue(format, selected) {
         if (format === 'svg') return selected ? '' : '请选择可导出 SVG 的绘图控件。';
-        if (format === 'wavelet-csv') return selected ? '' : '请选择小波变换控件。';
+        if (format === 'wavelet-csv') return selected ? '' : '请选择小波模式并暂停捕获。';
+        if (format === 'spectrogram-csv') return selected ? '' : '请切换到频谱图或相谱图。';
         if (!selected) return format === 'text' ? '请选择显示「文本」的字节流控件。'
             : '请选择有解析数据的绘图、位姿或显示「数据引擎」的字节流控件。';
         if (selected.widget.capture === workspaceChannels && (format === 'binary' || format === 'hex-text'))
@@ -1865,6 +1871,7 @@ async function startSerialPlotterApplication() {
         el('widget-export-range-summary').textContent = !selected ? '' : format === 'svg'
             ? '保存点击导出时的图形、刻度和坐标范围。'
             : format === 'wavelet-csv' ? '导出时间、频率、幅度及系数状态。实值小波附带有符号系数，复小波附带相位。缺失系数留空。'
+            : format === 'spectrogram-csv' ? '导出当前视口的 STFT 时间、频率、幅度及有效状态。相谱图按当前相位参考和数值单位导出。'
             : hint + '\n' + exportTimeRange([selected.source.frames]);
         status('widget-export-source-status', issue);
     }
@@ -1881,7 +1888,7 @@ async function startSerialPlotterApplication() {
         anchor.href = URL.createObjectURL(blob); anchor.download = filename; anchor.click(); URL.revokeObjectURL(anchor.href);
     }
     async function writeExport(view, options, buffers, check, makeChunks, metadataSize = 0) {
-        const csv = ['csv', 'wavelet-csv'].includes(options.format), binary = options.format === 'binary';
+        const csv = ['csv', 'wavelet-csv', 'spectrogram-csv'].includes(options.format), binary = options.format === 'binary';
         const text = options.format === 'text' || options.format === 'engine-text';
         const svg = options.format === 'svg';
         const extension = svg ? 'svg' : csv ? 'csv' : binary ? 'bin' : text ? 'txt' : 'hex';
@@ -1995,10 +2002,22 @@ async function startSerialPlotterApplication() {
                 if (disposed) throw new Error('当前工作区已关闭');
             }, () => [svg], svg.length * 2);
         }
+        if (format === 'spectrogram-csv') {
+            const { view } = active, snapshot = view.waveletDrawSnapshot;
+            if (snapshot?.result.engine !== 'stft' || view.heatmap.snapshot !== snapshot ||
+                !S.WaveletPlot.hasWaveletCoefficients(snapshot.result)) {
+                status('widget-export-source-status', '当前没有可导出的 STFT 系数。');
+                return false;
+            }
+            const bounds = view.range.slice(), unit = view.settings.phaseUnit;
+            return writeExport(widgetExportView, options, [], () => {
+                if (disposed) throw new Error('当前工作区已关闭');
+            }, onProgress => S.SpectrogramPlot.spectrogramCsv(snapshot, bounds, unit, onProgress), snapshot.result.magnitude.length * 64);
+        }
         if (format === 'wavelet-csv') {
             const view = active.view;
             const snapshot = view.wavelet.displaySnapshot(view.zoom?.x ? view.range.slice(0, 2) : null);
-            if (!S.WaveletPlot.hasWaveletCoefficients(snapshot?.result)) {
+            if (view.wavelet.request || view.wavelet.backfilling || !S.WaveletPlot.hasWaveletCoefficients(snapshot?.result)) {
                 status('widget-export-source-status', '当前没有可导出的小波系数。');
                 return false;
             }
@@ -2068,8 +2087,8 @@ async function startSerialPlotterApplication() {
             const { id, mode } = source.settings;
             source.controlsLocked = connectionBusy;
             source.connectionUnavailable = !canConnect(source);
-            source.v3Transport = python ? source.adapter instanceof S.PythonSource ? 'Python' :
-                canConnect(source) ? '浏览器' : '需要 Python 后端' : null;
+            source.v3Transport = python ? source.adapter instanceof S.PythonSource ? '本地后端' :
+                canConnect(source) ? '浏览器' : '需要 本地后端' : null;
             source.hasBinding = source.adapter instanceof S.PythonSource ? Boolean(source.settings.pythonSerialPath) :
                 mode === 'bridge-serial' && !python ? bridgeBindings.has(id) :
                 isSerialConnectionMode(mode) && (portBindings.ports.has(id) || portBindings.hints.has(id));
@@ -2106,9 +2125,9 @@ async function startSerialPlotterApplication() {
         action.title = python.state === 'offline' ? '后端已掉线。可退出并切到 Web 采集。' : '';
         if (browser) action.setAttribute('aria-haspopup', 'dialog');
         else action.removeAttribute('aria-haspopup');
-        status('backend-session-status', browser ? 'Web 试用版' : '已绑定后端');
+        status('backend-session-status', browser ? 'Web 试用版' : online ? '已绑定后端' : '后端已掉线');
         el('python-backend-status').hidden = !connectionView.selectedSource;
-        const banner = online ? '通讯由 Python 后端处理。' :
+        const banner = online ? '通讯由 本地后端处理。' :
             browser ? 'Web 试用版支持原生串口和麦克风输入。TCP、UDP 和设备输出需登录后端。' :
                 '后端已掉线。恢复后端连接，或从标题行退出后使用 Web 采集。';
         status('python-backend-status', banner);
@@ -2234,7 +2253,7 @@ async function startSerialPlotterApplication() {
             const beforeActivate = async () => {
                 const sources = allConnections().filter(source => source.connected);
                 if (!sources.length) return;
-                if (!window.confirm('切换到 Python 后端前会断开当前的 Web 连接。是否继续？'))
+                if (!window.confirm('切换到 本地后端前会断开当前的 Web 连接。是否继续？'))
                     throw new Error('已取消切换采集方式。');
                 await changeConnections(sources, false);
                 if (sources.some(source => source.connected)) throw new Error('请先断开当前的 Web 连接。');
@@ -2266,7 +2285,7 @@ async function startSerialPlotterApplication() {
     listen(el('backend-session-action'), 'click', async () => {
         if (!python || pythonSessionBusy) return;
         if (python.state === 'browser') { if (!connectionBusy) showPythonLogin(); return; }
-        if (!window.confirm('退出后会断开 Python 后端的通讯来源，并切到 Web 试用版。是否退出？')) return;
+        if (!window.confirm('退出后会断开 本地后端的通讯来源，并切到 Web 试用版。是否退出？')) return;
         pythonSessionBusy = true;
         renderPythonControls();
         try { await python.fallback(); }
@@ -2533,9 +2552,10 @@ async function startSerialPlotterApplication() {
             pauseDrain = { epoch: workspaceChannels.epoch, targets: null };
             widgets.setWorkspacePresentationDeferred(true);
         }
-        service.pause(paused, boundary);
+        const retainAudio = paused && manuallyPaused && !visibilityCutoff;
+        service.pause(paused, boundary, { retainAudio });
         for (const { capture } of connectionSources.values()) {
-            if (!automaticResume || paused || !capture.memory.blockedReason) capture.pause(paused, boundary);
+            if (!automaticResume || paused || !capture.memory.blockedReason) capture.pause(paused, boundary, { retainAudio });
         }
         if (pauseDrain && paused) {
             const drain = pauseDrain, inputs = allConnections();
@@ -2554,6 +2574,7 @@ async function startSerialPlotterApplication() {
         }
         if (paused) tools.invalidate(); else tools.resetNavigation();
         widgets.setPaused(paused);
+        syncExportAvailability();
         if (!paused) { finishPauseDrain(); scheduleSourceUi(); }
         tools.syncPaused();
         if (!visibilityCutoff) for (const widget of widgets.widgets.values()) { widget.view.draw?.(); widget.view.render?.(); }
@@ -2803,7 +2824,9 @@ async function startSerialPlotterApplication() {
             preferredSidebarOpen[side] = open;
             uiLayout[`${side}Open`] = open; saveSoon();
         }
+        if (side === 'right' && !open) widgets.setInspectorOpen(false);
         shell.classList.toggle(`${side}-collapsed`, !open);
+        if (side === 'right' && open) widgets.setInspectorOpen(true);
         el(sidebars[side]).setAttribute('aria-expanded', String(open));
         resizeViews();
     }
@@ -2928,14 +2951,40 @@ async function startSerialPlotterApplication() {
         syncSidebarLayout();
         setPanelSize({ minimum: sendMinimum() }, uiLayout.sendHeight);
     });
+    // Cancel native number stepping and move the enclosing scrollable area without disturbing focus.
+    listen(document, 'wheel', event => {
+        if (event.ctrlKey || event.cancelable === false || (!event.deltaX && !event.deltaY) ||
+            event.target?.tagName !== 'INPUT' || event.target.type !== 'number') return;
+        event.preventDefault();
+        const scrollAxis = (delta, axis) => {
+            if (!delta) return;
+            const position = axis === 'Y' ? 'scrollTop' : 'scrollLeft';
+            const scrollSize = axis === 'Y' ? 'scrollHeight' : 'scrollWidth';
+            const clientSize = axis === 'Y' ? 'clientHeight' : 'clientWidth';
+            for (let pane = event.target.parentElement; pane; pane = pane.parentElement) {
+                const style = window.getComputedStyle?.(pane);
+                if (!['auto', 'scroll', 'overlay'].includes(style?.['overflow' + axis])) continue;
+                const max = pane[scrollSize] - pane[clientSize], before = pane[position];
+                if (max <= 0) continue;
+                const unit = event.deltaMode === 2 ? pane[clientSize] :
+                    event.deltaMode === 1 ? parseFloat(style.lineHeight) || 16 : 1;
+                const next = Math.max(0, Math.min(max, before + delta * unit));
+                pane[position] = next;
+                delta -= (pane[position] - before) / unit;
+                if (Math.abs(delta) < 0.01 || ['contain', 'none'].includes(style['overscrollBehavior' + axis])) return;
+            }
+        };
+        scrollAxis(event.deltaX, 'X');
+        scrollAxis(event.deltaY, 'Y');
+    }, { capture: true, passive: false });
+
     // Leave wheel scrolling to the containing pane; a focused native select can otherwise change its value.
     const scrollPastSelect = event => {
         if (event.ctrlKey || !event.deltaY) return;
         const select = event.target?.closest?.('select');
         if (select && document.activeElement === select) select.blur();
     };
-    document.addEventListener('wheel', scrollPastSelect, { capture: true, passive: true });
-    cleanups.push(() => document.removeEventListener('wheel', scrollPastSelect, true));
+    listen(document, 'wheel', scrollPastSelect, { capture: true, passive: true });
     function dispose() {
         if (disposed) return;
         endPanelResize(null);

@@ -55,6 +55,65 @@ test('microphone device choice is normalized independently of unused network par
     assert.throws(() => normalizeConnectionSettings({ mode: 'microphone', microphoneChannels: '0' }));
 });
 
+test('manual audio pause freezes presented samples and resumes with uninterrupted captured PCM', t => {
+    const capture = new CaptureService({ capacity: 32 });
+    t.after(() => capture.dispose());
+    const engine = new DataEngine(capture, { mode: 'Raw_Data' }, { channelsCount: '2' });
+    engine.setAudioInput(true);
+    const { frames } = engine.pcmSource;
+    const send = (first, values, missing = 0) => capture.receiveAudio([Float32Array.from(values)], 1000 + first,
+        1000, { pcmEpoch: 1, stream: 'pcm', first, discontinuity: missing > 0, droppedFrames: missing });
+    send(0, [1, 2, 3, 4]);
+    capture.pause(true, undefined, { retainAudio: true });
+    send(4, [5, 6, 7, 8]);
+    assert.deepEqual([...frames.copyChannel(0)], [1, 2, 3, 4]);
+    capture.pause(false);
+    assert.deepEqual([...frames.copyChannel(0)], [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.deepEqual(frames.stftCuts ?? [], []);
+    send(10, [11, 12], 2);
+    assert.deepEqual([...frames.copyChannel(0)].slice(-4), [NaN, NaN, 11, 12]);
+});
+
+test('manual pause keeps only a bounded audio suffix and marks the omitted samples', t => {
+    const capture = new CaptureService({ capacity: 6 });
+    t.after(() => capture.dispose());
+    const engine = new DataEngine(capture, { mode: 'Raw_Data' }, { channelsCount: '2' });
+    engine.setAudioInput(true);
+    const { frames } = engine.pcmSource;
+    const send = (time, ...values) => capture.receiveAudio([Float32Array.of(...values)], time, 1000);
+    send(0, 0, 1);
+    capture.pause(true, undefined, { retainAudio: true });
+    send(2, 2, 3, 4);
+    send(5, 5, 6, 7);
+    send(8, 8, 9);
+    assert.equal(frames.length, 2);
+    capture.pause(false);
+    assert.deepEqual([...frames.copyChannel(0)], [1, 5, 6, 7, 8, 9]);
+    assert.deepEqual(frames.stftCuts, [2]);
+});
+
+test('a jump in backend PCM sample positions leaves a break even without a device gap flag', t => {
+    const capture = new CaptureService({ capacity: 32 });
+    t.after(() => capture.dispose());
+    const engine = new DataEngine(capture, { mode: 'Raw_Data' }, { channelsCount: '2' });
+    engine.setAudioInput(true);
+    const send = (first, ...values) => capture.receiveAudio([Float32Array.of(...values)], first, 1000,
+        { pcmEpoch: 1, stream: 'pcm', first });
+    send(10, 1, 2);
+    send(16, 3, 4);
+    assert.deepEqual(engine.pcmSource.frames.stftCuts, [2]);
+});
+
+test('an initial audio boundary without missing samples keeps the first STFT window usable', t => {
+    const capture = new CaptureService({ capacity: 32 });
+    t.after(() => capture.dispose());
+    const engine = new DataEngine(capture, { mode: 'Raw_Data' }, { channelsCount: '2' });
+    engine.setAudioInput(true);
+    capture.receiveAudio([Float32Array.of(1, 2, 3)], 1000, 48000,
+        { pcmEpoch: 1, stream: 'pcm', first: 0, discontinuity: true, droppedFrames: 0 });
+    assert.deepEqual([...engine.pcmSource.frames.copyChannel(0)], [1, 2, 3]);
+});
+
 test('selected microphone endpoints share a clock and release their tracks independently', async () => {
     const { MicrophoneHub, MicrophoneEngine } = require('../microphoneEngine');
     const requests = [], tracks = [], processors = [];

@@ -39,6 +39,10 @@ class _StreamCursor:
     floor: int = 1
     head: int = 0
     frames: int = 0
+    evicted_events: int = 0
+    evicted_frames: int = 0
+    oversized_events: int = 0
+    oversized_frames: int = 0
 
 
 class CaptureJournal:
@@ -65,6 +69,15 @@ class CaptureJournal:
         position = self._streams.get(source)
         return position.head + 1 if position is not None else 1
 
+    def event_at(self, source: str, event_id: int) -> CaptureEvent | None:
+        """Read one retained event without changing either stream cursor."""
+        return self._events.get((source, event_id))
+
+    def bounds(self, source: str) -> tuple[int, int]:
+        """Return the first retained cursor and latest appended cursor."""
+        position = self._streams.get(source)
+        return (position.floor, position.head) if position is not None else (1, 0)
+
     def append(self, source: str, packet: bytes, *, frames: int = 0) -> int:
         packet = bytes(packet)
         position = self._streams.get(source)
@@ -73,7 +86,10 @@ class CaptureJournal:
         event_id = position.head + 1
         self._order += 1
         if len(packet) > self._max_bytes:
-            self._discard_events(source, position)
+            while position.floor <= position.head:
+                self._evict(self._events.pop((source, position.floor)), position)
+            position.oversized_events += 1
+            position.oversized_frames += frames
             position.floor = event_id + 1
         else:
             while (self._used_bytes + len(packet) > self._max_bytes or len(self._events) >= self._max_events):
@@ -106,6 +122,22 @@ class CaptureJournal:
         self._used_bytes -= len(event.packet)
         position.frames -= event.frames
         position.floor = event.event_id + 1
+        position.evicted_events += 1
+        position.evicted_frames += event.frames
+
+    def diagnostics(self):
+        return {
+            "retainedBytes": self._used_bytes,
+            "retainedEvents": len(self._events),
+            "streams": {
+                source: {
+                    "floor": position.floor, "head": position.head, "retainedFrames": position.frames,
+                    "evictedEvents": position.evicted_events, "evictedFrames": position.evicted_frames,
+                    "oversizedEvents": position.oversized_events, "oversizedFrames": position.oversized_frames,
+                }
+                for source, position in self._streams.items()
+            },
+        }
 
     def _evict_first(self):
         (source, _), event = self._events.popitem(last=False)

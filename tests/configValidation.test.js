@@ -63,8 +63,8 @@ test('validates independent manual Y ranges even when the other plot is displaye
     assert.equal(validateConfig({ plotViewMode: 'time', plotYScaleModeTime: 'auto',
         plotYScaleModeFreq: 'manual', plotFreqYScale: 'log',
         plotYMinFreq: '0.01', plotYMaxFreq: '2' }).plotYScaleModeFreq, 'manual');
-    assert.throws(() => validateConfig({ plotYScaleModeTime: 'other' }), /时域 Y/);
-    assert.throws(() => validateConfig({ plotYScaleModeFreq: 'other' }), /频域 Y/);
+    assert.throws(() => validateConfig({ plotYScaleModeTime: 'other' }), /时域纵轴/);
+    assert.throws(() => validateConfig({ plotYScaleModeFreq: 'other' }), /频域纵轴/);
     assert.equal(validateConfig({ plotViewMode: 'time', plotYScaleModeFreq: 'manual',
         plotFreqYScale: 'log', plotYMinFreq: '0', plotYMaxFreq: '2' }).plotYMinFreq, '0');
     assert.throws(() => validateConfig({ plotYScaleModeFreq: 'manual',

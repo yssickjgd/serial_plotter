@@ -20,8 +20,20 @@ function parsePort(value) {
 function parsePlotWindowSeconds(value) {
     const seconds = Number(value);
     if (!['number', 'string'].includes(typeof value) || !Number.isFinite(seconds) || seconds <= 0)
-        throw new RangeError('采样窗口时长须为大于 0 的有限数值（秒）');
+        throw new RangeError('呈现窗口时长须为大于 0 的有限数值（秒）');
     return seconds;
+}
+
+function parseComputeWindowPoints(value, { clamp = false, label = '计算窗口采样点数' } = {}) {
+    const { minPoints: minimum, maxPlotWindowPoints: maximum } = validationLimits;
+    const text = String(value).trim(), count = Number(text);
+    if (!/^\d+$/.test(text) || !Number.isSafeInteger(count) || (!clamp && count > maximum) || count > 0 && count < minimum)
+        throw new RangeError(`${label}须为 0（跟随呈现窗口）或 ${minimum}–${maximum} 的整数`);
+    return Math.min(count, maximum);
+}
+
+function resolveComputeWindowPoints(presentationPoints, windowPoints = 0) {
+    return Math.min(presentationPoints, windowPoints || Infinity, validationLimits.maxPlotWindowPoints);
 }
 
 function validHex(value) {
@@ -32,12 +44,12 @@ function validHex(value) {
 function yRangeError(min, max, logarithmic = false) {
     if (String(min).trim() === '' || String(max).trim() === '' ||
         !Number.isFinite(Number(min)) || !Number.isFinite(Number(max)))
-        return 'Y 轴范围必须为有限数值';
+        return '纵轴范围必须为有限数值';
     if (logarithmic && Number(min) < 0)
         return '对数纵轴的自定义最小值不能小于 0';
     if (logarithmic && !(Number(max) > 0))
         return '对数纵轴的自定义最大值必须为正数';
-    if (!(Number(max) > Number(min))) return 'Y 轴最大值必须大于最小值';
+    if (!(Number(max) > Number(min))) return '纵轴最大值必须大于最小值';
     return '';
 }
 
@@ -84,11 +96,11 @@ function validateConfig(config) {
         plotMagnitudeUnit: [['auto', 'amplitude', 'db'], '幅值单位'],
         plotDbFactor: [['10', '20'], 'dB 系数'],
         plotPhaseUnit: [['degrees', 'radians'], '相位单位'],
-        plotYScaleModePhase: [['auto', 'manual'], '相频 Y 轴策略'],
-        plotYScaleModeDb: [['auto', 'manual'], 'dB Y 轴策略'],
-        plotYScaleMode: [['auto', 'manual'], 'Y 轴策略'],
-        plotYScaleModeTime: [['auto', 'manual'], '时域 Y 轴策略'],
-        plotYScaleModeFreq: [['auto', 'manual'], '频域 Y 轴策略'],
+        plotYScaleModePhase: [['auto', 'manual'], '相频纵轴策略'],
+        plotYScaleModeDb: [['auto', 'manual'], 'dB 纵轴策略'],
+        plotYScaleMode: [['auto', 'manual'], '纵轴策略'],
+        plotYScaleModeTime: [['auto', 'manual'], '时域纵轴策略'],
+        plotYScaleModeFreq: [['auto', 'manual'], '频域纵轴策略'],
         plotTimeXUnit: [['samples', 's'], '时域横轴单位'],
         plotFreqXUnit: [['bins', 'hz'], '频域横轴单位'],
         plotFreqXScale: [['linear', 'log'], '频域横轴形式'],
@@ -111,6 +123,8 @@ function validateConfig(config) {
             throw new RangeError('波形监视台内采样点数不能大于最大采样点数');
     }
     if (config.plotWindowSeconds !== undefined) parsePlotWindowSeconds(config.plotWindowSeconds);
+    if (config.plotFftOverlap !== undefined)
+        parseIntInRange(config.plotFftOverlap, 0, validationLimits.maxFftOverlap, '分段重叠率');
     if (config.plotResponsePoints !== undefined)
         parseIntInRange(config.plotResponsePoints, 2, 65536, '系统响应采样点数');
     if (config.plotResponseSampleRate !== undefined && (String(config.plotResponseSampleRate).trim() === '' ||
@@ -122,7 +136,7 @@ function validateConfig(config) {
         (String(config.idleGapSeconds).trim() === '' || !Number.isFinite(Number(config.idleGapSeconds)) ||
             Number(config.idleGapSeconds) < 0.001 || Number(config.idleGapSeconds) * 1000 > 2147483647))
         throw new RangeError('空闲断帧间隔需为至少 0.001 s 的有限数值，且不超过计时器范围');
-    for (const key of ['enableHeader', 'enableFooter', 'enableChecksum', 'plotFftRemoveDc',
+    for (const key of ['enableHeader', 'enableFooter', 'enableChecksum', 'plotFftRemoveDc', 'plotFftStepEnabled',
         'plotPhaseUnwrap', 'plotTimeXUnitExplicit', 'plotTimeFreezeXOnZoom', 'rebuildHistory', 'captureVisibleOnly']) {
         if (config[key] !== undefined && typeof config[key] !== 'boolean')
             throw new Error(`${key} 必须是 Boolean 值`);
@@ -146,7 +160,7 @@ function validateConfig(config) {
     for (const key of ['plotYMin', 'plotYMax', 'plotYMinTime', 'plotYMaxTime', 'plotYMinFreq', 'plotYMaxFreq',
         'plotYMinPhase', 'plotYMaxPhase', 'plotYMinDb', 'plotYMaxDb']) {
         if (config[key] !== undefined && config[key] !== '' && !Number.isFinite(Number(config[key])))
-            throw new Error(`${key} 必须是有效数值`);
+            throw new Error('纵轴范围必须为有限数值');
     }
     for (const suffix of ['Phase', 'Db']) if (config[`plotYScaleMode${suffix}`] === 'manual') {
         const error = yRangeError(config[`plotYMin${suffix}`], config[`plotYMax${suffix}`]);
@@ -165,7 +179,7 @@ function validateConfig(config) {
 }
 
 if (typeof module !== 'undefined') module.exports = {
-    parseIntInRange, parsePort, parsePlotWindowSeconds, validateConfig, yRangeError, normalizeYConfig
+    parseIntInRange, parsePort, parsePlotWindowSeconds, parseComputeWindowPoints, resolveComputeWindowPoints, validateConfig, yRangeError, normalizeYConfig
 };
 globalThis.SerialPlotter ??= {};
-Object.assign(globalThis.SerialPlotter, { parseIntInRange, parsePort, parsePlotWindowSeconds, validateConfig, yRangeError, normalizeYConfig });
+Object.assign(globalThis.SerialPlotter, { parseIntInRange, parsePort, parsePlotWindowSeconds, parseComputeWindowPoints, resolveComputeWindowPoints, validateConfig, yRangeError, normalizeYConfig });

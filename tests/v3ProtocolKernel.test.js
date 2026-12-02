@@ -114,6 +114,11 @@ test('protocol synchronization sends incremental held samples and stateful formu
     applyWorkspaceDelta(workspace, last);
     assert.deepEqual([...frames.copyChannel(1)], [3, 6, 9, 11, 13, 15]);
     assert.equal(frames.streamEndedAt(5), true);
+    const [slice, native] = await runProtocolSync({ kind: 'protocol-sync', operation: 'wavelet-samples', key: 'source',
+        token: last.cursor.token, ranges: [{ channel: 1, first: 0, end: 6, clipFirst: 0, clipEnd: 6 },
+            { channel: 0, first: 0, end: 2, clipFirst: 0, clipEnd: 2, native: true }] }, context);
+    assert.deepEqual([...slice.values], [3, 6, 9, 11, 13, 15]);
+    assert.deepEqual([...native.values], [3, 2]);
 });
 
 test('a retried protocol batch cannot repeat an ingest after a lost reply', async () => {

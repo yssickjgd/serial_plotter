@@ -6,6 +6,17 @@ const captureServiceDependencies = typeof module !== 'undefined'
         ...require('./captureMemory'), Limits: require('./projectLimits').PROJECT_LIMITS,
         TextCodec: require('./textCodec') } : globalThis.SerialPlotter;
 
+function recordWaveletCapture(frames, first, count, address, kind, rate) {
+    const reads = frames.waveletCaptureReads ??= [];
+    if (!Number.isSafeInteger(address?.epoch) || !Number.isSafeInteger(address.first)) return;
+    const { stream, epoch } = address, offset = address.first - first, previous = reads.at(-1);
+    if (previous?.stream === stream && previous.epoch === epoch && previous.kind === kind &&
+        previous.offset === offset && previous.rate === rate) previous.end = first + count;
+    else reads.push({ stream, epoch, kind, offset, first, end: first + count, rate });
+    const retained = frames.frameOrdinalAt(0);
+    while (reads.length > 64 || reads.length > 1 && reads[0].end <= retained) reads.shift();
+}
+
 class CaptureService {
     constructor(options = {}) {
         const { CaptureHistory, HistoryWorkerPool } = captureServiceDependencies;
@@ -157,7 +168,10 @@ class CaptureService {
                 for (let channel = 0; channel < Math.min(count, values.length); channel++) padded[channel] = values[channel];
                 values = padded;
             }
-            source.frames.append(values, bytes, time, metadata.order, timestamp, metadata);
+            const frames = source.frames, first = frames.appendedFrames;
+            if (!frames.length) frames.waveletCaptureReads = [];
+            frames.append(values, bytes, time, metadata.order, timestamp, metadata);
+            if (metadata.waveletInput) recordWaveletCapture(frames, first, 1, metadata.waveletInput, 'array');
             changed();
         };
         else parser.onFrameParsed = (bytes, time, timestamp, metadata) => {
@@ -168,27 +182,63 @@ class CaptureService {
 
     receiveAudio(channels, timestamp, sampleRate, timing) {
         const source = this.dataEngine?.pcmSource, count = channels[0]?.length;
-        if (this.disposed || this.paused || !source || !count) return;
+        if (this.disposed || !source || !count) return;
+        if (this.paused) {
+            const pending = this.pausedAudio;
+            if (pending?.source !== source) return;
+            const cost = count * channels.length * Float32Array.BYTES_PER_ELEMENT + 96 + channels.length * 64;
+            const available = this.memory.limitBytes - (this.memory.measure().usedBytes - pending.bytes);
+            while (pending.blocks.length &&
+                (pending.count + count > source.frames.capacity || pending.bytes + cost > available)) {
+                const removed = pending.blocks.shift();
+                pending.count -= removed.count;
+                pending.bytes -= removed.cost;
+                pending.gap = true;
+            }
+            if (count > source.frames.capacity || cost > available) { pending.gap = true; return; }
+            pending.blocks.push({ channels, timestamp, sampleRate, timing, count, cost });
+            pending.count += count;
+            pending.bytes += cost;
+            return;
+        }
+        this._appendAudio(source, channels, timestamp, sampleRate, timing);
+    }
+
+    _appendAudio(source, channels, timestamp, sampleRate, timing, notify = true) {
+        const count = channels[0].length;
         const frames = source.frames, bytes = count * channels.length * Float32Array.BYTES_PER_ELEMENT;
-        const gap = timing?.discontinuity ? Math.min(frames.capacity, Math.max(1, Number(timing.droppedFrames) || 0)) : 0;
+        const gap = timing?.discontinuity
+            ? Math.min(frames.capacity, Math.max(Number(frames.length > 0), Number(timing.droppedFrames) || 0)) : 0;
         if (!this.memory.enforce(frames.estimateAppendMemory(count + gap, 0, 0, channels.length))) {
             this.memory.blockedReason = '预算无法容纳麦克风样本块，已安全暂停';
             this.pause(true);
             this._safeNotify(this.onMemoryPressure, { ...this.memoryUsage(), blocked: true });
             return;
         }
+        const hasPosition = Number.isSafeInteger(timing?.first);
+        const previous = this.lastAudioPosition;
+        if (!gap && hasPosition && previous?.source === source &&
+            (previous.end !== timing.first || previous.stream !== timing.stream || previous.epoch !== timing.pcmEpoch ||
+                previous.rate !== sampleRate)) this.markStftBoundary(frames);
+        this.lastAudioPosition = hasPosition ? { source, stream: timing.stream, epoch: timing.pcmEpoch,
+            rate: sampleRate, end: timing.first + count } : null;
         source.sampleRate.rate = sampleRate;
         frames.rawSignalCount = channels.length;
+        if (!frames.length) frames.waveletCaptureReads = [];
         if (gap) {
             const missing = new Float32Array(gap).fill(NaN);
             frames.appendAudio(channels.map(() => missing), timestamp - gap * 1000 / sampleRate, 1000 / sampleRate, this.nextOrder);
             this.nextOrder += gap;
         }
+        const first = frames.appendedFrames;
         frames.appendAudio(channels, timestamp, 1000 / sampleRate, this.nextOrder);
+        if (Number.isSafeInteger(timing?.pcmEpoch)) recordWaveletCapture(frames, first, count,
+            { ...timing, epoch: timing.pcmEpoch }, 'pcm', sampleRate);
         this.nextOrder += count;
         this.stats.rxBytes += bytes;
         source.parser.frameCount += count;
-        this._safeNotify(this.onChange, source);
+        if (notify) this._safeNotify(this.onChange, source);
+        return true;
     }
 
     receive(bytes, metadata = {}) {
@@ -781,13 +831,38 @@ class CaptureService {
         return Promise.all(pending);
     }
 
-    pause(paused = true, boundary) {
+    markStftBoundary(frames) {
+        if (frames.rawMode || !frames.length) return;
+        const first = frames.frameOrdinalAt?.(0);
+        if (!Number.isSafeInteger(first)) return;
+        const buffer = frames.raw ?? frames, end = first + frames.length;
+        buffer.stftCuts = [...(buffer.stftCuts ?? []).filter(cut => cut > first && cut < end), end];
+    }
+
+    pause(paused = true, boundary, { retainAudio = false } = {}) {
         if (this.paused === Boolean(paused)) return;
         if (!paused) this.memory.blockedReason = '';
         this.endStream(boundary);
+        const audio = this.dataEngine?.pcmSource;
+        if (paused && retainAudio && audio) this.pausedAudio = { source: audio, blocks: [], count: 0, bytes: 0, gap: false };
+        if (paused) for (const source of this.sources) {
+            if (source !== this.pausedAudio?.source) this.markStftBoundary(source.frames);
+        }
         this.paused = Boolean(paused);
-        if (!this.paused) for (const source of this.sources)
+        if (this.paused) return;
+        for (const source of this.sources)
             if (!source.rebuilding) source.parser.resumeTimers?.();
+        const pending = this.pausedAudio;
+        this.pausedAudio = null;
+        if (pending && pending.source === audio) {
+            if (pending.gap) this.markStftBoundary(audio.frames);
+            let changed = false;
+            for (const { channels, timestamp, sampleRate, timing } of pending.blocks) {
+                if (this.paused) break;
+                if (this._appendAudio(audio, channels, timestamp, sampleRate, timing, false)) changed = true;
+            }
+            if (changed) this._safeNotify(this.onChange, audio);
+        }
     }
 
     endStream(boundary = { timestamp: this.wallNow(), arrival: this.now() }) {
@@ -970,6 +1045,8 @@ class CaptureService {
     clear() {
         this.epoch++;
         this.backendLanes.clear();
+        this.pausedAudio = null;
+        this.lastAudioPosition = null;
         this.historyHandoff = null;
         this.onStreamBoundary?.();
         this.arrayCutoverByte = undefined;
@@ -995,6 +1072,8 @@ class CaptureService {
         if (this.disposed) return;
         this.disposed = true; this.epoch++;
         this.backendLanes.clear();
+        this.pausedAudio = null;
+        this.lastAudioPosition = null;
         this.dataEngine?.dispose();
         for (const source of this.sources) {
             source.generation++; source.parser.reset(); source.frames.dispose?.(); source.frames.clear();

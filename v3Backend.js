@@ -13,19 +13,22 @@
         try { address = new URL(value); } catch { /* Report the same local-address error below. */ }
         if (address?.protocol !== 'http:' || !['127.0.0.1', '[::1]', 'localhost'].includes(address.hostname) ||
             address.username || address.password)
-            throw new Error('请输入终端显示的本机 Python 后端地址');
+            throw new Error('请输入终端显示的本机 本地后端地址');
         return new URL('/?engine=v3&login=1', address.origin);
     }
 
-    function encodeV3Packet(header, bytes) {
+    function encodeV3Packet(header, bytes, { align = false } = {}) {
         const fields = (textEncoder ??= new TextEncoder()).encode(JSON.stringify(header));
-        if (fields.length > HEADER_LIMIT) throw new RangeError('消息头大小无效');
+        const padding = align ? (8 - (4 + fields.length) % 8) % 8 : 0;
+        const size = fields.length + padding;
+        if (size > HEADER_LIMIT) throw new RangeError('消息头大小无效');
         const input = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        const buffer = new ArrayBuffer(4 + fields.length + input.length);
-        new DataView(buffer).setUint32(0, fields.length, true);
+        const buffer = new ArrayBuffer(4 + size + input.length);
+        new DataView(buffer).setUint32(0, size, true);
         const packet = new Uint8Array(buffer);
         packet.set(fields, 4);
-        packet.set(input, 4 + fields.length);
+        packet.fill(32, 4 + fields.length, 4 + size);
+        packet.set(input, 4 + size);
         return buffer;
     }
 
@@ -168,29 +171,29 @@
         }
 
         async bind(base, code, { beforeActivate, takeover = false } = {}) {
-            if (this.socket) throw new Error('Python 后端连接正在使用');
+            if (this.socket) throw new Error('本地后端连接正在使用');
             const address = new URL('/api/v3/session', base);
             if (!['127.0.0.1', '[::1]', 'localhost'].includes(address.hostname))
-                throw new Error('Python 后端地址必须指向本机');
+                throw new Error('本地后端地址必须指向本机');
             const ws = this.socket = new this.WebSocketClass(address.href.replace(/^http/, 'ws'));
             ws.binaryType = 'arraybuffer';
             await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => { ws.close(); reject(new Error('Python 后端连接超时')); }, 4000);
+                const timer = setTimeout(() => { ws.close(); reject(new Error('本地后端连接超时')); }, 4000);
                 ws.onopen = () => { clearTimeout(timer); resolve(); };
                 ws.onmessage = ({ data }) => this.receive(ws, data);
                 ws.onclose = () => {
                     clearTimeout(timer);
                     this.closeSocket(ws);
-                    reject(new Error('Python 后端连接断开'));
+                    reject(new Error('本地后端连接断开'));
                 };
             });
             let paired = false;
             try {
                 const { header: reply } = await this.request({ cmd: 'pair', code, resume: this.session, takeover,
-                    captureReplay: true, rawLineProjection: true });
+                    captureReplay: true, captureFeed: true, rawLineProjection: true });
                 paired = true;
                 if (beforeActivate) await beforeActivate();
-                if (ws !== this.socket || ws.readyState !== 1) throw new Error('Python 后端连接断开');
+                if (ws !== this.socket || ws.readyState !== 1) throw new Error('本地后端连接断开');
                 if (this.session !== reply.session) this.clearedAt = undefined;
                 this.session = reply.session;
                 this.instance = reply.instance;
@@ -201,9 +204,10 @@
                 this.strictCaptureProjection = reply.strictCaptureProjection === true;
                 this.captureArchive = Boolean(reply.captureReplay);
                 this.captureRetention = reply.captureReplay?.retention === true;
+                this.captureFeed = reply.captureReplay?.feed === true;
                 this.replaying = reply.captureReplay?.pending === true;
                 this.setState('bound');
-                if (this.replaying) await this.replayCapture(ws, reply.sources ?? []);
+                if (this.replaying) await this.replayCapture(ws, reply.sources ?? [], reply.captureReplay.fairSources === true);
                 else for (const item of reply.sources ?? []) this.sources.get(item.id)?.restore(item);
                 return reply;
             } catch (error) {
@@ -218,10 +222,11 @@
                     this.onCaptureReplay?.(null);
                     for (const source of this.sources.values()) source.completeReplayFormat();
                 }
+                if (ws === this.socket) this.startCaptureFeed();
             }
         }
 
-        async replayCapture(socket, sources) {
+        async replayCapture(socket, sources, fairSources = false) {
             let cursors = {};
             const active = new Map();
             for (const item of sources) {
@@ -232,25 +237,11 @@
             }
             let processed = 0;
             for (;;) {
-                const { header, payload } = await this.request({ cmd: 'capture-replay', cursors });
-                for (const stream of header.gaps) active.get(stream)?.[0].replayGap(header.floors[stream] - 1);
-                let offset = 0, started = performance.now();
-                for (const length of header.lengths) {
-                    if (!Number.isSafeInteger(length) || length < 6 || offset + length > payload.length)
-                        throw new Error('后端恢复记录长度无效');
-                    const packet = decodeV3Packet(payload.subarray(offset, offset + length));
-                    active.get(packet.header.stream)?.[0].receive(packet.header, packet.payload, true);
-                    offset += Math.ceil(length / 8) * 8;
-                    processed++;
-                    // The final batch precedes live WebSocket messages. Apply it in
-                    // this turn so those live events cannot overtake the replay.
-                    if (!header.live && performance.now() - started >= 6) {
-                        await new Promise(resolve => root.setTimeout(resolve, 0));
-                        if (socket !== this.socket) throw new Error('恢复采集时后端已掉线');
-                        started = performance.now();
-                    }
-                }
-                if (offset !== payload.length) throw new Error('后端恢复记录长度不一致');
+                const { header, payload } = await this.request({ cmd: 'capture-replay', cursors,
+                    ...(fairSources && { fairSources }) });
+                // Legacy servers push live events immediately after the final replay response.
+                await this.applyCaptureBatch(socket, header, payload, active, !header.live || this.captureFeed);
+                processed += header.lengths.length;
                 cursors = header.cursors;
                 if (header.live) {
                     for (const [stream, [source, item]] of active) {
@@ -269,10 +260,60 @@
             }
         }
 
+        async applyCaptureBatch(socket, header, payload, active, mayYield) {
+            if (socket !== this.socket) throw new Error('交付采集数据时后端已掉线');
+            for (const [stream, cursor] of Object.entries(header.cleared ?? {})) {
+                const source = active.get(stream)?.[0];
+                if (source?.stream === stream) source.lastCursor = Math.max(cursor, source.lastCursor ?? 0);
+            }
+            for (const stream of header.gaps) {
+                const source = active.get(stream)?.[0], cursor = header.floors[stream] - 1;
+                if (source?.stream === stream && cursor > (source.lastCursor ?? 0)) source.replayGap(cursor);
+            }
+            let offset = 0, started = performance.now();
+            for (const length of header.lengths) {
+                if (!Number.isSafeInteger(length) || length < 6 || offset + length > payload.length)
+                    throw new Error('后端采集记录长度无效');
+                const packet = decodeV3Packet(payload.subarray(offset, offset + length));
+                active.get(packet.header.stream)?.[0].receive(packet.header, packet.payload, true);
+                offset += Math.ceil(length / 8) * 8;
+                if (mayYield && performance.now() - started >= 6) {
+                    await new Promise(resolve => root.setTimeout(resolve, 0));
+                    if (socket !== this.socket) throw new Error('交付采集数据时后端已掉线');
+                    started = performance.now();
+                }
+            }
+            if (offset !== payload.length) throw new Error('后端采集记录长度不一致');
+        }
+
+        startCaptureFeed() {
+            const socket = this.socket;
+            if (!this.captureFeed || !socket || this.replaying || this.captureFeedSocket === socket) return;
+            this.captureFeedSocket = socket;
+            void this.readCaptureFeed(socket).catch(() => {
+                if (socket === this.socket && !this.releasing) socket.close(4011, 'Capture feed interrupted');
+            }).finally(() => {
+                if (this.captureFeedSocket === socket) this.captureFeedSocket = null;
+            });
+        }
+
+        async readCaptureFeed(socket) {
+            while (socket === this.socket && !this.releasing) {
+                const active = new Map();
+                for (const source of this.sources.values()) {
+                    if (source.stream && !source.opening) active.set(source.stream, [source]);
+                }
+                if (!active.size) return;
+                const cursors = Object.fromEntries([...active].map(([stream, [source]]) => [stream, source.lastCursor ?? 0]));
+                const { header, payload } = await this.request({ cmd: 'capture-next', cursors });
+                await this.applyCaptureBatch(socket, header, payload, active, true);
+            }
+        }
+
         request(header, bytes, { timeout = 10000, signal } = {}) {
             if (signal?.aborted) return Promise.reject(signal.reason);
             const ws = this.socket;
-            if (ws?.readyState !== 1) return Promise.reject(new Error('Python 后端未在线'));
+            if (ws?.readyState !== 1) return Promise.reject(new Error('本地后端未在线'));
             const id = ++this.nextId;
             return new Promise((resolve, reject) => {
                 const finish = (ok, value) => {
@@ -283,7 +324,7 @@
                     else reject(value);
                 };
                 const abort = () => finish(false, signal.reason);
-                const timer = setTimeout(() => finish(false, new Error('Python 后端响应超时')), timeout);
+                const timer = setTimeout(() => finish(false, new Error('本地后端响应超时')), timeout);
                 this.pending.set(id, finish);
                 signal?.addEventListener('abort', abort, { once: true });
                 try {
@@ -311,7 +352,7 @@
         closeSocket(ws) {
             if (ws !== this.socket) return;
             this.socket = null;
-            for (const pending of this.pending.values()) pending(false, new Error('Python 后端连接断开'));
+            for (const pending of this.pending.values()) pending(false, new Error('本地后端连接断开'));
             if (this.session && !this.releasing) {
                 for (const source of this.sources.values()) source.detached();
                 this.setState('offline');
@@ -337,7 +378,7 @@
                 if (this.socket?.readyState === 1 && !response?.ok && response?.status !== 403)
                     await this.request({ cmd: 'release' });
                 else if (response && !response.ok && ![403, 404, 405].includes(response.status))
-                    throw new Error('Python 后端未能释放会话');
+                    throw new Error('本地后端未能释放会话');
                 this.session = null;
                 this.socket?.close();
                 this.setState('browser');
@@ -382,7 +423,7 @@
         }
 
         async runAnalysis(task, { signal } = {}) {
-            if (this.state !== 'bound') throw new Error('Python 后端未在线');
+            if (this.state !== 'bound') throw new Error('本地后端未在线');
             const { session, socket } = this;
             const started = performance.now();
             const body = encodeAnalysisJob(compactAnalysisTask(task));
@@ -395,13 +436,19 @@
             });
             if (!response.ok) {
                 const detail = await response.json().catch(() => ({}));
+                if (response.status === 403 && detail.code === 'analysis-session-inactive' &&
+                    socket && socket === this.socket && session === this.session && !this.releasing) {
+                    // The HTTP rejection can arrive before the WebSocket close event.
+                    socket.close();
+                    this.closeSocket(socket);
+                }
                 if (detail.code === 'protocol-schema-unsupported' && task.kind === 'protocol-decode')
                     this.unsupportedProtocols.add(task.schema);
-                throw Object.assign(new Error(detail.error || `Python 分析请求失败 (${response.status})`),
+                throw Object.assign(new Error(detail.error || `后端分析请求失败 (${response.status})`),
                     { code: detail.code });
             }
             const buffer = await response.arrayBuffer();
-            if (socket !== this.socket || session !== this.session) throw new Error('Python 后端会话已更换');
+            if (socket !== this.socket || session !== this.session) throw new Error('本地后端会话已更换');
             const result = decodeAnalysisJob(buffer);
             this.onAnalysisTiming?.({ kind: task.kind, started, encodeMs: encoded - started,
                 totalMs: performance.now() - started, inputBytes: body.byteLength, outputBytes: buffer.byteLength,
@@ -431,7 +478,7 @@
             }, bytes);
             const samples = bytes.length / frameLength * channels;
             if (header.samples !== samples || !payload || payload.byteLength !== samples * 8)
-                throw new Error('Python 返回的数值数组长度与原始帧不一致');
+                throw new Error('后端返回的数值数组长度与原始帧不一致');
             const aligned = payload.byteOffset % 8 ? payload.slice() : payload;
             return new Float64Array(aligned.buffer, aligned.byteOffset, samples);
         }
@@ -517,7 +564,11 @@
                 if (this.client.state === 'bound') await this.client.request({ cmd: 'close', source: this.id }).catch(() => {});
                 this.statusCallback?.(false, error);
                 throw error;
-            } finally { this.opening = false; this.early = null; }
+            } finally {
+                this.opening = false;
+                this.early = null;
+                this.client.startCaptureFeed?.();
+            }
         }
 
         receive(header, payload, replay = false) {
@@ -705,30 +756,35 @@
             const grid = waveletResolutionGrid(task);
             const { key, first, samples } = task.liveBlocks ?? {};
             const magnitudeOnly = task.liveBlocks?.magnitude === true;
-            const end = first + (samples?.length ?? task.values.length);
+            const end = first + (task.pcmRead ? task.pcmRead.end - task.pcmRead.first : samples?.length ?? task.values.length);
             const previous = key && this.previous?.key === key ? this.previous.end : first;
             const payloadFirst = previous > first && previous < end ? previous : first;
             const send = async begin => {
-                const values = samples?.read(begin - first) ?? task.values.subarray(Number.isFinite(first) ? begin - first : 0);
+                const values = task.pcmRead ? undefined :
+                    samples?.read(begin - first) ?? task.values.subarray(Number.isFinite(first) ? begin - first : 0);
                 return this.client.request({
                     cmd: 'wavelet', rate: task.rate, visibleStart: task.visibleStart, visibleLength: task.visibleLength,
                     cuts: task.cuts, edgeExtension: task.edgeExtension, removeDc: task.removeDc,
-                    frequencyScale: grid.frequencyScale, frequencyRows: grid.rows, magnitudeOnly,
-                    ...(key && { windowStream: key, inputFirst: first, inputEnd: end, payloadFirst: begin })
+                    frequencyScale: grid.frequencyScale,
+                    frequencyRows: task.frequencyBand ? task.frequencyRows ?? 0 : grid.rows,
+                    ...(task.frequencyBand && { frequencyBand: task.frequencyBand }), magnitudeOnly,
+                    ...(task.pcmRead ? { pcmRead: task.pcmRead } : key && {
+                        windowStream: key, inputFirst: first, inputEnd: end, payloadFirst: begin
+                    })
                 }, values, options);
             };
             const { header, payload } = await send(payloadFirst).catch(error => {
                 if (error.code === 'wavelet-resync' && first < payloadFirst) return send(first);
                 throw error;
             });
-            if (key) this.previous = { key, end };
+            if (key && !task.pcmRead) this.previous = { key, end };
             const { lengths, columns, hop } = header;
             const cells = grid.rows * grid.columns;
             const phaseCells = magnitudeOnly && lengths?.[2] === 0 ? 0 : cells;
             const expected = [grid.rows * 8, cells * 8, phaseCells * 8, cells];
             if (!payload || lengths?.length !== expected.length || !expected.every((length, i) => lengths[i] === length) ||
                 payload.byteLength !== expected.reduce((a, b) => a + b) || columns !== grid.columns || hop !== grid.hop)
-                throw new Error('Python 小波网格与当前窗口不一致');
+                throw new Error('后端小波网格与当前窗口不一致');
             const aligned = payload.byteOffset % 8 ? payload.slice() : payload;
             const { buffer, byteOffset } = aligned, begin = byteOffset + expected[0];
             const frequencies = new Float64Array(buffer, byteOffset, grid.rows);

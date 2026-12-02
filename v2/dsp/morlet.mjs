@@ -91,8 +91,8 @@ export class MorletTransform {
     bankBytes = 0;
     maxBankBytes = 96 * 1024 * 1024;
 
-    bank(size, hop, rate, frequencies, frequencyScale) {
-        const key = [size, hop, rate, frequencyScale, frequencies.length, frequencies[0], frequencies.at(-1)].join('/');
+    bank(size, hop, rate, frequencies, frequencyScale, frequencyCenters) {
+        const key = [size, hop, rate, frequencyScale, frequencies.length, frequencies[0], frequencies.at(-1), frequencyCenters].join('/');
         if (this.banks.has(key)) {
             const cached = this.banks.get(key);
             this.banks.delete(key);
@@ -146,7 +146,8 @@ export class MorletTransform {
     }
 
     *evaluate({ values, rate, visibleStart = 0, visibleLength = values.length - visibleStart,
-        cuts = [], edgeExtension = 'mirror', removeDc = false, frequencyScale = 'log', frequencyRows = 0 } = {}, streaming) {
+        cuts = [], edgeExtension = 'mirror', removeDc = false, frequencyScale = 'log', frequencyRows = 0,
+        frequencyCenters } = {}, streaming) {
         if (!(rate > 0 && Number.isFinite(rate)) || !Number.isSafeInteger(visibleStart) ||
             !Number.isSafeInteger(visibleLength) || visibleStart < 0 || visibleLength < 0 ||
             visibleStart + visibleLength > values.length || !['mirror', 'zero', 'hold'].includes(edgeExtension) ||
@@ -155,20 +156,25 @@ export class MorletTransform {
         const nyquist = rate / 2, low = minimumCycles * support * rate / visibleLength;
         const high = nyquist - rate / visibleLength, octaves = Math.log2(high / low);
         const automaticRows = Math.min(96, Math.max(2, Math.ceil(octaves * (7 + Math.log2(visibleLength) / 2))));
-        const rows = visibleLength >= 16 && octaves > 0 ? Math.min(frequencyRows || automaticRows, fftSizeFor(visibleLength) / 2 + 1) : 0;
-        const hop = morletHop(visibleLength);
-        const columns = Math.ceil(visibleLength / hop), cells = rows * columns;
-        const frequencies = Float64Array.from({ length: rows }, (_, i) => {
-            if (i === rows - 1) return high;
-            const ratio = i / (rows - 1);
+        const maximumRows = visibleLength >= 16 && octaves > 0 ? fftSizeFor(visibleLength) / 2 + 1 : 0;
+        if (frequencyCenters !== undefined && (!(frequencyCenters instanceof Float64Array) ||
+            frequencyCenters.length === 1 || frequencyCenters.length > maximumRows ||
+            frequencyCenters.some((f, i) => !Number.isFinite(f) || f < low || f > high || (i && f <= frequencyCenters[i - 1]))))
+            throw new RangeError('Invalid wavelet frequency centers');
+        const defaultRows = Math.min(frequencyRows || automaticRows, maximumRows);
+        const frequencies = frequencyCenters ?? Float64Array.from({ length: defaultRows }, (_, i) => {
+            if (i === defaultRows - 1) return high;
+            const ratio = i / (defaultRows - 1);
             return frequencyScale === 'linear' ? low + ratio * (high - low) : low * 2 ** (ratio * octaves);
         });
+        const rows = frequencies.length, hop = morletHop(visibleLength);
+        const columns = Math.ceil(visibleLength / hop), cells = rows * columns;
         const magnitude = new Float64Array(cells).fill(NaN), phase = new Float64Array(cells).fill(NaN);
         const reference = new Uint8Array(cells), runs = [];
         const result = { columns, hop, frequencies, magnitude, phase, reference, runs, peak: 0 };
         if (!rows) return result;
         const columnAt = index => Math.max(0, Math.min(columns, Math.ceil((index - visibleStart) / hop)));
-        const padding = Math.ceil(support * rate / low);
+        const padding = Math.ceil(support * rate / frequencies[0]);
         let dcReference = 0, dcDelta = 0, dcCount = 0;
         if (removeDc) for (let i = visibleStart; i < visibleStart + visibleLength; i++) {
             if (!Number.isFinite(values[i])) continue;
@@ -186,7 +192,7 @@ export class MorletTransform {
             const alignment = ((start - visibleStart - left) % hop + hop) % hop;
             const offset = alignment + left, stop = offset + length;
             const size = fftSizeFor(Math.max(hop, 2 * (stop + right)));
-            const bank = this.bank(size, hop, rate, frequencies, frequencyScale);
+            const bank = this.bank(size, hop, rate, frequencies, frequencyScale, frequencyCenters);
             const { padded, forward, real, imag, filters } = bank;
             const tiles = (!dc || Number.isFinite(dcDelta)) ? streaming?.prepare(bank, hop, rate, frequencies, columns) : null;
             padded.set(values.subarray(start, end), offset);

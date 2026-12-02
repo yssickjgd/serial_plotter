@@ -4,11 +4,12 @@
     const limits = typeof module !== 'undefined' ? require('./projectLimits').PROJECT_LIMITS : S.Limits;
     const fftWindows = typeof module !== 'undefined' ? require('./spectrum').FFT_WINDOWS : S.FFT_WINDOWS;
     const { normalizeAxisNumberSettings } = typeof module !== 'undefined' ? require('./plotMath') : S;
+    const { parseComputeWindowPoints } = typeof module !== 'undefined' ? require('./configValidation') : S;
     const { waveletSupportsPhase, waveletMaxFrequencyRows, waveletTimeStrides } = typeof module !== 'undefined' ? require('./wavelet') : S;
     const maxBins = limits.maxPlotWindowPoints;
     const [maxWaveletTimeStride] = waveletTimeStrides(limits.maxPoints);
     const colors = limits.defaultChannelColors;
-    const maxFftOverlap = 75;
+    const { maxFftOverlap } = limits;
     function spectrumSegmentSize(windowPoints, overlap) {
         let size = 8;
         for (let next = 2 * size; next <= windowPoints; next *= 2) {
@@ -78,7 +79,7 @@
         freqXScale = 'hz-log', phaseUnit = 'radians', phaseUnwrap = true, phaseYAuto = true,
         phaseYMin = phaseUnit === 'radians' ? -Math.PI : -180, phaseYMax = phaseUnit === 'radians' ? Math.PI : 180,
         coherenceYAuto = false, coherenceYMin = 0, coherenceYMax = 1,
-        fftOverlap = 50, fftWindow = 'hann', fftRemoveDc = true, ...settings }) {
+        fftOverlap = 50, fftWindow = 'hann', fftRemoveDc = true, ...settings }, windowOptions) {
         requireValue(Array.isArray(pairs) && pairs.length >= 1 && pairs.length <= limits.maxTotalChannels, 'XY 通道组数量无效');
         const groups = Array.from(pairs, (item, i) => {
             object(item);
@@ -86,7 +87,7 @@
             requireValue(typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color), '轨迹颜色需要六位十六进制色值');
             return { x: channel(x), y: channel(y), color, visible: flag(visible) };
         });
-        range(xMin, xMax, 'X 轴范围'); range(yMin, yMax, 'Y 轴范围');
+        range(xMin, xMax, '横轴范围'); range(yMin, yMax, '纵轴范围');
         range(gainYMin, gainYMax, '幅度比纵轴范围');
         requireValue(gainUnit !== 'ratio-log' || gainYAuto || gainYMin >= 0, '对数纵轴的自定义最小值不能小于 0');
         range(gainDbYMin, gainDbYMax, 'dB 增益纵轴范围');
@@ -94,7 +95,7 @@
         range(coherenceYMin, coherenceYMax, '相干度纵轴范围');
         requireValue(Number.isInteger(fftOverlap) && fftOverlap >= 0 && fftOverlap <= maxFftOverlap,
             '分段重叠率必须是 0 至 ' + maxFftOverlap + ' 的整数');
-        return { pairs: groups, viewMode: choice(viewMode, ['trajectory', 'gain', 'phase', 'coherence'], '视图模式'),
+        return { pairs: groups, viewMode: choice(viewMode, ['trajectory', 'gain', 'phase', 'coherence'], '绘图模式'),
             traceMode: choice(traceMode, ['line', 'points', 'both'], '轨迹样式'),
             equalAspect: flag(equalAspect), xAuto: flag(xAuto), yAuto: flag(yAuto), xMin, xMax, yMin, yMax,
             ...normalizeAxisNumberSettings(settings),
@@ -105,7 +106,7 @@
             phaseUnit: choice(phaseUnit, ['degrees', 'radians'], '相位单位'), phaseUnwrap: flag(phaseUnwrap),
             phaseYAuto: flag(phaseYAuto), phaseYMin, phaseYMax,
             coherenceYAuto: flag(coherenceYAuto), coherenceYMin, coherenceYMax,
-            fftOverlap,
+            fftOverlap, computeWindowPoints: parseComputeWindowPoints(settings.computeWindowPoints ?? 0, windowOptions),
             fftWindow: choice(fftWindow, fftWindows, 'FFT 窗函数'), fftRemoveDc: flag(fftRemoveDc) };
     }
     function normalizeHistogram({ channel: index = 0, color = '#ffffff', mode = 'fixed', scale = 'count', match = 'exact', tieBreak = 'lower', values = [0, 1],
@@ -127,14 +128,14 @@
         const oldEqual = legacyClosure(equalSides, count + 1);
         const oldEdges = legacyClosure(edgeSides, bounds.length, bounds);
         const legacy = mode === 'edges' ? oldEdges ?? oldEqual : oldEqual ?? oldEdges;
-        range(yPercentMin, yPercentMax, '百分比 Y 轴范围');
-        if (yCountMin !== null || yCountMax !== null) range(yCountMin, yCountMax, '频数 Y 轴范围');
+        range(yPercentMin, yPercentMax, '百分比 纵轴范围');
+        if (yCountMin !== null || yCountMax !== null) range(yCountMin, yCountMax, '频数 纵轴范围');
         return { channel: channel(index), color, mode: choice(mode, ['fixed', 'equal', 'edges'], '分组方式'),
             scale: choice(scale, ['count', 'percent'], '纵轴单位'), values: [...values],
             match: choice(match, ['exact', 'nearest'], '匹配方式'), tieBreak: choice(tieBreak, ['lower', 'higher'], '等距时取值'),
             min, max, count, edges: bounds,
             closure: choice(closure === undefined ? legacy ?? 'leftClosed' : closure, ['leftClosed', 'rightClosed'], '区间开闭'),
-            yRange: choice(yRange === 'fixed' ? 'manual' : yRange, ['auto', 'manual'], 'Y 轴策略'),
+            yRange: choice(yRange === 'fixed' ? 'manual' : yRange, ['auto', 'manual'], '纵轴策略'),
             yPercentMin, yPercentMax, yCountMin, yCountMax,
             ...normalizeAxisNumberSettings(settings),
             underflow: flag(underflow), overflow: flag(overflow) };
@@ -148,41 +149,78 @@
         ['haar', 'Haar'], ['gaus1', 'Gaussian 一阶导数'], ['mexicanHat', 'Mexican Hat'],
         ['db4', 'Daubechies'], ['sym4', 'Symlet'], ['coif2', 'Coiflet'], ['meyer', 'Meyer']
     ];
-    const waveletViews = [['magnitude', '小波幅度图'], ['signed', '有符号系数图'], ['phase', '小波相位图']];
+    const waveletViews = [['spectrogram', '频谱图'], ['phaseSpectrogram', '相谱图'], ['magnitude', '小波幅度图'], ['signed', '有符号系数图'], ['phase', '小波相位图']];
+    const isStftMode = mode => mode === 'spectrogram' || mode === 'phaseSpectrogram';
+    const isPhaseHeatmap = mode => mode === 'phase' || mode === 'phaseSpectrogram';
     const waveletCoefficientMode = basis => waveletSupportsPhase(basis) ? 'phase' : 'signed';
 
     const waveletEdgeExtensions = [['mirror', '镜像'], ['zero', '0 填充'], ['hold', '端点保持']];
 
+    const stftPhaseReferences = [['center', '窗口中心'], ['start', '窗口最旧样点'],
+        ['end', '窗口最新样点'], ['dominant', '相对主频相位']];
     function normalizeWavelet({ channel: index = 0, basis = 'morlet', viewMode = 'magnitude', phaseUnit = 'radians', edgeExtension = 'mirror',
         freezeXOnZoom = false, showEdgeHatching = true, removeDc = false, frequencyRows = 0, timeColumns = 0, timeStride = 0,
-        yAuto = true, yMin = 1, yMax = 500, frequencyScale = !yAuto && yMin === 0 ? 'linear' : 'log', ...settings }) {
+        pixelScaleMode = 'auto', pixelMin = 0, pixelMax = 1, pixelSignedMin = -1, pixelSignedMax = 1,
+        yAuto = true, yMin = 1, yMax = 500, frequencyScale = !yAuto && yMin === 0 ? 'linear' : 'log',
+        stftOverlap = 75, stftWindow = 'hann', stftRemoveDc = true, stftPhaseReference = 'center',
+        stftYAuto = true, stftYMin = 1, stftYMax = 500, stftFrequencyScale = 'log',
+        stftPixelScaleMode = 'auto', stftPixelMin, stftPixelMax, stftMagnitudeScale, ...settings }, windowOptions) {
         choice(basis, waveletBases.map(([value]) => value), '小波基');
-        choice(viewMode, waveletViews.map(([value]) => value), '小波显示模式');
-        if (viewMode !== waveletCoefficientMode(basis)) viewMode = 'magnitude';
+        choice(viewMode, waveletViews.map(([value]) => value), '绘图模式');
+        if (!isStftMode(viewMode) && viewMode !== waveletCoefficientMode(basis)) viewMode = 'magnitude';
         requireValue(frequencyRows === 0 || (Number.isInteger(frequencyRows) && frequencyRows >= 2 &&
             frequencyRows <= waveletMaxFrequencyRows(limits.maxPoints)), '小波频率行数超出范围');
         requireValue(Number.isInteger(timeColumns) && timeColumns >= 0 && timeColumns <= limits.maxPoints,
             '小波时间列数须为 0 至 ' + limits.maxPoints + ' 的整数');
         requireValue(Number.isInteger(timeStride) && timeStride >= 0 && timeStride <= maxWaveletTimeStride,
             '小波时间步长须为 0 至 ' + maxWaveletTimeStride + ' 的整数');
-        range(yMin, yMax, '频率范围');
-        requireValue(yMin >= 0 && (frequencyScale !== 'log' || yMin > 0 || yAuto), '频率范围不能为负，对数最小值须大于 0');
+        range(yMin, yMax, '纵轴范围');
+        requireValue(yMin >= 0 && (frequencyScale !== 'log' || yMin > 0 || yAuto), '纵轴频率范围不能为负，对数最小值须大于 0');
+        range(pixelMin, pixelMax, '像素轴幅度范围');
+        range(pixelSignedMin, pixelSignedMax, '像素轴系数范围');
+        requireValue(pixelMin >= 0, '像素轴幅度最小值不能小于 0');
+        range(stftYMin, stftYMax, 'STFT 纵轴范围');
+        requireValue(stftYMin >= 0 && (stftFrequencyScale !== 'log' || stftYMin > 0 || stftYAuto),
+            'STFT 纵轴范围不能为负，对数最小值须大于 0');
+        const legacyDb = stftMagnitudeScale === 'db10' ? 10 : stftMagnitudeScale === 'db20' ? 20 : 0;
+        if (stftPixelMin === undefined) stftPixelMin = legacyDb ? -80 : 0;
+        if (stftPixelMax === undefined) stftPixelMax = legacyDb ? 20 : 1;
+        range(stftPixelMin, stftPixelMax, 'STFT 像素轴范围');
+        if (legacyDb) {
+            stftPixelMin = 10 ** (stftPixelMin / legacyDb);
+            stftPixelMax = Math.min(Number.MAX_VALUE, 10 ** (stftPixelMax / legacyDb));
+            if (!(stftPixelMin < stftPixelMax)) { stftPixelMin = 0; stftPixelMax ||= 1; }
+        }
+        requireValue(Number.isInteger(stftOverlap) && stftOverlap >= 0 && stftOverlap <= maxFftOverlap,
+            '分段重叠率必须是 0 至 ' + maxFftOverlap + ' 的整数');
+        const computeWindowPoints = parseComputeWindowPoints(settings.computeWindowPoints ?? 0,
+            { ...windowOptions, label: '小波窗口采样点数' });
+        const stftWindowPoints = parseComputeWindowPoints(settings.stftWindowPoints ?? 0,
+            { ...windowOptions, label: 'STFT 窗口采样点数' });
+        if (computeWindowPoints) timeColumns = Math.min(timeColumns, computeWindowPoints);
         return { channel: channel(index), basis, viewMode,
             phaseUnit: choice(phaseUnit, ['degrees', 'radians'], '数值单位'),
             edgeExtension: choice(edgeExtension, waveletEdgeExtensions.map(([key]) => key), '时域延拓策略'),
             freezeXOnZoom: flag(freezeXOnZoom), showEdgeHatching: flag(showEdgeHatching), removeDc: flag(removeDc),
-            frequencyRows, timeColumns, timeStride: timeColumns ? 0 : timeStride,
+            computeWindowPoints, frequencyRows, timeColumns, timeStride: timeColumns ? 0 : timeStride,
+            pixelScaleMode: choice(pixelScaleMode, ['auto', 'manual'], '像素轴策略'), pixelMin, pixelMax, pixelSignedMin, pixelSignedMax,
             frequencyScale: choice(frequencyScale, ['linear', 'log'], '纵轴刻度'), yAuto: flag(yAuto), yMin, yMax,
+            stftWindowPoints, stftOverlap, stftWindow: choice(stftWindow, fftWindows, 'FFT 窗函数'), stftRemoveDc: flag(stftRemoveDc),
+            stftPhaseReference: choice(stftPhaseReference, stftPhaseReferences.map(([key]) => key), '相位参考'),
+            stftFrequencyScale: choice(stftFrequencyScale, ['linear', 'log'], 'STFT 纵轴刻度'),
+            stftYAuto: flag(stftYAuto), stftYMin, stftYMax,
+            stftPixelScaleMode: choice(stftPixelScaleMode, ['auto', 'manual'], 'STFT 像素轴策略'), stftPixelMin, stftPixelMax,
             ...normalizeAxisNumberSettings(settings) };
     }
-    function normalize(type, settings = {}) {
+    function normalize(type, settings = {}, windowOptions) {
         object(settings);
-        if (type === 'xy') return normalizeXY(settings);
+        if (type === 'xy') return normalizeXY(settings, windowOptions);
         if (type === 'histogram') return normalizeHistogram(settings);
-        if (type === 'wavelet') return normalizeWavelet(settings);
+        if (type === 'wavelet') return normalizeWavelet(settings, windowOptions);
         throw new Error('未知的分析控件类型');
     }
     S.AnalysisSettings = { normalize, equalEdges, spectrumSegmentSize, spectrumYRangeKey, maxFftOverlap, histogramYBounds,
-        waveletBases, waveletViews, waveletCoefficientMode, waveletEdgeExtensions };
+        waveletBases, waveletViews, waveletCoefficientMode, waveletEdgeExtensions, isStftMode, isPhaseHeatmap,
+        stftPhaseReferences };
     if (typeof module !== 'undefined') module.exports = { AnalysisSettings: S.AnalysisSettings };
 })(globalThis);

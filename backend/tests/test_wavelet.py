@@ -5,6 +5,7 @@ import subprocess
 import unittest
 
 from backend.wavelet import MorletTransform
+from backend.wavelet_jobs import wavelet_job
 import numpy as np
 
 
@@ -126,6 +127,21 @@ class MorletTest(unittest.TestCase):
         self.assert_equivalent(actual, expected)
         if transform.engine == "cpu":
             self.assertTrue(transform.fallback_reason)
+
+    def test_optimized_band_matches_generic_cpu_and_handles_disjoint_request(self):
+        values = signal(4096)
+        values[1500:1530] = np.nan
+        options = dict(frequency_band=[500, 2000], frequency_rows=17, cuts=[2950])
+        expected = wavelet_job(dict(values=values, rate=48000, basis="morlet", cuts=[2950],
+                                    frequencyBand=[500, 2000], frequencyRows=17))
+        for engine in ("cpu", "cuda"):
+            with self.subTest(engine=engine):
+                result = MorletTransform(engine=engine).calculate(values, 48000, **options)
+                self.assertEqual(result["frequencyBand"], [500, 2000])
+                self.assert_equivalent(result, expected)
+        empty = MorletTransform().calculate(values, 48000, frequency_band=[30000, 40000])
+        self.assertEqual(empty["frequencies"].size, 0)
+        self.assertIsNone(empty["frequencyBand"])
 
 
 if __name__ == "__main__":

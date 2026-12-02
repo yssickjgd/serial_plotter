@@ -2,6 +2,50 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { bootApplication } = require('./helpers/widgetAppHarness');
 
+test('the per-widget calculation limit caps FFT input and leaves the waveform presentation window intact', t => {
+    const f = bootApplication({ version: 3, global: { plotWindowSeconds: '.128' }, widgets: [],
+        dataEngine: { mode: 'Data_Array' }, workspaceChannels: { timebases: { primary: { mode: 'fixed', sampleRate: 1000 } } } });
+    t.after(() => f.app.dispose());
+    const widget = f.app.widgets.create({ type: 'wave' });
+    f.app.widgets.activate(widget.id);
+    for (let i = 0; i < 128; i++) widget.source.frames.append([i], undefined, '', i + 1, i);
+    assert.match(f.get('plot-window-label').textContent, /呈现窗口时长/);
+    f.change('plot-compute-window-points', '32');
+    assert.equal(widget.view.plotWindowPoints, 128);
+    assert.deepEqual({ ...widget.view._frequencyInputRange() }, { start: 96, end: 128 });
+    assert.equal(f.app.getConfig().widgets[0].settings.computeWindowPoints, 32);
+    f.click('btn-pause');
+    widget.view._timeViewportRange = () => ({ start: 16, end: 80 });
+    assert.deepEqual({ ...widget.view._frequencyInputRange() }, { start: 48, end: 80 });
+    f.change('plot-compute-window-points', '0');
+    assert.deepEqual({ ...widget.view._frequencyInputRange() }, { start: 16, end: 80 });
+});
+
+test('analysis window inputs are independent and reducing the wavelet points clamps its saved and editable time columns', t => {
+    const f = bootApplication({ version: 3, global: { plotWindowSeconds: '1.5' },
+        widgets: [], dataEngine: { mode: 'Data_Array' } });
+    t.after(() => f.app.dispose());
+    const xy = f.app.widgets.create({ type: 'xy' });
+    const wavelet = f.app.widgets.create({ type: 'wavelet', settings: { timeColumns: 300 } });
+    f.app.widgets.activate(xy.id);
+    f.change('xy-computeWindowPoints', '128');
+    assert.equal(xy.settings.computeWindowPoints, 128);
+    f.app.widgets.activate(wavelet.id);
+    f.change('wavelet-computeWindowPoints', '96');
+    assert.equal(wavelet.view.windowPoints, 1500);
+    assert.equal(wavelet.settings.timeColumns, 96);
+    assert.equal(f.get('wavelet-timeColumns').max, '96');
+    assert.equal(f.get('wavelet-timeColumns-number').max, '96');
+    f.change('wavelet-timeColumns-number', '97');
+    assert.equal(wavelet.settings.timeColumns, 96);
+    const config = f.app.getConfig();
+    assert.equal(config.global.plotWindowSeconds, '1.5');
+    const restored = bootApplication(config);
+    t.after(() => restored.app.dispose());
+    assert.equal(restored.app.widgets.widgets.get(xy.id).settings.computeWindowPoints, 128);
+    assert.equal(restored.app.widgets.widgets.get(wavelet.id).settings.computeWindowPoints, 96);
+});
+
 test('shared window seconds follow each source clock and can exceed 65536 retained samples', async t => {
     const f = bootApplication({ version: 3, global: { maxPoints: '300000', plotWindowSeconds: '2.5' },
         widgets: [], dataEngine: { mode: 'Data_Array' },
@@ -433,4 +477,51 @@ test('legacy dB coefficients and automatic defaults map to combined choices with
     assert.equal(automatic.view.displayMode, 'phase');
     f.app.workspace.activate(wave.id);
     assert.equal(f.get('plot-freq-y-scale').value, 'db10');
+});
+test('waveform FFT overlap is shared between sampled spectral modes', t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const wave = f.app.widgets.create({ type: 'wave' });
+    const enable = f.get('plot-fft-step-enabled'), overlap = f.get('plot-fft-overlap');
+    const slider = f.get('plot-fft-overlap-slider'), group = f.get('plot-spectrum-settings');
+    assert.equal(f.get('plot-compute-window-control').hidden, true);
+    assert.equal(f.get('plot-view-mode').parentElement.querySelector('label').textContent, '绘图模式');
+    f.change('plot-view-mode', 'frequency');
+    assert.equal(f.get('plot-compute-window-control').hidden, false);
+    assert.equal(group.hidden, false);
+    assert.equal(enable.checked, false);
+    f.change(enable.id, true);
+    assert.equal(overlap.value, '50');
+    assert.equal(slider.parentElement, overlap.parentElement);
+    f.change(overlap.id, '0');
+    assert.equal(wave.settings.plotFftOverlap, 0);
+    assert.equal(slider.value, '0');
+    f.change(overlap.id, '76');
+    assert.equal(wave.settings.plotFftOverlap, 0);
+    f.change('plot-view-mode', 'phase');
+    assert.equal(overlap.value, '0');
+    f.change(enable.id, false);
+    f.change(enable.id, true);
+    assert.equal(overlap.value, '0');
+    f.change('plot-content', 'response');
+    assert.equal(group.hidden, true);
+    f.change('plot-view-mode', 'time');
+    assert.equal(f.get('plot-compute-window-control').hidden, true);
+    const restored = bootApplication(f.app.getConfig()); t.after(() => restored.app.dispose());
+    const saved = restored.app.widgets.widgets.get(wave.id).settings;
+    assert.deepEqual([saved.plotFftStepEnabled, saved.plotFftOverlap], [true, 0]);
+});
+test('numeric wheel leaves the focused field unchanged and scrolls its pane', t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    f.app.widgets.create({ type: 'wave' });
+    const numeric = f.get('plot-window-points'), pane = f.get('tab-waveform-config');
+    f.window.getComputedStyle = element => ({ overflowY: element === pane ? 'auto' : 'visible', overflowX: 'visible' });
+    Object.defineProperty(pane, 'scrollHeight', { value: pane.clientHeight + 500 });
+    numeric.focus();
+    let prevented = false;
+    f.document.dispatchEvent({ type: 'wheel', target: numeric, deltaY: 40, cancelable: true,
+        preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(pane.scrollTop, 40);
+    assert.equal(f.document.activeElement, numeric);
+    assert.equal(numeric.value, '5');
 });

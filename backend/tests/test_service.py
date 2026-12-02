@@ -10,7 +10,7 @@ from aiohttp import ClientSession, WSServerHandshakeError
 from aiohttp.test_utils import TestServer
 from unittest.mock import patch
 
-from backend.service import STATE, create_app, pack, unpack
+from backend.service import STATE, Source, create_app, pack, unpack
 from backend.job_wire import decode_job, encode_job
 
 
@@ -49,6 +49,13 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         await peer.send_json({"cmd": "pair", "id": 1, "code": "test-code", **kwargs})
         return await peer.receive_json()
 
+    async def analyze_stft(self, session, kind, **fields):
+        auth = {"Authorization": "Bearer " + session}
+        endpoint = self.server.make_url("/api/v3/analysis")
+        async with self.client.post(endpoint, data=encode_job({"kind": kind, **fields}), headers=auth) as response:
+            self.assertEqual(response.status, 200, await response.text(errors="replace") if response.status != 200 else "")
+            return decode_job(await response.read())
+
     async def test_code_and_origin(self):
         self.assertIsNone(self.app[STATE].socket)
         with self.assertRaises(WSServerHandshakeError):
@@ -66,10 +73,11 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         task = encode_job({"kind": "fft", "values": np.array([0., 1., 0., -1.])})
         async with self.client.post(endpoint, data=task) as response:
             self.assertEqual(response.status, 403)
+            self.assertEqual((await response.json())["code"], "analysis-session-inactive")
         async with await self.peer() as peer:
             pair = await self.pair(peer)
             self.assertIn("fft", pair["analysisKinds"])
-            headers = {"Authorization": "Bearer " + pair["session"]}
+            headers = {"Authorization": "Bearer " + pair["session"], "Origin": str(self.server.make_url("/").origin())}
             async with self.client.post(endpoint, data=task, headers=headers) as response:
                 self.assertEqual(response.status, 200)
                 spectrum = decode_job(await response.read())
@@ -77,12 +85,157 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             async with self.client.post(endpoint, data=task,
                                         headers={**headers, "Origin": "https://example.invalid"}) as response:
                 self.assertEqual(response.status, 403)
+                self.assertEqual((await response.json())["code"], "analysis-origin")
             async with self.client.post(endpoint, data=b"bad", headers=headers) as response:
                 self.assertEqual(response.status, 400)
             await peer.send_json({"cmd": "release", "id": 2})
             self.assertTrue((await peer.receive_json())["ok"])
             async with self.client.post(endpoint, data=task, headers=headers) as response:
                 self.assertEqual(response.status, 403)
+                self.assertEqual((await response.json())["code"], "analysis-session-inactive")
+
+    async def test_wavelet_history_reads_backend_pcm_without_an_uploaded_sample_array(self):
+        endpoint = self.server.make_url("/api/v3/analysis")
+        backend = self.app[STATE]
+        source = Source("audio", {"mode": "microphone"})
+        async with await self.peer() as peer:
+            owner = await self.pair(peer)
+            header = {"event": "pcm", "source": source.key, "stream": source.stream, "first": 0, "channels": 2}
+            signal = np.sin(2 * np.pi * np.arange(1024) / 12)
+            backend.publish_capture(source, header, np.column_stack((signal, -signal)).astype("<f4").tobytes())
+            ref = {"stream": source.stream, "epoch": header["pcmEpoch"], "channel": 1, "first": 0, "end": 1024}
+            options = {"basis": "morlet", "rate": 48000, "visibleLength": 1024, "frequencyRows": 4,
+                       "frequencyBand": [2000, 6000], "timeStride": 32, "first": 128, "last": 896}
+            blocks = [{"tile": "pcm-0", "stable": True, "pcmRead": ref, "task": options}]
+            auth = {"Authorization": "Bearer " + owner["session"]}
+            async with self.client.post(endpoint, data=encode_job({"kind": "wavelet-history", "blocks": blocks}),
+                                        headers=auth) as response:
+                self.assertEqual(response.status, 200)
+                block = decode_job(await response.read())[0]
+            self.assertEqual(block["tile"], "pcm-0")
+            result = block["result"]
+            self.assertEqual(list(result["frequencies"][[0, -1]]), [2000, 6000])
+            self.assertEqual(result["computeEngine"], "cpu")
+            self.assertGreater(float(np.nanmax(result["magnitude"])), 0)
+
+    async def test_analysis_rejected_during_compute_can_resume_on_the_same_session(self):
+        from threading import Event
+
+        started, finish = Event(), Event()
+        packet = encode_job({"kind": "fft", "values": np.array([0., 1., 0., -1.])})
+        endpoint = self.server.make_url("/api/v3/analysis")
+
+        def run(*args):
+            started.set()
+            if not finish.wait(5):
+                raise RuntimeError("expected simulated transport closure")
+            return encode_job({"ok": True}), 0
+
+        async with await self.peer() as peer:
+            pair = await self.pair(peer)
+            headers = {"Authorization": "Bearer " + pair["session"]}
+            with patch("backend.service.run_analysis", run):
+                request = asyncio.ensure_future(self.client.post(endpoint, data=packet, headers=headers))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    await peer.close()
+                finally:
+                    finish.set()
+                async with await request as response:
+                    self.assertEqual(response.status, 403)
+                    self.assertEqual((await response.json())["code"], "analysis-session-inactive")
+        async with await self.peer() as recovered:
+            resumed = await self.pair(recovered, code=None, resume=pair["session"])
+            self.assertEqual(resumed["session"], pair["session"])
+            async with self.client.post(endpoint, data=packet, headers=headers) as response:
+                self.assertEqual(response.status, 200)
+
+    async def test_spectrogram_pcm_subscriptions_share_columns_and_keep_independent_cursors(self):
+        backend = self.app[STATE]
+        source = Source("audio", {"mode": "microphone"})
+        endpoint = self.server.make_url("/api/v3/analysis")
+        async with await self.peer() as peer:
+            owner = await self.pair(peer)
+            auth = {"Authorization": "Bearer " + owner["session"]}
+
+            async def analyze(kind, **fields):
+                return await self.analyze_stft(owner["session"], kind, **fields)
+
+            self.assertIn("spectrogram-read", owner["analysisKinds"])
+            settings = dict(sourceKey="audio:channel2:generation1", sampleRate=48000, windowPoints=4,
+                            overlapPercent=50, windowType="rectangular", removeDc=False, retainColumns=16)
+            one = (await analyze("spectrogram-open", **settings))["subscriptionId"]
+            two = (await analyze("spectrogram-open", **settings))["subscriptionId"]
+            self.assertNotEqual(one, two)
+            header = {"event": "pcm", "source": source.key, "stream": source.stream, "first": 100, "channels": 2}
+            values = np.column_stack(([0, 0, 0, 0, 0, 0], [0, 1, 0, -1, 0, 1])).astype("<f4")
+            backend.publish_capture(source, header, values.tobytes())
+            ref = {"stream": source.stream, "epoch": header["pcmEpoch"], "channel": 1, "first": 100, "end": 106}
+            first = await analyze("spectrogram-read", subscriptionId=one, first=0, pcmRead=ref)
+            cached = await analyze("spectrogram-read", subscriptionId=two, first=0)
+            self.assertEqual([column["first"] for column in first["columns"]], [0, 2])
+            self.assertEqual(first["nextFirst"], 4)
+            self.assertEqual(cached["nextFirst"], 4)
+            self.assertEqual(cached["columns"][0]["magnitude"].dtype, np.float32)
+            np.testing.assert_array_equal(cached["columns"][0]["magnitude"], [0, 1, 0])
+            self.assertEqual((await analyze("spectrogram-read", subscriptionId=one, first=0))["columns"], [])
+            await analyze("spectrogram-close", subscriptionId=one)
+
+        async with await self.peer() as resumed:
+            self.assertEqual((await self.pair(resumed, code=None, resume=owner["session"]))["session"], owner["session"])
+            cached = await analyze("spectrogram-read", subscriptionId=two, requestFirst=0, requestEnd=2)
+            self.assertEqual([column["first"] for column in cached["columns"]], [0])
+            await resumed.send_json({"cmd": "capture-clear", "id": 2})
+            self.assertTrue((await resumed.receive_json())["ok"])
+            async with self.client.post(endpoint, data=encode_job({"kind": "spectrogram-read", "subscriptionId": two}),
+                                        headers=auth) as response:
+                self.assertEqual(response.status, 400)
+                self.assertEqual((await response.json())["code"], "spectrogram-subscription-stale")
+
+    async def test_spectrogram_reads_retained_array_samples_after_partial_eviction(self):
+        async with await self.peer() as peer:
+            session = (await self.pair(peer))["session"]
+            settings = {"mode": "serial", "arrayFormat": {"revision": 2, "format": {
+                "header": [171], "footer": [], "channels": 1, "type": "uint16", "littleEndian": True}}}
+            await peer.send_json({"cmd": "open", "id": 2, "source": "array", "settings": settings})
+            while (await peer.receive_json()).get("id") != 2:
+                pass
+            config = dict(sourceKey="array-epoch", sampleRate=1000, windowPoints=2,
+                          overlapPercent=0, removeDc=False)
+            subscription = (await self.analyze_stft(session, "spectrogram-open", **config))["subscriptionId"]
+            journal = self.app[STATE].capture_journal
+            journal.configure(max_bytes=4096, max_events=1, max_frames=16)
+            driver = self.opens[0]
+            driver.on_bytes(b"\xab\x01\x00" * 2)
+            driver.on_bytes(b"\xab\x09\x00" * 2)
+            await peer.receive()
+            second, _ = unpack((await peer.receive()).data)
+            reference = {**second["array"]["waveletInput"], "channel": 0, "first": 0, "end": 4}
+            result = await self.analyze_stft(session, "spectrogram-read", subscriptionId=subscription,
+                                             first=0, arrayRead=reference)
+            self.assertEqual([column["first"] for column in result["columns"]], [0, 2])
+            self.assertTrue(np.isnan(result["columns"][0]["magnitude"]).all())
+            np.testing.assert_array_equal(result["columns"][1]["magnitude"], [9, 0])
+
+    async def test_spectrogram_reads_formula_columns_from_workspace_kernel(self):
+        async with await self.peer() as peer:
+            owner = await self.pair(peer)
+            self.assertIn("workspace-sync", owner["analysisKinds"])
+            session = owner["session"]
+            await self.analyze_stft(session, "workspace-sync", operation="computed", key="computed-1", revision=1,
+                                    first=2, capacity=16, rawChannels=1, names=[],
+                                    definitions=[{"type": "formula", "number": 2, "expression": "CH1 * 2"}],
+                                    columns=[np.array([0., 1., 0., -1.])])
+            config = dict(sourceKey="formula", sampleRate=1000, windowPoints=4, windowType="rectangular", removeDc=False)
+            subscription = (await self.analyze_stft(session, "spectrogram-open", **config))["subscriptionId"]
+            reference = {"key": "computed-1", "token": "1", "computed": True, "channel": 1, "first": 0, "end": 6}
+            result = await self.analyze_stft(session, "spectrogram-read", subscriptionId=subscription,
+                                             first=0, workspaceRead=reference)
+            self.assertEqual([column["first"] for column in result["columns"]], [0, 1, 2])
+            self.assertTrue(all(np.isnan(column["magnitude"]).all() for column in result["columns"][:2]))
+            column = result["columns"][2]
+            np.testing.assert_array_equal(column["magnitude"], [0, 2, 0])
+            self.assertAlmostEqual(float(column["phase"][1]), -np.pi / 2)
 
     async def test_array_source_yields_raw_bytes_and_framed_samples_in_the_same_event(self):
         async with await self.peer() as peer:
@@ -100,6 +253,13 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data[:2], b"\xab\x15")
             second, data = unpack((await peer.receive()).data)
             self.assertEqual(second["array"]["revision"], 2)
+            window = second["array"]["waveletInput"]
+            indexed = self.app[STATE].wavelet_pcm.snapshot(self.app[STATE].capture_journal,
+                {**window, "channel": 0, "end": window["first"] + 1})
+            self.assertEqual(indexed.read()["values"].tolist(), [533])
+            diagnostics, _ = await self.app[STATE].command({"cmd": "capture-diagnostics"}, None)
+            self.assertEqual(diagnostics["sources"]["a"]["capture"]["arrayRecords"], 1)
+            self.assertEqual(diagnostics["queue"]["overflows"], 0)
             self.assertEqual(second["array"]["base"], -2)
             self.assertEqual(struct.unpack_from("<iiI", data, 8), (-2, 3, 0))
             self.assertEqual(struct.unpack_from("<d", data, second["array"]["valuesStart"])[0], 533)

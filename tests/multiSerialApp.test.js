@@ -1187,6 +1187,48 @@ test('foreground return wakes a deferred alignment timer without mouse input', a
     assert.equal(f.wave.view._drawState.aligned.last, f.start + 4100);
 });
 
+test('the global wave keeps its five-second window while a new synchronization rate rebuilds history', t => {
+    const f = bootApplication({ version: 3, global: { maxPoints: '300000', plotWindowSeconds: '5' },
+        dataEngine: { mode: 'Data_Array' }, widgets: [], workspace: { step: 10, rects: {} }, nextNumber: 1 });
+    t.after(() => f.app.dispose());
+    const workspace = f.app.workspaceChannels;
+    workspace.configure({ sampleRate: 48000, mappings: [
+        { sourceId: 'primary', channelId: 'array:1', number: 1, name: 'COM3', color: '#ff0000' },
+        { sourceId: 'serial-2', channelId: 'array:1', number: 1, name: 'COM518', color: '#00ff00' }
+    ] });
+    const widget = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    for (const channel of [0, 1]) f.app.widgets.setChannelVisible(channel, true);
+    const events = Array.from({ length: 5500 }, (_, time) => ({
+        time, values: [[0, time % 7], [1, time % 11]], origin: {}
+    }));
+    workspace.ingest(events);
+    const { view } = widget;
+    const assertFullWindow = rate => {
+        view.draw();
+        const { first, last } = view._drawState.aligned;
+        assert.ok(last - first > 4998, 'actual horizontal span in ms: ' + (last - first));
+        assert.equal(view.plotWindowPoints, rate * 5);
+        assert.equal(view.sampleRateHz, rate);
+        assert.equal(view._drawState.traces.length, 2);
+        for (const { points } of view._drawState.traces)
+            assert.ok(points.at(-1).x - points[0].x >= view._drawState.plotW * .99);
+    };
+    assertFullWindow(48000);
+
+    f.change('workspace-sample-rate', '1000');
+    f.get('workspace-grid-settings').dispatchEvent({ type: 'pointerleave' });
+    assert.equal(workspace.sampleRate, 1000);
+    assert.equal(view.frames.sampleRate, 48000);
+    f.app.widgets.refreshSamplingWindow(widget);
+    assertFullWindow(48000);
+
+    const rebuilt = workspace.createAlignmentReplay();
+    rebuilt.ingest(events);
+    workspace.finishAlignmentReplay(rebuilt);
+    assert.equal(view.frames.sampleRate, 1000);
+    assertFullWindow(1000);
+});
+
 function changeVisibility(f, hidden) {
     f.document.hidden = hidden;
     f.document.dispatchEvent({ type: 'visibilitychange' });

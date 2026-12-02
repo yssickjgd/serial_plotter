@@ -41,6 +41,7 @@
         const packedWaveletMinimumFftSize = 131072;
         const maxWaveletGridBytes = 384 * 1024 * 1024;
         const waveletContextSamples = count => Math.ceil(count / minimumCycles);
+        const waveletSupportSamples = (basis, frequency, rate) => Math.ceil(bases[basis].support * rate / frequency);
         // Share a 96 MiB cache allowance among the main context and the pool's possible workers.
         const contexts = Math.max(1, (globalThis.navigator?.hardwareConcurrency || 4) - 1);
         const cacheBudget = Math.floor(Math.min(16 * 1048576, 96 * 1048576 / contexts));
@@ -343,28 +344,68 @@
             return { first: positions[0], columns, fullColumns, hop: span / intervals, positions };
         }
 
+        function frequencyCenters(rows, low, high, scale) {
+            const octaves = Math.log2(high / low);
+            return row => {
+                if (row === 0) return low;
+                if (row === rows - 1) return high;
+                const fraction = row / (rows - 1);
+                return scale === 'linear' ? low + fraction * (high - low) : low * 2 ** (fraction * octaves);
+            };
+        }
+
         function waveletResolutionGrid({ rate, basis, visibleLength, first = 0, last = visibleLength - 1,
-            frequencyRows = 0, frequencyScale = 'log', timeColumns = 0, timeStride = 0, minimumHop = 1, columnLimit = 768 }) {
+            frequencyRows = 0, frequencyScale = 'log', frequencyBand, timeColumns = 0, timeStride = 0,
+            minimumHop = 1, columnLimit = 768 }) {
             const profile = bases[basis];
             if (!profile || !Number.isFinite(rate) || rate <= 0 || !Number.isSafeInteger(visibleLength) ||
                 visibleLength < 0 || visibleLength > maxWindowPoints) throw new RangeError('小波分析参数无效');
             if (!Number.isInteger(frequencyRows) || frequencyRows === 1 || frequencyRows < 0 ||
                 frequencyRows > waveletMaxFrequencyRows(maxWindowPoints)) throw new RangeError('小波频率行数无效');
             if (frequencyScale !== 'linear' && frequencyScale !== 'log') throw new RangeError('小波纵轴刻度无效');
+            if (frequencyBand != null && (!Array.isArray(frequencyBand) || frequencyBand.length !== 2 ||
+                !Number.isFinite(frequencyBand[0]) || !Number.isFinite(frequencyBand[1]) ||
+                frequencyBand[0] < 0 || frequencyBand[1] <= frequencyBand[0]))
+                throw new RangeError('小波频率范围无效');
             if (!Number.isInteger(timeStride) || timeStride < 0 || timeStride > largestTimeStride(maxWindowPoints)) {
                 throw new RangeError('小波时间步长无效');
             }
             if (!Number.isInteger(timeColumns) || timeColumns < 0 || timeColumns > maxWindowPoints) {
                 throw new RangeError('小波时间列数无效');
             }
-            const nyquist = rate / 2, minHz = minimumCycles * profile.support * rate / visibleLength;
-            const maxHz = nyquist - rate / visibleLength;
-            const octaves = Math.log2(maxHz / minHz);
+            const nyquist = rate / 2, lowerLimit = minimumCycles * profile.support * rate / visibleLength;
+            const upperLimit = nyquist - rate / visibleLength;
+            const octaves = Math.log2(upperLimit / lowerLimit);
             let rows = 0;
             if (visibleLength >= 16 && octaves > 0) {
                 const automaticScales = Math.min(96, Math.max(2, Math.ceil(octaves * (7 + Math.log2(visibleLength) / 2))));
                 rows = Math.min(waveletMaxFrequencyRows(visibleLength), frequencyRows || automaticScales);
             }
+            let frequencyAt = frequencyCenters(rows, lowerLimit, upperLimit, frequencyScale);
+            let effectiveBand = null;
+            if (frequencyBand != null && rows) {
+                const low = Math.max(lowerLimit, frequencyBand[0]), high = Math.min(upperLimit, frequencyBand[1]);
+                if (high <= low) rows = 0;
+                else {
+                    effectiveBand = [low, high];
+                    if (frequencyRows) frequencyAt = frequencyCenters(rows, low, high, frequencyScale);
+                    else if (low > lowerLimit || high < upperLimit) {
+                        const original = frequencyAt;
+                        // Include a grid center used as a boundary despite last-bit differences between engines.
+                        const lowTolerance = 4 * Number.EPSILON * low, highTolerance = 4 * Number.EPSILON * high;
+                        let begin = 0, end = rows;
+                        while (begin < end && original(begin) < low - lowTolerance) begin++;
+                        while (end > begin && original(end - 1) > high + highTolerance) end--;
+                        rows = Math.max(2, end - begin);
+                        frequencyAt = end - begin < 2
+                            ? frequencyCenters(rows, low, high, frequencyScale)
+                            : row => Math.max(low, Math.min(high, original(row + begin)));
+                    }
+                }
+            }
+            const minHz = rows ? frequencyAt(0) : lowerLimit;
+            const maxHz = rows ? frequencyAt(rows - 1) : upperLimit;
+            const supportSamples = rows ? waveletSupportSamples(basis, minHz, rate) : 0;
             first = Math.max(0, Math.min(visibleLength - 1, Math.floor(first)));
             last = Math.max(first, Math.min(visibleLength - 1, Math.ceil(last)));
             const hop = timeStride ? Math.min(timeStride, largestTimeStride(visibleLength))
@@ -378,7 +419,8 @@
             const blockWidth = rows * columns > 1024 * 1024 ? 128 : 0;
             const blocksPerRow = blockWidth ? Math.ceil(columns / blockWidth) : 0;
             const bytes = rows * (columns * (profile.complex ? 17 : 10) + blocksPerRow * 16) + (time.positions?.byteLength ?? 0);
-            return { ...time, rows, bytes, blockWidth, blocksPerRow, frequencyScale, nyquist, minHz, maxHz, octaves };
+            return { ...time, rows, bytes, blockWidth, blocksPerRow, frequencyScale, nyquist, minHz, maxHz, octaves: Math.log2(maxHz / minHz),
+                frequencyAt, supportSamples, ...(frequencyBand != null && { frequencyBand: effectiveBand }) };
         }
 
         function finiteWaveletRuns(values, cuts) {
@@ -394,28 +436,22 @@
         }
 
         function createWaveletProcessor({ values, rate, basis, cuts = [], removeDc = false, edgeExtension = 'mirror', liveBlocks,
-            visibleStart = 0, visibleLength = values.length, ...resolution }, range = {}) {
+            visibleStart = 0, visibleLength = values.length, ...resolution }, range = {}, initialInverse) {
             const profile = bases[basis];
             if (!['mirror', 'zero', 'hold'].includes(edgeExtension)) throw new RangeError('小波时域延拓策略无效');
             if (!(values instanceof Float64Array) || values.length > maxWindowPoints + 2 * waveletContextSamples(maxWindowPoints) ||
                 !Number.isSafeInteger(visibleStart) || !Number.isSafeInteger(visibleLength) || visibleStart < 0 ||
                 visibleStart + visibleLength > values.length) throw new RangeError('小波分析参数无效');
             const grid = waveletResolutionGrid({ ...resolution, rate, basis, visibleLength });
-            const { first, columns, fullColumns, hop, positions, rows: fullRows, bytes, blockWidth, blocksPerRow, nyquist, minHz, maxHz, octaves } = grid;
+            const { first, columns, fullColumns, hop, positions, rows: fullRows, bytes, blockWidth, blocksPerRow,
+                nyquist, frequencyAt, supportSamples: windowRadius } = grid;
             if (bytes > maxWaveletGridBytes) throw new RangeError('小波系数网格超过 384 MiB，请缩小时间范围或降低分辨率');
             const { rowStart = 0, rowEnd = fullRows } = range;
             if (!Number.isInteger(rowStart) || !Number.isInteger(rowEnd) || rowStart < 0 || rowEnd > fullRows ||
                 rowEnd < rowStart) throw new RangeError('小波频率行范围无效');
             const rows = rowEnd - rowStart;
-            const frequencies = Float64Array.from({ length: rows }, (_, i) => {
-                const row = rowStart + i;
-                if (row === 0) return minHz;
-                if (row === fullRows - 1) return maxHz;
-                const fraction = row / (fullRows - 1);
-                return grid.frequencyScale === 'linear' ? minHz + fraction * (maxHz - minHz) : minHz * 2 ** (fraction * octaves);
-            });
-            const windowRadius = Math.ceil(profile.support * rate / minHz);
-            const radii = Array.from(frequencies, hz => Math.ceil(profile.support * rate / hz));
+            const frequencies = Float64Array.from({ length: rows }, (_, i) => frequencyAt(rowStart + i));
+            const radii = Array.from(frequencies, hz => waveletSupportSamples(basis, hz, rate));
             const firstCenter = visibleStart + first;
             // A radix-2 FFT can fold only by the power of two that divides the requested stride.
             // Every requested output center also belongs to this finer folded grid.
@@ -440,6 +476,7 @@
                 start: Math.max(0, start - visibleStart), end: Math.min(visibleLength, end - visibleStart), from, until
             }));
             const output = { first, hop, columns, fullColumns, positions, rowStart, fullRows, frequencies, frequencyScale: grid.frequencyScale,
+                ...(grid.frequencyBand !== undefined && { frequencyBand: grid.frequencyBand }),
                 highBandStart: highBandStart(basis, nyquist), runs: visibleRuns,
                 magnitude: range.residentOnly ? null : new Float64Array(rows * columns).fill(NaN),
                 phase: profile.complex && !range.residentOnly ? new Float64Array(rows * columns).fill(NaN) : null,
@@ -468,7 +505,7 @@
                     meanDelta += (value - dcReference - meanDelta) / count;
                 }
             }
-            let index = 0, row = 0, active = null;
+            let index = 0, row = 0, active = null, inverse = initialInverse;
             function prepareRun(run, forwardOnly = false) {
                 const { start, end, from, until } = run;
                 const length = end - start, radius = windowRadius;
@@ -509,13 +546,14 @@
                 }
                 if (forwardOnly) return { ...run, offset, left, right, size, signalRe, signalIm };
                 if (live && size >= packedWaveletMinimumFftSize) {
-                    bank = liveBank([liveBlocks.key, size, visibleLength, rate, rows, hop, grid.frequencyScale].join('/'));
+                    bank = liveBank([liveBlocks.key, size, visibleLength, rate, rows, hop, grid.frequencyScale,
+                        resolution.frequencyRows, resolution.frequencyBand].join('/'));
                     for (let i = rows - 1; i >= 0; i--) {
                         if (eligible(i) && !bank.has(i)) { warmRow = i; break; }
                     }
                     output.incremental = { reused: 0, calculated: 0, rows: 0, maxKernelTail: 0 };
                 }
-                const inversePlan = outSize === size ? forwardPlan : fftPlan(outSize);
+                const inversePlan = inverse ? null : outSize === size ? forwardPlan : fftPlan(outSize);
                 const centers = new Uint32Array(until - from);
                 for (let col = from; col < until; col++) centers[col - from] = (offset + centerAt(col) - start) / foldHop;
                 return { ...run, offset, left, right, size, signalRe, signalIm,
@@ -625,7 +663,7 @@
                 // Sparse analytic filters can place their bins directly in FFT order,
                 // avoiding a permutation of the much larger zero-padded row.
                 const repeat = complex && last > 0 && last < outSize / 2 ? outSize / pow2(last + 1) : 1;
-                const reordered = repeat > 1 && run.reorderedPlan;
+                const reordered = !inverse && repeat > 1 && run.reorderedPlan;
                 if (reordered) {
                     // All other slots are overwritten when each seed is expanded in the FFT.
                     for (let i = 0; i < outSize; i += repeat) rowRe[i] = rowIm[i] = 0;
@@ -678,7 +716,12 @@
                 }
                 // A positive-frequency prefix leaves only the first input in each
                 // initial bit-reversed group. Its early butterflies simply repeat it.
-                fft(rowRe, rowIm, reordered || run.inversePlan, run.stages, repeat);
+                if (inverse) {
+                    if (inverse(rowRe, rowIm, run.centers) === false) {
+                        run.inversePlan ??= fftPlan(outSize);
+                        fft(rowRe, rowIm, run.inversePlan);
+                    }
+                } else fft(rowRe, rowIm, reordered || run.inversePlan, run.stages, reordered ? repeat : 1);
             }
             return {
                 // The dense GPU inverse shares the CPU window, padding, input FFT
@@ -689,7 +732,8 @@
                     const run = prepareRun(runs[0], true);
                     return { run, radii, visibleStart, rate, output };
                 },
-                step(budget) {
+                step(budget, transform = inverse) {
+                    inverse = transform;
                     let remaining = Math.max(1, budget);
                     while (index < runs.length && remaining > 0) {
                         active ??= prepareRun(runs[index]);
@@ -701,7 +745,7 @@
                 result() { return output; }
             };
         }
-        return { createWaveletProcessor, waveletContextSamples, maxWaveletWindowPoints: maxWindowPoints,
+        return { createWaveletProcessor, waveletContextSamples, waveletSupportSamples, maxWaveletWindowPoints: maxWindowPoints,
             waveletResolutionGrid, waveletColumnSample, waveletMaxFrequencyRows, waveletTimeStrides, waveletHighBandStart: highBandStart,
             maxWaveletGridBytes, maxWaveletTemporaryFftSize,
             waveletSupportsPhase: basis => bases[basis]?.complex === true };

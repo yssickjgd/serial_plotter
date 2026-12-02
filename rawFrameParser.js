@@ -192,7 +192,7 @@ class RawFrameParser {
 
     appendData(data, metadata = {}, framing) {
         if (!this._appendData(data, metadata, framing, this.backendFramingRequired))
-            throw new Error('当前数据必须由 Python 后端断帧');
+            throw new Error('当前数据必须由本地后端断帧');
     }
 
     setBackendFramingRequired(required) {

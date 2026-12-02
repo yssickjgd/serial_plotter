@@ -63,6 +63,13 @@ test('V3 title login switches all connections to Python and consolidates the sav
     f.click('btn-connect');
     await f.tick(10);
     assert.equal(f.app.serialSources.get('serial-2').connected, true);
+    const oldSocket = socket;
+    oldSocket.close();
+    assert.equal(f.get('backend-session-status').textContent, '后端已掉线');
+    await f.app.python.bind('http://127.0.0.1:40001');
+    assert.equal(f.get('backend-session-status').textContent, '已绑定后端');
+    f.app.service.onError(Object.assign(new Error('Session detached'), { code: 'analysis-session-inactive' }));
+    assert.equal(f.get('format-apply-status').hidden, true);
     let confirmations = 0;
     f.window.confirm = () => { confirmations++; return true; };
     f.click('backend-session-action');

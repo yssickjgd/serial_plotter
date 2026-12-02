@@ -11,6 +11,39 @@ function boot(t, global = {}) {
     return f;
 }
 
+test('STFT widget exports current phase units and vector tiles and enables CWT CSV only while paused', async t => {
+    const { bootArrayApplication } = require('./helpers/widgetAppHarness');
+    const f = bootArrayApplication(); t.after(() => f.app.dispose());
+    const widget = f.app.widgets.create({ type: 'wavelet', settings: { channel: 0, viewMode: 'phase',
+        phaseUnit: 'degrees', stftWindowPoints: 16, stftPhaseReference: 'end', stftFrequencyScale: 'linear' } });
+    const { source, view } = widget;
+    source.sampleRate.rate = 1000;
+    for (let i = 0; i < 64; i++) source.frames.append([Math.cos(Math.PI * i / 4)], undefined, '', i + 1, i);
+    view.renderNow();
+    for (let i = 0; i < 4; i++) await f.tick();
+    f.app.widgets.activate(widget.id);
+    f.change('widget-export-format', 'wavelet-csv');
+    assert.equal(f.get('btn-widget-export').disabled, true);
+    f.change('widget-export-format', 'spectrogram-csv');
+    assert.equal(f.get('btn-widget-export').disabled, false);
+    async function download() {
+        let exported;
+        const saving = f.app.exportWidgetData().then(value => exported = value);
+        for (let i = 0; i < 100 && exported === undefined; i++) await f.tick(1);
+        assert.equal(await saving, true, f.get('widget-export-source-status').textContent);
+        return f.blobs.at(-1).text();
+    }
+    assert.match(await download(), /^time_s,frequency_hz,amplitude,phase_deg,status/);
+    f.change('widget-export-format', 'svg');
+    const svg = await download();
+    assert.match(svg, /相谱图/);
+    assert.match(svg, /data-wavelet-tiles/);
+    assert.doesNotMatch(svg, /foreignObject|<image\b/);
+    f.change('widget-export-format', 'wavelet-csv');
+    f.click('btn-pause');
+    assert.equal(f.get('btn-widget-export').disabled, false);
+});
+
 test('widget SVG downloads the selected wave at click time and survives preference reload', async t => {
     const f = boot(t);
     const wave = f.app.widgets.create({ type: 'wave' });

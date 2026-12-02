@@ -8,15 +8,19 @@ import secrets
 import struct
 import time
 import webbrowser
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 from .capture_journal import CaptureJournal
-from .js_kernel import JavaScriptKernel, node_executable
+from .js_kernel import JavaScriptKernel, KernelError, node_executable
 from .live_projection import PENDING_CAPTURE_LIMIT, LiveCaptureProjection
 from .raw_line_scanner import RawLineScanner
+from .stft_stream import MAX_INPUT_POINTS, STFT_JOB_KINDS, StftStream, sample_ordinal
+from .wavelet_pcm import WaveletPcmIndex
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -87,11 +91,12 @@ def list_devices(kind):
 def analysis_kinds(kernel_available=False):
     from .history_jobs import HISTORY_JOB_KINDS
     from .signal_jobs import SIGNAL_JOB_KINDS
-    kinds = HISTORY_JOB_KINDS | SIGNAL_JOB_KINDS | {"wavelet", "system-response", "protocol-decode", "array-frame-replay"}
+    kinds = HISTORY_JOB_KINDS | SIGNAL_JOB_KINDS | STFT_JOB_KINDS | {"wavelet", "wavelet-history", "system-response",
+                                                                  "protocol-decode", "array-frame-replay"}
     return sorted(kinds | KERNEL_ANALYSIS_KINDS if kernel_available else kinds)
 
 
-def run_analysis(body, interpolation_cache=None, kernel_available=False):
+def run_analysis(body, interpolation_cache=None, kernel_available=False, engine=None):
     started = time.perf_counter()
     from .history_jobs import history_job, supports_history_job
     from .job_wire import decode_job, encode_job
@@ -101,12 +106,16 @@ def run_analysis(body, interpolation_cache=None, kernel_available=False):
     if not isinstance(task, dict) or not isinstance(task.get("kind"), str):
         raise RequestError("分析任务类型无效")
     kind = task["kind"]
+    if kind in STFT_JOB_KINDS:
+        raise KernelHandoff(kind, task)
+    if kind == "wavelet-history" or kind == "wavelet" and any(key in task for key in ("pcmRead", "arrayRead", "workspaceRead")):
+        raise KernelHandoff("wavelet-history", task)
     if kernel_available and kind in ("fft", "pairSpectrum") and "workspaceRead" in task:
         raise KernelHandoff("workspace-frequency-input", task)
     if kernel_available and kind in KERNEL_ANALYSIS_KINDS:
         raise KernelHandoff(kind)
     if kind == "wavelet":
-        result = wavelet_job(task)
+        result = wavelet_job(task, engine=engine)
     elif kind == "array-frame-replay":
         from .array_stream import replay_array
         result = replay_array(task)
@@ -153,6 +162,21 @@ def run_workspace_spectrum(task, inputs, interpolation_cache):
     return encode_job(signal_job(task, interpolation_cache))
 
 
+@dataclass(slots=True)
+class SpectrogramInput:
+    key: tuple
+    stream: StftStream
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    subscribers: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class SpectrogramSubscription:
+    source: SpectrogramInput
+    retention: int
+    cursor: int | None = None
+
+
 class Source:
     def __init__(self, key, settings):
         self.key, self.settings = key, settings
@@ -177,6 +201,7 @@ class Source:
         self.protocol_handoff = None
         self.protocol_handoff_bytes = 0
         self.line_scanner = RawLineScanner()
+        self.capture_counts = Counter()
 
     def stop_array_timer(self):
         if self.array_timer is not None:
@@ -273,10 +298,24 @@ class Backend:
         self.analysis_slots = asyncio.Semaphore(workers)
         self.wavelet_pending = None
         self.wavelet_window = None
+        self.wavelet_history = None
+        self.wavelet_pcm = WaveletPcmIndex()
+        self.spectrogram_inputs = {}
+        self.spectrogram_subscriptions = {}
+        self.capture_queue_high_water = 0
+        self.capture_queue_overflows = 0
+        self.capture_replayed = 0
+        self.capture_reported_missing = 0
 
     def publish_capture(self, source, header, payload=None):
         stream = source.stream
         header["cursor"] = self.capture_journal.next_id(stream)
+        if header["event"] == "pcm" and payload:
+            self.wavelet_pcm.append(header, len(payload) // (4 * header["channels"]),
+                                    self.capture_journal.bounds(stream)[0])
+        elif "array" in header and payload and source.array_format is not None:
+            self.wavelet_pcm.append_array(header, len(payload), source.array_format["channels"],
+                                          self.capture_journal.bounds(stream)[0])
         if self.capture_line_projection and header["event"] == "bytes" and payload:
             raw_length = header.get("array", header.get("protocol", {})).get("bytes", len(payload))
             state, flags = source.line_scanner.scan(payload[:raw_length])
@@ -285,22 +324,32 @@ class Backend:
         packet = pack(header, payload if payload is not None else b"")
         if header["event"] == "pcm":
             count = len(payload) // (4 * header["channels"])
+            source.capture_counts["audioFrames"] += count
+            source.capture_counts["audioDroppedFrames"] += header.get("droppedFrames", 0)
         elif "recordCount" in header:
             count = header["recordCount"]
+            source.capture_counts["protocolRecords"] += count
         elif "array" in header:
             count = header["array"]["rows"]
+            source.capture_counts["arrayRecords"] += count
+            source.capture_counts["arrayRejected"] += header["array"].get("failures", 0)
         elif "raw" in header:
             raw = header["raw"]
             count = len(raw["ends"]) + bool(raw["gapBefore"] and raw["before"])
         else:
             count = int(header["event"] in ("bytes", "raw-idle"))
+        if header.get("protocol", {}).get("error"):
+            source.capture_counts["protocolErrorEvents"] += 1
+        source.capture_counts["archivedEvents"] += 1
         self.capture_journal.append(stream, packet, frames=count)
         if (not self.capture_live or self.socket is None or self.socket.closed or self.outbox is None or
                 header["event"] == "tx" and not self.capture_client):
             return
         try:
             self.outbox.put_nowait(header if payload is None else packet)
+            self.capture_queue_high_water = max(self.capture_queue_high_water, self.outbox.qsize())
         except asyncio.QueueFull:
+            self.capture_queue_overflows += 1
             # Close the subscription and surface its transport gap on reconnect.
             for source in self.sources.values():
                 source.trace_gap = True
@@ -349,6 +398,8 @@ class Backend:
                 await self.release()
             self.session = self.session or secrets.token_urlsafe(24)
             if not resume_ok:
+                self.capture_queue_high_water = self.capture_queue_overflows = 0
+                self.capture_replayed = self.capture_reported_missing = 0
                 from .signal_jobs import WorkspaceInterpolationCache
                 self.interpolation_cache = WorkspaceInterpolationCache()
                 if self.kernel_executable:
@@ -392,6 +443,8 @@ class Backend:
             if cursor >= self.capture_journal.next_id(stream):
                 raise RequestError("恢复位置超出保留记录")
         batch = self.capture_journal.read_merged(cursors, max_events=CAPTURE_REPLAY_EVENTS, max_bytes=CAPTURE_REPLAY_BYTES)
+        self.capture_replayed += len(batch.events)
+        self.capture_reported_missing += sum(batch.floors[stream] - 1 - cursors[stream] for stream in batch.gaps)
         chunks = []
         lengths = []
         for event in batch.events:
@@ -430,6 +483,7 @@ class Backend:
                 source.stream, source.sequence = retired.stream, retired.sequence
             else:
                 self.capture_journal.clear_source(retired.stream)
+                self.wavelet_pcm.discard(retired.stream)
         self.sources[key] = source
 
         def is_current():
@@ -543,6 +597,7 @@ class Backend:
                 retired = self.retired_sources.pop(key, None)
                 if retired is not None:
                     self.capture_journal.clear_source(retired.stream)
+                    self.wavelet_pcm.discard(retired.stream)
             return
         source.stop_array_timer()
         source.stop_raw_timer()
@@ -561,6 +616,7 @@ class Backend:
                 self.retired_sources[key] = source
             else:
                 self.capture_journal.clear_source(source.stream)
+                self.wavelet_pcm.discard(source.stream)
             if source.handle is not None:
                 handle, source.handle = source.handle, None
                 await handle.close()
@@ -614,18 +670,220 @@ class Backend:
         self.history_kernel = self.workspace_kernel = self.capture_kernel = None
         self.session = None
         self.interpolation_cache = None
+        self.wavelet_pcm.clear()
+        self.wavelet_history = None
+        self.clear_spectrograms()
+
+    def clear_spectrograms(self):
+        self.spectrogram_subscriptions.clear()
+        self.spectrogram_inputs.clear()
+
+    def open_spectrogram(self, task):
+        source_key = task.get("sourceKey")
+        if not isinstance(source_key, str) or not 0 < len(source_key) <= 1024:
+            raise RequestError("STFT 来源标识无效")
+        if len(self.spectrogram_subscriptions) >= 256:
+            raise RequestError("STFT 订阅数量超过限制", "spectrogram-limit")
+        stream = StftStream(task.get("windowPoints"), sample_rate=task.get("sampleRate"),
+                            overlap_percent=task.get("overlapPercent", 75), window_type=task.get("windowType", "hann"),
+                            remove_dc=task.get("removeDc", True), retain_columns=task.get("retainColumns", 1024))
+        key = (source_key, *stream.key)
+        source = self.spectrogram_inputs.get(key)
+        if source is None:
+            if len(self.spectrogram_inputs) >= 64:
+                raise RequestError("STFT 来源数量超过限制", "spectrogram-limit")
+            source = self.spectrogram_inputs[key] = SpectrogramInput(key, stream)
+        ident, retention = secrets.token_urlsafe(18), stream.retain_columns
+        source.subscribers[ident] = retention
+        source.stream.set_retention(max(source.subscribers.values()))
+        self.spectrogram_subscriptions[ident] = SpectrogramSubscription(source, retention)
+        return {"subscriptionId": ident, "windowPoints": stream.window_points, "fftSize": stream.fft_size,
+                "hop": stream.hop, "retainColumns": retention}
+
+    def close_spectrogram(self, ident):
+        subscription = self.spectrogram_subscriptions.pop(ident, None)
+        if subscription is not None:
+            source = subscription.source
+            del source.subscribers[ident]
+            if source.subscribers:
+                source.stream.set_retention(max(source.subscribers.values()))
+            else:
+                self.spectrogram_inputs.pop(source.key)
+        return {}
+
+    async def spectrogram_workspace_samples(self, reference):
+        key, token = reference.get("key"), reference.get("token")
+        protocol, computed = (reference.get(name, False) for name in ("protocol", "computed"))
+        if (not isinstance(key, str) or not isinstance(token, str) or
+                type(protocol) is not bool or type(computed) is not bool or protocol and computed):
+            raise RequestError("STFT 同步表输入引用无效")
+        if self.workspace_kernel is None:
+            return None
+        try:
+            series, = await self.workspace_kernel.run({"kind": "protocol-sync" if protocol else "workspace-sync",
+                "operation": "computed-wavelet-samples" if computed else "wavelet-samples",
+                "key": key, "token": token, "ranges": [reference], "allowPartialSampleRange": True})
+            return series
+        except KernelError as error:
+            if error.code in ("stale-workspace-window", "backend-kernel-reset"):
+                return None
+            raise
+
+    async def analyze_spectrogram(self, task):
+        from .job_wire import encode_job
+
+        kind = task["kind"]
+        if kind == "spectrogram-open":
+            return encode_job(self.open_spectrogram(task))
+        ident = task.get("subscriptionId")
+        if not isinstance(ident, str):
+            raise RequestError("STFT 订阅标识无效")
+        if kind == "spectrogram-close":
+            return encode_job(self.close_spectrogram(ident))
+
+        subscription = self.spectrogram_subscriptions.get(ident)
+
+        def ensure_subscription():
+            if subscription is None or self.spectrogram_subscriptions.get(ident) is not subscription:
+                raise RequestError("STFT 订阅已失效", "spectrogram-subscription-stale")
+
+        ensure_subscription()
+        source = subscription.source
+        async with source.lock:
+            ensure_subscription()
+            first, values, cuts = task.get("first"), task.get("values"), task.get("cuts", ())
+            start, end = task.get("requestFirst"), task.get("requestEnd")
+            explicit = start is not None or end is not None
+            if not explicit and subscription.cursor is not None:
+                start = subscription.cursor
+            references = [(name, task[name]) for name in ("pcmRead", "arrayRead", "workspaceRead") if name in task]
+            if len(references) > 1 or references and values is not None:
+                raise RequestError("STFT 只能从一个输入读取样点")
+            snapshot = workspace = unavailable_end = None
+            if references:
+                name, reference = references[0]
+                sample_ordinal(first)
+                if not isinstance(reference, dict):
+                    raise RequestError("STFT 输入引用无效")
+                if name == "workspaceRead":
+                    ranges = reference.get("ranges")
+                    if ranges is not None:
+                        if not isinstance(ranges, list) or len(ranges) != 1 or not isinstance(ranges[0], dict):
+                            raise RequestError("STFT 同步表输入引用无效")
+                        reference = {**reference, **ranges[0]}
+                    if "range" in reference:
+                        if not isinstance(reference["range"], dict):
+                            raise RequestError("STFT 同步表输入引用无效")
+                        reference = {**reference, **reference["range"]}
+                ref_first, ref_end = reference.get("first"), reference.get("end")
+                if (type(ref_first) is not int or type(ref_end) is not int or
+                        not 0 < ref_end - ref_first <= MAX_INPUT_POINTS):
+                    raise RequestError("STFT 输入引用区间无效")
+                unavailable_end = sample_ordinal(first + ref_end - ref_first)
+                if name == "workspaceRead":
+                    reference = {"clipFirst": ref_first, "clipEnd": ref_end, **reference}
+                    workspace = await self.spectrogram_workspace_samples(reference)
+                else:
+                    snapshot = self.wavelet_pcm.snapshot(self.capture_journal, reference, partial=True)
+                ensure_subscription()
+
+            def compute():
+                data = snapshot.read() if snapshot is not None else workspace
+                input_values, input_cuts = (values, cuts) if data is None else (data["values"], [*cuts, *data["cuts"]])
+                result = source.stream.read(first, input_values, input_cuts, request_first=start, request_end=end,
+                                            unavailable_end=unavailable_end, limit=subscription.retention)
+                return encode_job(result), result["nextFirst"]
+
+            job = asyncio.get_running_loop().run_in_executor(self.analysis_jobs, compute)
+            try:
+                response, next_first = await asyncio.shield(job)
+            except asyncio.CancelledError:
+                await asyncio.gather(job, return_exceptions=True)
+                raise
+            ensure_subscription()
+            if not explicit:
+                subscription.cursor = next_first
+            return response
+
+    async def analyze_wavelet_history(self, task):
+        from .job_wire import encode_job
+        from .wavelet_jobs import wavelet_job
+        from .wavelet_stream import WAVELET_HISTORY_BATCH_SIZE, WaveletHistory
+
+        direct = task["kind"] == "wavelet"
+        blocks = [task] if direct else task.get("blocks")
+        if not isinstance(blocks, list) or not 1 <= len(blocks) <= WAVELET_HISTORY_BATCH_SIZE:
+            raise RequestError("小波历史块批次无效")
+        snapshots, workspace_groups, workspace_inputs = {}, {}, {}
+        for block in blocks:
+            if not isinstance(block, dict):
+                raise RequestError("小波历史块无效")
+            reference = block.get("pcmRead", block.get("arrayRead"))
+            if reference is not None:
+                snapshot = self.wavelet_pcm.snapshot(self.capture_journal, reference)
+                if snapshot is None:
+                    raise RequestError("采集样点已移出后端保留范围", "wavelet-input-stale")
+                snapshots[id(reference)] = snapshot
+            workspace_read = block.get("workspaceRead")
+            if workspace_read is not None:
+                if reference is not None or not isinstance(workspace_read, dict):
+                    raise RequestError("小波同步表输入引用无效")
+                key, token = workspace_read.get("key"), workspace_read.get("token")
+                protocol, computed = (workspace_read.get(name, False) for name in ("protocol", "computed"))
+                if (not isinstance(key, str) or not isinstance(token, str) or
+                        type(protocol) is not bool or type(computed) is not bool or protocol and computed):
+                    raise RequestError("小波同步表输入引用无效")
+                workspace_groups.setdefault((key, token, protocol, computed), []).append((block, workspace_read))
+
+        for (key, token, protocol, computed), requests in workspace_groups.items():
+            if self.workspace_kernel is None:
+                raise RequestError("小波同步表尚未就绪", "wavelet-input-stale")
+            try:
+                kind = "protocol-sync" if protocol else "workspace-sync"
+                operation = "computed-wavelet-samples" if computed else "wavelet-samples"
+                series = await self.workspace_kernel.run({"kind": kind, "operation": operation,
+                                                          "key": key, "token": token,
+                                                          "ranges": [reference for _, reference in requests]})
+            except KernelError as error:
+                if error.code in ("stale-workspace-window", "backend-kernel-reset"):
+                    raise RequestError(str(error), "wavelet-input-stale") from error
+                raise
+            for (block, _), samples in zip(requests, series, strict=True):
+                workspace_inputs[id(block)] = samples
+
+        def read_pcm(reference):
+            return snapshots[id(reference)].read()
+
+        if not direct and self.wavelet_history is None:
+            self.wavelet_history = WaveletHistory()
+        history, engine = self.wavelet_history, self.engine
+
+        def compute():
+            if direct:
+                data = workspace_inputs[id(task)] if workspace_inputs else read_pcm(task.get("pcmRead", task.get("arrayRead")))
+                return encode_job(wavelet_job({**task, **data}, engine=engine))
+            prepared = [{**block, "task": {**block["task"], **workspace_inputs[id(block)]}}
+                        if id(block) in workspace_inputs else {**block, "pcmRead": block.get("pcmRead", block.get("arrayRead"))}
+                        for block in blocks]
+            return encode_job(history.run(prepared, read_pcm, engine))
+
+        return await asyncio.get_running_loop().run_in_executor(self.analysis, compute)
 
     async def dispose(self):
         await self.release()
         await asyncio.gather(*(asyncio.to_thread(pool.shutdown, cancel_futures=True)
                                for pool in (self.analysis, self.analysis_jobs)))
 
-    def wavelet(self, command, payload):
+    def wavelet(self, command, payload, snapshot=None):
         import numpy as np
         from .wavelet import MorletTransform
-        if not payload or len(payload) % 8 or len(payload) // 8 > 2_500_000:
-            raise RequestError("小波输入样本长度无效")
-        values = np.frombuffer(payload, dtype="<f8")
+        if snapshot is not None:
+            samples = snapshot.read()
+            values, cuts = samples["values"], samples["cuts"]
+        else:
+            if not payload or len(payload) % 8 or len(payload) // 8 > 2_500_000:
+                raise RequestError("小波输入样本长度无效")
+            values, cuts = np.frombuffer(payload, dtype="<f8"), command.get("cuts", ())
         stream = command.get("windowStream")
         stream_key = (command.get("workspaceSession"), stream)
         first = command.get("inputFirst")
@@ -652,9 +910,10 @@ class Backend:
         transform = self.calculator[1]
         start = command.get("visibleStart", 0)
         options = {"visible_start": start, "visible_length": command.get("visibleLength", len(values) - start),
-                   "cuts": command.get("cuts", ()), "edge_extension": command.get("edgeExtension", "mirror"),
+                   "cuts": cuts, "edge_extension": command.get("edgeExtension", "mirror"),
                    "remove_dc": command.get("removeDc", False), "frequency_scale": command.get("frequencyScale", "log"),
                    "frequency_rows": command.get("frequencyRows", 0),
+                   **({"frequency_band": command["frequencyBand"]} if "frequencyBand" in command else {}),
                    "include_phase": command.get("magnitudeOnly") is not True}
         started = time.perf_counter()
         result = transform.calculate(values, command.get("rate"), **options)
@@ -681,6 +940,19 @@ class Backend:
             return {"devices": await asyncio.to_thread(list_devices, header.get("kind"))}, None
         if operation == "capture-replay":
             return self.replay_capture(header.get("cursors"))
+        if operation == "capture-diagnostics":
+            sources = {}
+            for source in self.retained_sources():
+                diagnostics = getattr(source.handle, "capture_diagnostics", None)
+                sources[source.key] = {"stream": source.stream, "sequence": source.sequence, "state": source.state,
+                                       "driver": diagnostics() if diagnostics else None,
+                                       "capture": dict(source.capture_counts)}
+            return {"capture": self.capture_journal.diagnostics(), "sources": sources,
+                    "waveletHistory": self.wavelet_history.diagnostics() if self.wavelet_history is not None else None,
+                    "queue": {"size": self.outbox.qsize() if self.outbox is not None else 0,
+                              "highWater": self.capture_queue_high_water, "overflows": self.capture_queue_overflows},
+                    "replay": {"sentEvents": self.capture_replayed,
+                               "reportedMissingEvents": self.capture_reported_missing}}, None
         if operation == "capture-retention":
             byte_limit, frame_limit = header.get("maxBytes"), header.get("maxFrames")
             if (type(byte_limit) is not int or not 1024 * 1024 <= byte_limit <= 8192 * 1024 * 1024 or
@@ -704,6 +976,10 @@ class Backend:
                     await self.set_source_protocol(source, protocol.specification, protocol.raw_follow)
                 source.line_scanner.reset()
             self.capture_journal.clear()
+            self.wavelet_pcm.clear()
+            self.clear_spectrograms()
+            if self.wavelet_history is not None:
+                self.wavelet_history.clear()
             return {}, None
         if operation == "decode-array-batch":
             from .array_decode import decode_array_batch
@@ -712,7 +988,14 @@ class Backend:
             if self.wavelet_pending is not None and not self.wavelet_pending.done():
                 raise RequestError("已有小波任务正在计算", "busy")
             command = {**header, "workspaceSession": self.session}
-            job = self.wavelet_pending = asyncio.get_running_loop().run_in_executor(self.analysis, self.wavelet, command, payload)
+            snapshot = None
+            if "pcmRead" in command:
+                if payload or "windowStream" in command:
+                    raise RequestError("小波 PCM 输入不能同时上传样点")
+                snapshot = self.wavelet_pcm.snapshot(self.capture_journal, command["pcmRead"])
+                if snapshot is None:
+                    raise RequestError("PCM 样点已移出后端保留范围", "wavelet-input-stale")
+            job = self.wavelet_pending = asyncio.get_running_loop().run_in_executor(self.analysis, self.wavelet, command, payload, snapshot)
             try:
                 return await asyncio.shield(job)
             finally:
@@ -816,31 +1099,38 @@ async def analysis_endpoint(request):
     secret = request.headers.get("Authorization", "").removeprefix("Bearer ")
     socket = backend.socket
 
-    def authorized():
-        return (socket is not None and socket is backend.socket and not socket.closed and
-                (not backend.release_task or backend.release_task.done()) and
-                backend.session and len(secret) <= 256 and
-                secrets.compare_digest(secret.encode(), backend.session.encode()))
+    def require_owner():
+        if (socket is None or socket is not backend.socket or socket.closed or
+                backend.release_task and not backend.release_task.done() or
+                not backend.session or len(secret) > 256 or
+                not secrets.compare_digest(secret.encode(), backend.session.encode())):
+            reject("analysis-session-inactive", "Python 后端会话当前不可用，请等待恢复连接或重新登录")
 
-    if not permitted_origin(request) or not authorized():
-        raise web.HTTPForbidden()
+    def reject(code, message):
+        raise web.HTTPForbidden(text=json.dumps({"error": message, "code": code}),
+                                content_type="application/json", headers={"Cache-Control": "no-store"})
+
+    if not permitted_origin(request):
+        reject("analysis-origin", "请从 Python 后端提供的本机网页发起分析")
+    require_owner()
     async with backend.analysis_slots:
-        if not authorized():
-            raise web.HTTPForbidden()
+        require_owner()
         body = await request.read()
-        if not authorized():
-            raise web.HTTPForbidden()
+        require_owner()
         history_kernel, workspace_kernel = backend.history_kernel, backend.workspace_kernel
         job = asyncio.get_running_loop().run_in_executor(
-            backend.analysis_jobs, run_analysis, body, backend.interpolation_cache, history_kernel is not None)
+            backend.analysis_jobs, run_analysis, body, backend.interpolation_cache, history_kernel is not None, backend.engine)
         try:
             try:
                 response, compute_ms = await asyncio.shield(job)
             except KernelHandoff as handoff:
-                if not authorized():
-                    raise web.HTTPForbidden()
+                require_owner()
                 started = time.perf_counter()
-                if handoff.kind == "workspace-frequency-input":
+                if handoff.kind == "wavelet-history":
+                    response = await backend.analyze_wavelet_history(handoff.task)
+                elif handoff.kind in STFT_JOB_KINDS:
+                    response = await backend.analyze_spectrogram(handoff.task)
+                elif handoff.kind == "workspace-frequency-input":
                     window = handoff.task["workspaceRead"]
                     inputs = await workspace_kernel.run({"kind": "workspace-sync", "operation": "fft-snapshots",
                                                         "key": window["key"], "token": window["token"],
@@ -857,8 +1147,7 @@ async def analysis_endpoint(request):
         except (ValueError, TypeError, KeyError, IndexError, RecursionError, OverflowError, ImportError) as error:
             return web.json_response({"error": str(error), "code": getattr(error, "code", "analysis")},
                                      status=400, headers={"Cache-Control": "no-store"})
-        if not authorized():
-            raise web.HTTPForbidden()
+        require_owner()
         return web.Response(body=response, content_type="application/octet-stream",
                             headers={"Cache-Control": "no-store", "Server-Timing": f"analysis;dur={compute_ms:.2f}"})
 

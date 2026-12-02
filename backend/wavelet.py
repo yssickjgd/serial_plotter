@@ -10,12 +10,14 @@ from threading import Lock
 import numpy as np
 from scipy import fft
 
+from .wavelet_grid import NO_FREQUENCY_BAND, frequency_grid
+
 
 _SUPPORT = 1.8
-_MINIMUM_CYCLES = 2.2
 _CUTOFF = 1e-12
 _CORRECTION = -math.expm1(-36)
 _BANK_LIMIT = 96 * 1024**2
+_RESULT_LIMIT = 384 * 1024**2
 
 
 def _weight(ratio):
@@ -39,25 +41,6 @@ _LAST_RATIO = _cutoff_ratio(False)
 
 def _fft_size(count):
     return 1 << (max(1, math.ceil(count)) - 1).bit_length()
-
-
-def _grid(count, rate, frequency_scale, frequency_rows):
-    if count < 16:
-        return np.empty(0, dtype=np.float64)
-    low = _MINIMUM_CYCLES * _SUPPORT * rate / count
-    high = rate / 2 - rate / count
-    octaves = math.log2(high / low)
-    if octaves <= 0:
-        return np.empty(0, dtype=np.float64)
-    automatic = min(96, max(2, math.ceil(octaves * (7 + math.log2(count) / 2))))
-    rows = min(frequency_rows or automatic, _fft_size(count) // 2 + 1)
-    position = np.arange(rows) / (rows - 1)
-    if frequency_scale == "linear":
-        frequencies = low + position * (high - low)
-    else:
-        frequencies = low * np.exp2(position * octaves)
-    frequencies[-1] = high
-    return frequencies
 
 
 def _runs(finite, cuts):
@@ -164,22 +147,35 @@ class MorletTransform:
                 self.fallback_reason = str(error)
 
     def calculate(self, values, rate, *, visible_start=0, visible_length=None, cuts=(),
-                  edge_extension="mirror", remove_dc=False, frequency_scale="log", frequency_rows=0, include_phase=True):
+                  edge_extension="mirror", remove_dc=False, frequency_scale="log", frequency_rows=0,
+                  frequency_band=NO_FREQUENCY_BAND, include_phase=True, first=0, last=None,
+                  time_stride=0, minimum_hop=1, column_limit=768):
         values = np.asarray(values, dtype=np.float64)
         rate = float(rate)
         visible_start = index(visible_start)
         visible_length = len(values) - visible_start if visible_length is None else index(visible_length)
         frequency_rows = index(frequency_rows)
+        time_stride = index(time_stride)
         if (values.ndim != 1 or rate <= 0 or not math.isfinite(rate)
                 or visible_start < 0 or visible_length < 0 or visible_start + visible_length > values.size
                 or edge_extension not in ("mirror", "zero", "hold") or frequency_scale not in ("linear", "log")
-                or frequency_rows < 0 or frequency_rows == 1):
+                or frequency_rows < 0 or frequency_rows == 1
+                or time_stride < 0 or time_stride & (time_stride - 1)):
             raise ValueError("Invalid wavelet window")
 
-        frequencies = _grid(visible_length, rate, frequency_scale, frequency_rows)
-        hop = _fft_size(visible_length / 768)
-        columns = (visible_length + hop - 1) // hop
+        frequencies, effective_band = frequency_grid(
+            visible_length, rate, _SUPPORT, frequency_scale, frequency_rows, frequency_band)
+        first = max(0, min(visible_length - 1, math.floor(first)))
+        last = visible_length - 1 if last is None else max(first, min(visible_length - 1, math.ceil(last)))
+        largest_stride = 1 << max(0, (visible_length - 1).bit_length() - 1)
+        hop = (min(time_stride, largest_stride) if time_stride else
+               _fft_size(max(minimum_hop, (last - first + 1) / max(32, min(1024, column_limit)))))
+        first = first // hop * hop
+        columns = (last - first) // hop + 1 if visible_length else 0
+        full_columns = (visible_length + hop - 1) // hop
         shape = (len(frequencies), columns)
+        if shape[0] * columns * (17 if include_phase else 9) > _RESULT_LIMIT:
+            raise ValueError("小波系数网格超过 384 MiB，请缩小时间范围或降低分辨率")
         magnitude = np.full(shape, np.nan)
         phase = np.full(shape, np.nan) if include_phase else np.empty(0)
         reference = np.zeros(shape, dtype=np.uint8)
@@ -196,17 +192,17 @@ class MorletTransform:
                     anchor = observed[0]
                     dc = anchor, np.mean(observed - anchor)
             radius = np.ceil(_SUPPORT * rate / frequencies).astype(np.int64)[:, None]
-            samples = visible_start + np.arange(columns) * hop
+            samples = visible_start + first + np.arange(columns) * hop
             for start, end in _runs(finite, cuts):
-                first = int(np.searchsorted(samples, start))
+                begin = int(np.searchsorted(samples, start))
                 stop = int(np.searchsorted(samples, end))
-                if first == stop:
+                if begin == stop:
                     continue
                 runs.append({"start": max(0, start - visible_start), "end": min(visible_length, end - visible_start),
-                             "from": first, "until": stop})
-                left = min(end - start - 1, max(0, int(radius[0, 0]) - (samples[first] - start)))
+                             "from": begin, "until": stop})
+                left = min(end - start - 1, max(0, int(radius[0, 0]) - (samples[begin] - start)))
                 right = min(end - start - 1, max(0, int(radius[0, 0]) - (end - 1 - samples[stop - 1])))
-                centers = samples[None, first:stop]
+                centers = samples[None, begin:stop]
                 valid = (centers - radius >= start - left) & (centers + radius < end + right)
                 if not valid.any():
                     continue
@@ -223,18 +219,19 @@ class MorletTransform:
                 elif edge_extension == "hold":
                     padded[offset - left:offset] = padded[offset]
                     padded[tail:tail + right] = padded[tail - 1]
-                base = (offset + samples[first] - start) // hop
-                coefficients = self._coefficients(padded, size, hop, rate, frequencies, base, stop - first)
+                base = (offset + samples[begin] - start) // hop
+                coefficients = self._coefficients(padded, size, hop, rate, frequencies, base, stop - begin)
                 amp = np.abs(coefficients)
                 usable = valid & np.isfinite(amp)
-                magnitude[:, first:stop] = np.where(usable, amp, np.nan)
+                magnitude[:, begin:stop] = np.where(usable, amp, np.nan)
                 if include_phase:
-                    phase[:, first:stop] = np.where(usable & (amp > 0), np.angle(coefficients), np.nan)
-                reference[:, first:stop] = usable & ((centers - radius < start) | (centers + radius >= end))
+                    phase[:, begin:stop] = np.where(usable & (amp > 0), np.angle(coefficients), np.nan)
+                reference[:, begin:stop] = usable & ((centers - radius < start) | (centers + radius >= end))
                 peak = max(peak, float(np.max(amp, where=usable, initial=0)))
-        return {"columns": columns, "hop": hop, "frequencies": frequencies,
+        return {"first": first, "columns": columns, "fullColumns": full_columns, "hop": hop, "frequencies": frequencies,
                 "magnitude": magnitude.ravel(), "phase": phase.ravel(), "reference": reference.ravel(),
-                "runs": runs, "peak": peak}
+                "runs": runs, "peak": peak,
+                **({"frequencyBand": effective_band} if frequency_band is not NO_FREQUENCY_BAND else {})}
 
     def _bank(self, size, folded, rate, frequencies, xp):
         key = (xp, size, folded, rate, frequencies.tobytes())

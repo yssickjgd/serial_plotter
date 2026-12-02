@@ -122,10 +122,13 @@ test('the paired workspace reaches the latest batch when 48 kHz PCM adds several
         frames.appendAudio([values], 1000 + first * step, step, first + 1);
         if (block % 6 !== 5) continue;
         const cutoff = frames.timestampAt(frames.length - 1) + 1;
-        let due, runs = 0;
-        do {
+        const previousTrace = workspace.numericSource.frames.latestTrace ?? -Infinity;
+        let due = await adapter.collect(workspace, inputs, cutoff), runs = 0;
+        assert.ok(workspace.numericSource.frames.latestTrace > previousTrace,
+            'one relay batch must publish samples despite 6144 PCM frames arriving since the previous request');
+        while (due <= cutoff && ++runs < 20) {
             due = await adapter.collect(workspace, inputs, cutoff);
-        } while (due <= cutoff && ++runs < 20);
+        }
         const mirrored = workspace.numericSource.frames;
         assert.equal(due, Infinity);
         assert.equal(mirrored.latestTrace, frames.timestampAt(frames.length - 1));
@@ -206,8 +209,18 @@ test('paired source formulas execute in ordered batches and project results with
     await frames.flushBackendFormulas();
     assert.deepEqual([...frames.copyChannel(1)], [NaN, 4, 1]);
     frames.appendAudio([Float32Array.of(18, 20)], 103, 1, 4);
+    const before = frames.waveletFormulaRange(1);
+    assert.equal(before.ready, 3);
     await frames.flushBackendFormulas();
     assert.deepEqual([...frames.copyChannel(1)], [NaN, 4, 1, 11, 2]);
+    const { key, token, ready, offset } = frames.waveletFormulaRange(1);
+    assert.equal(ready, 5);
+    assert.equal(offset + frames.frameOrdinalAt(0), 0);
+    const request = { kind: 'workspace-sync', operation: 'computed-wavelet-samples', key, token,
+        ranges: [{ channel: 1, first: -1, end: 6, clipFirst: 0, clipEnd: 5 }] };
+    const [result] = await backend.runAnalysis(request);
+    assert.deepEqual([...result.values], [NaN, ...frames.copyChannel(1), NaN]);
+    await assert.rejects(backend.runAnalysis({ ...request, token: 'outdated' }), { code: 'stale-workspace-window' });
     frames.dispose();
 });
 
@@ -262,6 +275,14 @@ test('workspace CSV and frequency snapshots read exact retained backend rows thr
         token: frames.backendCursor.token, ranges: [{ channel: 1, start: 0, end: 8 }] };
     const result = await backend.runAnalysis(request);
     assert.deepEqual(result.columns, [ordinary]);
+    const read = { ...request, operation: 'wavelet-samples',
+        ranges: [
+            { channel: 0, native: true, first: -2, end: 10, clipFirst: 0, clipEnd: 8 },
+            { channel: 1, native: false, first: 0, end: 8, clipFirst: 0, clipEnd: 8 }
+        ] };
+    const [native, grid] = await backend.runAnalysis(read);
+    assert.deepEqual([...native.values], [NaN, NaN, 1, 2, 3, 4, 5, 6, 7, 8, NaN, NaN]);
+    assert.deepEqual(grid.values, ordinary);
     await assert.rejects(backend.runAnalysis({ ...request, token: 'expired-capture' }),
         error => error.code === 'stale-workspace-window');
 });

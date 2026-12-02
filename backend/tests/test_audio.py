@@ -122,6 +122,25 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(first.first_frame, 0)
         self.assertEqual(first.dropped_frames, first.first_frame)
         self.assertTrue(first.discontinuity)
+        stats = handle.capture_diagnostics()
+        self.assertEqual(stats["capturedFrames"], 40)
+        self.assertEqual(stats["queueEvictedFrames"], first.first_frame)
+        self.assertEqual(stats["deviceMissingFrames"], 0)
+        self.assertEqual(stats["queuePeakPackets"], 32)
+
+    async def test_capture_diagnostics_count_device_gap_separately(self):
+        driver = FakeAudioDriver([packet(4, 1, 2), packet(9, 2, 3, discontinuity=True)])
+        delivered = asyncio.Queue()
+        handle = await open_audio({}, lambda *args: delivered.put_nowait(args), driver=driver)
+        self.addAsyncCleanup(handle.close)
+        await asyncio.wait_for(delivered.get(), 1)
+        await asyncio.wait_for(delivered.get(), 1)
+        stats = handle.capture_diagnostics()
+        self.assertEqual(stats["capturedFrames"], 5)
+        self.assertEqual(stats["deliveredFrames"], 5)
+        self.assertEqual(stats["deviceMissingFrames"], 3)
+        self.assertEqual(stats["deviceDiscontinuities"], 1)
+        self.assertEqual(stats["queueEvictedFrames"], 0)
 
     async def test_open_returns_before_delivery_and_estimates_invalid_timestamps(self):
         driver = FakeAudioDriver([packet(20, 1.5, 2), packet(None, None, 1)])

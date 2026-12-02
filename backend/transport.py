@@ -77,21 +77,32 @@ class _Transport:
         self._on_status = on_status
         self._close_task = None
         self._disconnected = False
+        self._received_bytes = self._received_chunks = self._read_errors = self._delivery_errors = 0
         self.local_address = None
 
     def _status(self, event, error=None):
         _notify(self._on_status, event, error)
 
     def _deliver(self, data):
+        self._received_bytes += len(data)
+        self._received_chunks += 1
         try:
             self._on_bytes(data)
         except Exception as exc:
+            self._delivery_errors += 1
             asyncio.get_running_loop().call_exception_handler(
                 {"message": f"{self._resource} byte callback failed", "exception": exc}
             )
 
     def _error(self, error):
+        self._read_errors += 1
         self._status("error", str(_resource_error(self._resource, error)))
+
+    def capture_diagnostics(self):
+        return {
+            "receivedBytes": self._received_bytes, "receivedChunks": self._received_chunks,
+            "readErrors": self._read_errors, "deliveryErrors": self._delivery_errors,
+        }
 
     def _disconnect(self):
         if not self._disconnected:

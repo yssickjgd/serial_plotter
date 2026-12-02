@@ -16,7 +16,8 @@
             const grid = waveletResolutionGrid(task);
             const { first: inputFirst, key, samples } = task.liveBlocks;
             const end = inputFirst + (samples?.length ?? task.values.length);
-            const stream = [key, task.rate, task.visibleLength, Boolean(task.removeDc), grid.frequencyScale, grid.rows].join('/');
+            const stream = [key, task.rate, task.visibleLength, Boolean(task.removeDc), grid.frequencyScale, grid.rows,
+                task.frequencyRows, task.frequencyBand].join('/');
             const retained = this.previous?.stream === stream ? this.previous.end : 0;
             const payloadFirst = retained > inputFirst && retained < end ? retained : inputFirst;
             // Only transfer the delta. The original task is still used for exact CSV export.
@@ -26,6 +27,9 @@
                 end, rate: task.rate, visibleStart: task.visibleStart, visibleLength: task.visibleLength,
                 cuts: task.cuts, edgeExtension: task.edgeExtension, removeDc: Boolean(task.removeDc),
                 frequencyScale: grid.frequencyScale, frequencyRows: grid.rows, epoch: 0,
+                ...(grid.frequencyBand !== undefined && {
+                    frequencyCenters: Float64Array.from({ length: grid.rows }, (_, i) => grid.frequencyAt(i))
+                }),
                 capacity: task.visibleLength + waveletContextSamples(task.visibleLength) };
             return new Promise(resolve => {
                 const id = ++this.nextId;
@@ -64,6 +68,7 @@
                 this._finish({ ...result, engine: 'v2', first: grid.first, fullRows: grid.rows,
                     fullColumns: grid.fullColumns, rowStart: 0, positions: grid.positions,
                     frequencyScale: grid.frequencyScale, highBandStart: waveletHighBandStart('morlet', grid.nyquist),
+                    ...(grid.frequencyBand !== undefined && { frequencyBand: grid.frequencyBand }),
                     minMagnitude, incremental: { rows, reused, calculated: computed } });
             };
             return worker;

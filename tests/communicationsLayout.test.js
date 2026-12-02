@@ -54,6 +54,29 @@ test('source sidebar drag order and width are restored without changing source i
     assert.equal(restored.get('serial-source-resizer').getAttribute('aria-valuenow'), '340');
 });
 
+test('the selected source has its binding and connection actions at the bottom of connection parameters', t => {
+    const f = communications(t, { wide: true });
+    const footer = f.get('serial-config-form').children.at(-1);
+    const primary = f.get('serial-primary-connect').parentElement.parentElement;
+    assert.ok(footer.contains(primary));
+    assert.ok(primary.contains(f.get('serial-primary-bind')));
+    assert.ok(primary.contains(f.get('serial-primary-binding')));
+    assert.equal(primary.hidden, false);
+
+    f.click('serial-source-add');
+    const second = f.get('serial-2-connect').parentElement.parentElement;
+    assert.ok(footer.contains(second));
+    assert.equal(primary.hidden, true);
+    assert.equal(second.hidden, false);
+    f.change('conn-type', 'microphone');
+    assert.equal(f.get('serial-2-bind').hidden, true);
+    assert.equal(f.get('serial-2-binding').hidden, true);
+    assert.equal(second.hidden, false);
+    f.click('serial-2-remove');
+    assert.equal(footer.contains(second), false);
+    assert.equal(primary.hidden, false);
+});
+
 test('sidebar connect button toggles one source and stays in sync with its connection details', async t => {
     const f = communications(t, { wide: true });
     f.click('serial-source-add'); f.change('conn-type', 'microphone');
@@ -150,7 +173,7 @@ test('synchronized grid settings belong to the main channel tab and plot help fo
     const multi = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
     f.app.widgets.activate(multi.id);
     assert.equal(f.get('plot-workspace-sampling-hint').hidden, false);
-    assert.equal(f.get('plot-sample-axis-hint').hidden, true);
+    assert.equal(f.get('plot-sample-axis-hint'), null);
     f.app.widgets.activate(single.id);
     assert.equal(f.get('plot-workspace-sampling-hint').hidden, true);
 });

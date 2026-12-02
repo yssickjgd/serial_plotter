@@ -7,6 +7,7 @@ const { ComputedFrames } = require('../computedFrames');
 const { synchronizedCsvRow } = require('../engineExport');
 const { Protocol } = require('../protocolEngine');
 const { protocolFieldProjection } = require('../dataEngine');
+const { nativeChannelEvents, readNativeWaveletSamples } = require('../analysisSamples');
 
 class InputFrames {
     constructor() {
@@ -150,6 +151,10 @@ async function runComputed(task, context) {
     const { key, revision, first, capacity, rawChannels, names, definitions, columns, operation } = task;
     if (operation === 'computed-dispose') { states.delete(key); return null; }
     let state = states.get(key);
+    if (operation === 'computed-wavelet-samples') {
+        if (!state || task.token !== String(state.revision)) throw staleWorkspace();
+        return queryWaveletSamples(task, state.frames, state.next - state.frames.length, state.next);
+    }
     if (operation === 'computed-read' && (!state || state.revision !== revision || first > state.next))
         throw Object.assign(new Error('运算通道历史已变化，请重新应用设置'), { code: 'stale-workspace-window' });
     if (!state && task.knownState)
@@ -189,17 +194,44 @@ async function runComputed(task, context) {
         columns: formulas.map(({ number }) => [number, frames.copyChannel(number - 1, start, end)]) };
 }
 
+const staleWorkspace = () => Object.assign(new Error('同步表保留范围已变化，请重试'), { code: 'stale-workspace-window' });
+
+function queryWaveletSamples(task, frames, head, next) {
+    const validChannel = channel => Number.isSafeInteger(channel) && channel >= 0 && channel < frames.channelCount;
+    const { ranges } = task;
+    if (!Array.isArray(ranges) || ranges.length > 16) throw new RangeError('小波同步表区间无效');
+    return ranges.map(({ channel, first, end, clipFirst, clipEnd, native }) => {
+        if (!validChannel(channel) || ![first, end, clipFirst, clipEnd].every(Number.isSafeInteger) ||
+            first > clipFirst || clipFirst >= clipEnd || clipEnd > end || end - first > 2500000)
+            throw new RangeError('小波同步表区间无效');
+        const events = native ? nativeChannelEvents(frames, channel) : null;
+        const firstRetained = events?.at(0);
+        if (native && !firstRetained) throw staleWorkspace();
+        const retainedFirst = native ? firstRetained.sampleOrdinal - Number(Boolean(firstRetained.origin)) : head;
+        const retainedEnd = native ? events.at(-1).sampleOrdinal : next;
+        const start = Math.max(clipFirst, retainedFirst), stop = Math.min(clipEnd, retainedEnd);
+        if ((start !== clipFirst || stop !== clipEnd) && task.allowPartialSampleRange !== true) throw staleWorkspace();
+        if (start >= stop) return { values: new Float64Array(end - first).fill(NaN), cuts: [] };
+        const series = native ? readNativeWaveletSamples(events, start, stop) :
+            { values: frames.copyChannel(channel, start - head, stop - head), cuts: [] };
+        if (first === start && end === stop) return series;
+        const values = new Float64Array(end - first).fill(NaN), offset = start - first;
+        values.set(series.values, offset);
+        return { values, cuts: series.cuts.map(cut => cut + offset) };
+    });
+}
+
 function queryWorkspace(task, state) {
     const frames = state?.workspace.numericSource.frames;
     const token = frames && [state.id, state.workspace.epoch, frames.generation].join('/');
-    const stale = () => Object.assign(new Error('同步表保留范围已变化，请重试'), { code: 'stale-workspace-window' });
-    if (task.token !== token || !frames) throw stale();
+    if (task.token !== token || !frames) throw staleWorkspace();
     const validRange = (start, end) => Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
         start >= frames.head && start <= end && end <= frames.next;
     const validChannel = channel => Number.isSafeInteger(channel) && channel >= 0 && channel < frames.channelCount;
+    if (task.operation === 'wavelet-samples') return queryWaveletSamples(task, frames, frames.head, frames.next);
     if (task.operation === 'workspace-csv') {
         const { head, start, end, indices } = task;
-        if (head !== frames.head || !validRange(head + start, head + end)) throw stale();
+        if (head !== frames.head || !validRange(head + start, head + end)) throw staleWorkspace();
         if (!Array.isArray(indices) || !indices.every(validChannel) || end - start > 1024 ||
             (end - start) * indices.length > Math.max(16384, indices.length))
             throw new RangeError('同步表导出范围无效');
@@ -210,7 +242,7 @@ function queryWorkspace(task, state) {
     const { ranges } = task;
     if (!Array.isArray(ranges) || ranges.length > 32 ||
         ranges.some(({ channel }) => !validChannel(channel))) throw new RangeError('同步表频谱通道无效');
-    if (ranges.some(({ start, end }) => !validRange(start, end))) throw stale();
+    if (ranges.some(({ start, end }) => !validRange(start, end))) throw staleWorkspace();
     const snapshots = [], columns = [];
     for (const { channel, start, end } of ranges) {
         const snapshot = frames.fftSnapshot(channel, start - frames.head, end - frames.head, true);
@@ -223,11 +255,12 @@ function queryWorkspace(task, state) {
 async function runWorkspace(task, context) {
     const { key, capacity, memoryLimit, settings, revision, operation } = task;
     if (typeof key !== 'string' || key.length > 64) throw new RangeError('同步工作区编号无效');
-    if (['computed', 'computed-definitions', 'computed-read', 'computed-dispose'].includes(operation))
+    if (['computed', 'computed-definitions', 'computed-read', 'computed-dispose', 'computed-wavelet-samples'].includes(operation))
         return runComputed(task, context);
     const states = context.get('workspaces') ?? new Map();
     context.set('workspaces', states);
-    if (operation === 'workspace-csv' || operation === 'fft-snapshots') return queryWorkspace(task, states.get(key));
+    if (operation === 'workspace-csv' || operation === 'fft-snapshots' || operation === 'wavelet-samples')
+        return queryWorkspace(task, states.get(key));
     if (operation === 'dispose') {
         states.get(key)?.workspace.dispose();
         states.delete(key);
@@ -297,4 +330,4 @@ async function runWorkspace(task, context) {
     return { due, delta, lastControl: state.lastControl };
 }
 
-module.exports = { runWorkspace };
+module.exports = { runWorkspace, queryWorkspace };

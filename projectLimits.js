@@ -5,6 +5,7 @@ const PROJECT_LIMITS = Object.freeze({
     minPoints: 2,
     maxPoints: 3600000,
     maxPlotWindowPoints: 65536,
+    maxFftOverlap: 75,
     referenceSampleRate: 1000,
     microphoneSampleRate: 48000,
     defaultMaxRawFrameBytes: 1024,

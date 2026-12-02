@@ -84,6 +84,10 @@ class AudioHandle:
         self._drain_scheduled = False
         self._first_captured_frame = None
         self._next_delivered_frame = None
+        self._next_captured_frame = None
+        self._captured_frames = self._delivered_frames = 0
+        self._device_missing_frames = self._device_discontinuities = 0
+        self._queue_evicted_frames = self._queue_peak_packets = 0
         self._thread = threading.Thread(
             target=self._capture, args=(kind, device_id, driver), name=f"WASAPI {kind}", daemon=True,
         )
@@ -154,7 +158,15 @@ class AudioHandle:
         with self._queue_lock:
             if self._first_captured_frame is None:
                 self._first_captured_frame = frame
+            if self._next_captured_frame is not None:
+                self._device_missing_frames += max(0, frame - self._next_captured_frame)
+            self._next_captured_frame = frame + raw.frames
+            self._captured_frames += raw.frames
+            self._device_discontinuities += bool(raw.discontinuity)
+            if len(self._packets) == self._packets.maxlen:
+                self._queue_evicted_frames += self._packets[0][0].frames
             self._packets.append((raw, frame, timestamp, rate, pcm))
+            self._queue_peak_packets = max(self._queue_peak_packets, len(self._packets))
             if not self._drain_scheduled:
                 self._drain_scheduled = True
                 self._loop.call_soon_threadsafe(self._drain)
@@ -185,10 +197,24 @@ class AudioHandle:
                         dropped_frames=dropped,
                     ))
                 self._on_audio(frame, rate, pcm)
+                with self._queue_lock:
+                    self._delivered_frames += raw.frames
             except Exception as error:
                 self._stop.set()
                 self._report_error(error)
                 return
+
+    def capture_diagnostics(self):
+        with self._queue_lock:
+            return {
+                "capturedFrames": self._captured_frames,
+                "deliveredFrames": self._delivered_frames,
+                "deviceMissingFrames": self._device_missing_frames,
+                "deviceDiscontinuities": self._device_discontinuities,
+                "queueEvictedFrames": self._queue_evicted_frames,
+                "queuePendingPackets": len(self._packets),
+                "queuePeakPackets": self._queue_peak_packets,
+            }
 
     def _end(self, failure):
         if not self._ready.done():

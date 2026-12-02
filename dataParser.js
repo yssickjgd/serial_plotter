@@ -258,6 +258,8 @@ class DataParser {
             if (kind) {
                 if (this.onFrameError) this._notify(this.onFrameError, kind === 1 ? 'footer' : 'checksum', time, bytes, metadata);
             } else {
+                if (remote.waveletInput) metadata.waveletInput = { ...remote.waveletInput,
+                    first: remote.waveletInput.first + valuesOffset / this.channelsCount };
                 const values = remote.values.subarray(valuesOffset, valuesOffset + this.channelsCount);
                 valuesOffset += this.channelsCount;
                 if (this.integer64Layout) metadata.integer64Layout = this.integer64Layout;

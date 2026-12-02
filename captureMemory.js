@@ -36,7 +36,7 @@ class CaptureMemoryBudget {
 
     measure() {
         const service = this.service;
-        let usedBytes = service.history.estimatedMemoryBytes;
+        let usedBytes = service.history.estimatedMemoryBytes + (service.pausedAudio?.bytes ?? 0);
         for (const frames of this._buffers()) usedBytes += frames.estimatedMemoryBytes;
         for (const source of service.sources) {
             usedBytes += (source.parser.estimatedMemoryBytes ?? source.parser.buffer?.byteLength ?? 0) + (source.errorBytes ?? 0) + source.errors.length * 256;

@@ -133,6 +133,38 @@ test('one explicit logout releases the session even when acquisition closes its 
     assert.equal(client.session, null);
 });
 
+test('analysis detects a detached Python session before the WebSocket close event and can resume it', async () => {
+    const states = [];
+    let status = 403, reason = 'analysis-origin';
+    class Socket {
+        constructor() { queueMicrotask(() => { this.readyState = 1; this.onopen(); }); }
+        send(data) {
+            const { id } = JSON.parse(data);
+            this.onmessage({ data: JSON.stringify({ id, ok: true, session: 'resume', instance: 'local' }) });
+        }
+        close() { this.readyState = 2; }
+    }
+    const client = new PythonBackendClient({ WebSocketClass: Socket, onState: state => states.push(state),
+        fetchRequest: async () => status === 403
+            ? { ok: false, status, json: async () => ({ code: reason, error: reason }) }
+            : { ok: true, headers: new Headers(), arrayBuffer: async () => encodeAnalysisJob({ index: 1 }) } });
+    const base = 'http://127.0.0.1:7820', task = { kind: 'time-scan' };
+    await client.bind(base, 'code');
+    await assert.rejects(client.runAnalysis(task), { code: 'analysis-origin' });
+    const socket = client.socket;
+    assert.equal(client.state, 'bound');
+    reason = 'analysis-session-inactive';
+    await assert.rejects(client.runAnalysis(task), { code: reason });
+    assert.equal(client.state, 'offline');
+    assert.equal(client.socket, null);
+    assert.equal(client.session, 'resume');
+    await client.bind(base);
+    socket.onclose();
+    status = 200;
+    assert.deepEqual(await client.runAnalysis(task), { index: 1 });
+    assert.deepEqual(states, ['bound', 'offline', 'bound']);
+});
+
 test('a resumed Python source delivers only missing records and reports an evicted prefix', async () => {
     const received = [], gaps = [], startingCursors = [], replayStates = [];
     let reconnect = false, step = 0;

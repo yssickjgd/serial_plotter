@@ -2,6 +2,7 @@
 const { randomUUID } = require('node:crypto');
 const { SynchronizedFrames } = require('../engineFrames');
 const { applyWorkspaceDelta, packWorkspaceDelta } = require('../workspaceProjection');
+const { queryWorkspace } = require('./workspace_kernel.cjs');
 
 async function runProtocolSync(task, context) {
     const { key, revision, operation, options, operations = [], initial } = task;
@@ -12,6 +13,7 @@ async function runProtocolSync(task, context) {
         tables.delete(key);
         return null;
     }
+    if (operation === 'wavelet-samples') return queryWorkspace(task, tables.get(key));
     if (operation !== 'collect' || !Array.isArray(operations) || operations.length > 65536)
         throw new RangeError('协议同步表操作无效');
     let table = tables.get(key);

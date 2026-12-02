@@ -20,6 +20,7 @@ class FrameBuffer {
         this.head = 0;
         this.length = 0;
         this.version = 0;
+        this.generation = 0;
         this.timestampsMonotonic = true;
         this.rawMode = false;
         this.appendedFrames = 0;
@@ -191,6 +192,7 @@ class FrameBuffer {
         this.rawMode = next;
         this.frames = [];
         this.values = [];
+        this.generation++;
         this.version++;
     }
 
@@ -531,12 +533,14 @@ class FrameBuffer {
         if (other === this) return;
         const nextVersion = this.version + 1;
         for (const key of ['channelCount', 'capacity', 'storageCapacity', 'values', 'frames',
-            'head', 'length', 'timestampsMonotonic', 'rawMode', 'rawBytesWritten', 'retainedByteLength', 'appendedFrames']) this[key] = other[key];
+            'head', 'length', 'timestampsMonotonic', 'rawMode', 'rawBytesWritten', 'retainedByteLength', 'appendedFrames', 'stftCuts']) this[key] = other[key];
+        this.generation++;
         this.version = nextVersion;
         other.clear();
     }
 
     clear() {
+        this.stftCuts = null;
         this.appendedFrames = 0;
         this.rawBytesWritten = 0;
         this.retainedByteLength = 0;
@@ -545,6 +549,7 @@ class FrameBuffer {
         this.timestampsMonotonic = true;
         this.head = 0;
         this.length = 0;
+        this.generation++;
         this.version++;
     }
 }
