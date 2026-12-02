@@ -16,25 +16,49 @@ const cli = parseArgs({ options: {
     engine: { type: 'string', default: 'cpu' }, python: { type: 'string' }, chrome: { type: 'string' },
     seconds: { type: 'string', default: '45' }, warmup: { type: 'string', default: '14' },
     output: { type: 'string' }, config: { type: 'string' }, recording: { type: 'string' }, 'cpu-profile': { type: 'string' },
+    'backend-capture': { type: 'boolean' }, 'node-backend': { type: 'boolean' }, 'wavelet-band': { type: 'string' }, 'wavelet-points': { type: 'string' },
+    'web-trial': { type: 'boolean' }, 'stft-window': { type: 'string', default: '2048' },
+    'stft-view': { type: 'string', default: 'phaseSpectrogram' },
+    'expect-compute-engine': { type: 'string' },
     'check-fixture': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
 } }).values;
 if (cli.help) {
     console.log('Usage: node backend/benchmark/replay.mjs --engine cpu|cuda --python PATH [--chrome PATH] ' +
-        '[--warmup 14] [--seconds 45] [--config FILE] [--recording FILE] [--output FILE] [--cpu-profile FILE]\n' +
+        '[--warmup 14] [--seconds 45] [--config FILE] [--recording FILE] [--output FILE] [--cpu-profile FILE] [--backend-capture]\n' +
+        'Use --stft-view spectrogram|phaseSpectrogram and --stft-window 0|2–65536.\n' +
+        'Use --web-trial with browser injection to replay without pairing, or --node-backend to invoke Node V3.\n' +
+        'Use --wavelet-band LOW,HIGH and --wavelet-points N for the paused transform.\n' +
         'Use --check-fixture to validate the shared replay fixture without starting Python or Chrome.');
     process.exit(0);
 }
 
 const { engine } = cli;
+const expectedComputeEngine = cli['expect-compute-engine'] ?? engine;
+const backendCapture = cli['backend-capture'] === true;
+const nodeBackend = cli['node-backend'] === true;
+const webTrial = cli['web-trial'] === true;
+const stftWindow = Number(cli['stft-window']), stftView = cli['stft-view'];
+if (webTrial && backendCapture) throw new Error('Web trial uses browser injection');
+if (!['spectrogram', 'phaseSpectrogram'].includes(stftView) || !Number.isSafeInteger(stftWindow) ||
+    stftWindow < 0 || stftWindow === 1 || stftWindow > 65536) throw new Error('Invalid STFT mode or window');
+const frequencyBand = cli['wavelet-band']?.split(',').map(Number) ?? null;
+const computePoints = Number(cli['wavelet-points'] ?? 0);
+if (frequencyBand && (frequencyBand.length !== 2 || !frequencyBand.every(Number.isFinite) ||
+    frequencyBand[0] <= 0 || frequencyBand[1] <= frequencyBand[0] || frequencyBand[1] > pcmRate / 2))
+    throw new Error('--wavelet-band must be two positive increasing frequencies at or below Nyquist');
+if (computePoints && (!Number.isSafeInteger(computePoints) || computePoints < 2 || computePoints > 65536))
+    throw new Error('--wavelet-points must be 0 or 2–65536');
+if (cli['wavelet-points'] !== undefined && !Number.isFinite(computePoints))
+    throw new Error('--wavelet-points is invalid');
 const warmup = Number(cli.warmup), seconds = Number(cli.seconds);
 if (!['cpu', 'cuda'].includes(engine)) throw new Error('--engine must be cpu or cuda');
+if (!['cpu', 'cuda'].includes(expectedComputeEngine))
+    throw new Error('--expect-compute-engine must be cpu or cuda');
 if (!Number.isFinite(warmup) || warmup < 6 || warmup > 120) throw new Error('--warmup must be 6–120 seconds');
 if (!Number.isFinite(seconds) || seconds < 1 || seconds > 120) throw new Error('--seconds must be 1–120 seconds');
 const sourceBlocks = Math.floor((warmup + seconds) * pcmRate / pcmBlock);
 const rawWorkspace = cli.config ? JSON.parse(readFileSync(path.resolve(cli.config), 'utf8').replace(/^\uFEFF/, '')) : makeWorkspace();
 if (cli.config) {
-    rawWorkspace.widgets = rawWorkspace.widgets.filter(widget => widget.id !== 'wave-33');
-    delete rawWorkspace.workspace.rects['wave-33'];
     rawWorkspace.global.plotWindowSeconds = '5';
     const wavelet = rawWorkspace.widgets.find(widget => widget.id === waveletId);
     if (wavelet?.settings.connectionSource !== pcmSource ||
@@ -42,6 +66,15 @@ if (cli.config) {
         throw new Error('The imported configuration does not match the replay source bindings');
     Object.assign(wavelet.settings, { frequencyRows: 96, timeColumns: 0, timeStride: 0 });
 }
+if (backendCapture) {
+    rawWorkspace.global.pythonSerialPath = 'primary';
+    rawWorkspace.serialSources.entries.find(source => source.id === secondSerial).pythonSerialPath = secondSerial;
+}
+const comparisonWavelet = rawWorkspace.widgets.find(widget => widget.id === waveletId);
+Object.assign(comparisonWavelet.settings, { computeWindowPoints: computePoints, viewMode: stftView,
+    stftWindowPoints: stftWindow, stftOverlap: 75 });
+if (frequencyBand) Object.assign(comparisonWavelet.settings, { yAuto: false, frequencyRows: 0,
+    yMin: frequencyBand[0], yMax: frequencyBand[1] });
 const workspace = WidgetConfig.validateWorkspaceConfig(rawWorkspace);
 const workerCode = '(' + replayWorker.toString() + ')(' + [pcmRate, pcmBlock, serialRate].join(',') + ')';
 const recording = cli.recording ? readFileSync(path.resolve(cli.recording)) : null;
@@ -53,7 +86,9 @@ const fixture = {
     recordingSha256: recording && createHash('sha256').update(recording).digest('hex'),
     layout: cli.config ? 'imported' : 'built-in', widgets: workspace.widgets.length, serialChannelsPerSource: 25, serialRate, pcmRate,
     pcmChannels: 2, pcmBlock, sourceBlocks, warmup, seconds,
-    synchronizedCapacity: Number(workspace.global.maxPoints), synchronizationRate: workspace.workspaceChannels.sampleRate
+    synchronizedCapacity: Number(workspace.global.maxPoints), synchronizationRate: workspace.workspaceChannels.sampleRate,
+    inputPath: backendCapture ? nodeBackend ? 'node-capture-drivers' : 'python-capture-drivers' : 'browser-injection',
+    frequencyBand, computePoints, stftView, stftWindow, webTrial
 };
 if (cli['check-fixture']) {
     console.log(JSON.stringify(fixture, null, 2));
@@ -137,18 +172,26 @@ async function connectDevTools(url, timeout) {
     return { ws, call, evaluate, timeout, get lastPageError() { return lastPageError; } };
 }
 
-const backend = start(python, ['-m', 'backend.service', '--engine', engine, '--port', '0'], {
+const backendArgs = nodeBackend ? backendCapture
+    ? ['backend/benchmark/nodeCapture.cjs', '--engine', engine, '--seconds', String(warmup + seconds),
+        ...(cli.recording ? ['--recording', path.resolve(cli.recording)] : [])]
+    : ['scripts/start-v3.cjs', '--engine', engine, '--no-open']
+    : backendCapture
+    ? ['-m', 'backend.benchmark.capture', '--serve', '--engine', engine, '--seconds', String(warmup + seconds),
+        ...(cli.recording ? ['--recording', path.resolve(cli.recording)] : [])]
+    : ['-m', 'backend.service', '--engine', engine, '--port', '0'];
+const backend = start(nodeBackend ? process.execPath : python, backendArgs, {
     env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' }, stdio: ['ignore', 'pipe', 'inherit']
 });
 let log = '', chromeProcess, profile, tmpRoot, devtools;
 backend.stdout.setEncoding('utf8').on('data', chunk => { log += chunk; });
 try {
     const { origin, accessCode } = await until(() => {
-        assertRunning(backend, 'Python backend');
+        assertRunning(backend, 'V3 backend');
         const address = log.match(/SerialPlotter V3: (http:\/\/127\.0\.0\.1:\d+)\//)?.[1];
         const code = log.match(/访问码: ([a-zA-Z0-9_-]+)\r?\n/)?.[1];
         return address && code ? { origin: address, accessCode: code } : null;
-    }, 'Python backend did not publish its loopback endpoint');
+    }, 'V3 backend did not publish its loopback endpoint');
 
     mkdirSync(path.join(root, 'tmp'), { recursive: true });
     tmpRoot = realpathSync(path.join(root, 'tmp'));
@@ -174,7 +217,7 @@ try {
         'V3 workspace did not initialize in Chrome').catch(error => {
         throw new Error(devtools.lastPageError ?? error.message);
     });
-    if (recording) {
+    if (recording && !backendCapture) {
         await devtools.evaluate('globalThis.v3Recording=new Uint8Array(' + recording.length + ');undefined');
         for (let first = 0; first < recording.length; first += 192 * 1024) {
             const chunk = recording.subarray(first, first + 192 * 1024).toString('base64');
@@ -188,7 +231,8 @@ try {
     }
     const result = await devtools.evaluate('(' + runInBrowser.toString() + ')(' + JSON.stringify({
         workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
-        workerCode, sourceBlocks, warmup, seconds
+        workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
+        webTrial, stftWindow, stftView, nodeBackend
     }) + ')', devtools.timeout);
     if (cli['cpu-profile']) {
         const { profile: sample } = await devtools.call('Profiler.stop');

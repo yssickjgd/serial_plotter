@@ -1,0 +1,314 @@
+'use strict';
+
+const { ArrayStream, bytesView, decodeArrayBatch, replayArray } = require('./node_capture_array.cjs');
+const { align, CaptureJournal, packCapture, SampleIndex } = require('./node_capture_journal.cjs');
+const { LineScanner, LiveProjection, RawStream } = require('./node_capture_projection.cjs');
+
+const EMPTY = Buffer.alloc(0);
+const revisionError = '帧解析配置无效';
+
+function specification(spec, message = revisionError) {
+    if (spec == null) return null;
+    if (!Number.isSafeInteger(spec.revision) || spec.revision < 0 ||
+        !spec.format || typeof spec.format !== 'object' || Array.isArray(spec.format))
+        throw new RangeError(message);
+    return spec;
+}
+
+function setSourceFormat(source, name, spec) {
+    source[name + 'Revision'] = spec?.revision ?? null;
+    source[name + 'Format'] = spec?.format ?? null;
+}
+
+function currentFormat(source, name) {
+    return source[name + 'Format'] ? { revision: source[name + 'Revision'], format: source[name + 'Format'] } : null;
+}
+
+function schedule(state, key, deadline, callback) {
+    clearTimeout(state[key]);
+    state[key] = null;
+    if (!Number.isFinite(deadline)) return;
+    const run = () => {
+        const remaining = deadline - performance.now();
+        if (remaining > 0) {
+            state[key] = setTimeout(run, Math.min(Math.ceil(remaining), 2147483647));
+            state[key].unref();
+            return;
+        }
+        state[key] = null;
+        callback();
+    };
+    state[key] = setTimeout(run, Math.max(1, Math.min(Math.ceil(deadline - performance.now()), 2147483647)));
+    state[key].unref();
+}
+
+function countFrames(source, header, payload) {
+    const counts = source.captureCounts;
+    function add(key, count) { counts[key] = (counts[key] ?? 0) + count; }
+    add('archivedEvents', 1);
+    if (header.protocol?.error) add('protocolErrorEvents', 1);
+    if (header.event === 'pcm') {
+        const frames = payload.length / (4 * header.channels);
+        add('audioFrames', frames);
+        add('audioDroppedFrames', header.droppedFrames ?? 0);
+        return frames;
+    }
+    if (header.recordCount !== undefined) {
+        add('protocolRecords', header.recordCount);
+        return header.recordCount;
+    }
+    if (header.array) {
+        add('arrayRecords', header.array.rows);
+        add('arrayRejected', header.array.failures);
+        return header.array.rows;
+    }
+    if (header.raw) {
+        const { ends, gapBefore, before } = header.raw;
+        return ends.length + Number(gapBefore && before > 0);
+    }
+    return Number(header.event === 'bytes' || header.event === 'raw-idle');
+}
+
+class NodeCapture {
+    constructor({ publish, onFault } = {}) {
+        this.publish = publish;
+        this.onFault = onFault;
+        this.active = new Map();
+        this.journal = new CaptureJournal();
+        this.samples = new SampleIndex(this.journal);
+        this.lineProjection = false;
+        this.resetReplayDiagnostics();
+    }
+
+    open(source) {
+        if (this.active.has(source.stream)) throw new RangeError('采集来源重名');
+        source.sequence ??= 0;
+        source.visible ??= true;
+        source.captureCounts = {};
+        const { arrayFormat, rawFormat, protocolFormat, rawFollowFormat } = source.settings;
+        const state = { source, lines: new LineScanner(), arrayTimer: null, rawTimer: null, projectionTimer: null };
+        this.active.set(source.stream, state);
+        try {
+            this.setFormats(source, { specification: arrayFormat, rawSpecification: rawFormat,
+                protocolSpecification: protocolFormat, rawFollowSpecification: rawFollowFormat });
+        } catch (error) {
+            this.active.delete(source.stream);
+            throw error;
+        }
+    }
+
+    activeState(source) {
+        const state = this.active.get(source.stream);
+        return state?.source === source ? state : null;
+    }
+
+    setFormats(source, fields) {
+        const state = this.activeState(source);
+        if (!state) throw new RangeError('来源未连接');
+        const array = specification(fields.specification, 'Data_Array 规则版本无效');
+        const nextArray = array ? new ArrayStream(array.format) : null;
+        const applyRaw = Object.hasOwn(fields, 'rawSpecification');
+        const raw = applyRaw ? specification(fields.rawSpecification, 'Raw_Data 分段规则无效') : null;
+        const nextRaw = raw ? new RawStream(raw.format) : null;
+        const applyProjection = Object.hasOwn(fields, 'protocolSpecification') || Object.hasOwn(fields, 'rawFollowSpecification');
+        const protocol = applyProjection ? specification(fields.protocolSpecification) : null;
+        const rawFollow = applyProjection ? specification(fields.rawFollowSpecification) : null;
+        const projection = protocol || rawFollow ? new LiveProjection(source.stream, protocol, rawFollow) : null;
+
+        clearTimeout(state.arrayTimer);
+        state.arrayTimer = null;
+        state.array = nextArray;
+        setSourceFormat(source, 'array', array);
+        if (applyRaw) {
+            clearTimeout(state.rawTimer);
+            state.rawTimer = null;
+            state.raw = nextRaw;
+            setSourceFormat(source, 'raw', raw);
+        }
+        if (applyProjection) {
+            this.flushProjection(source, state);
+            state.projection = projection;
+            setSourceFormat(source, 'protocol', protocol);
+            setSourceFormat(source, 'rawFollow', rawFollow);
+        }
+    }
+
+    receive(source, input, { timestamp = Date.now(), arrival = performance.now() } = {}) {
+        const state = this.activeState(source);
+        if (!state || !source.visible || !input.length) return;
+        const data = bytesView(input);
+        const size = state.projection ? 4096 : 65536;
+        for (let start = 0; start < data.length && source.visible; start += size) {
+            const bytes = data.subarray(start, start + size), sequence = source.sequence;
+            source.sequence += bytes.length;
+            const header = { event: 'bytes', sequence, timestamp };
+            if (state.raw) header.raw = { revision: source.rawRevision, ...state.raw.append(bytes.length, arrival) };
+            let payload = bytes, sample;
+            if (state.array) {
+                const { rows, values, base, consumed, failures, timeout } = state.array.append(bytes, sequence, arrival);
+                const rowStart = align(bytes.length), valuesStart = align(rowStart + rows.length);
+                header.array = { revision: source.arrayRevision, bytes: bytes.length, rows: rows.length / 12,
+                    valuesStart, base, consumed, failures, timeout };
+                payload = Buffer.alloc(valuesStart + values.byteLength);
+                bytes.copy(payload);
+                payload.set(rows, rowStart);
+                payload.set(new Uint8Array(values.buffer), valuesStart);
+                sample = { frames: values.length / state.array.channels, channels: state.array.channels, offset: valuesStart, width: 8 };
+            }
+            if (state.projection) {
+                try {
+                    ({ payload } = state.projection.push(header, payload, bytes, arrival));
+                } catch (error) {
+                    if (source.protocolRevision !== null) header.protocol = { revision: source.protocolRevision,
+                        bytes: bytes.length, error: error.message };
+                    this.fault(source, state, error);
+                }
+            }
+            this.record(source, header, payload, sample);
+        }
+        if (source.visible) this.scheduleBoundaries(source, state);
+    }
+
+    receivePcm(source, first, rate, channels, input, metadata = {}) {
+        if (!this.activeState(source) || !source.visible) return;
+        const { timestamp, discontinuity, droppedFrames } = metadata ?? {};
+        if (!(input instanceof Uint8Array || input instanceof Float32Array) ||
+            !Number.isSafeInteger(first) || first < 0 || !Number.isFinite(rate) || rate <= 0 ||
+            !Number.isInteger(channels) || channels < 1 || !input.byteLength || input.byteLength % (4 * channels))
+            throw new RangeError('PCM 样点格式无效');
+        const payload = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+        const frames = payload.length / (4 * channels);
+        source.sequence = first + frames;
+        const stamp = Number.isFinite(timestamp) ? timestamp : Date.now() - (frames - 1) * 1000 / rate;
+        this.record(source, { event: 'pcm', first, rate, channels, timestamp: stamp,
+            discontinuity: Boolean(discontinuity), droppedFrames: droppedFrames ?? 0 }, payload,
+            { first, frames, channels, discontinuity: Boolean(discontinuity) });
+    }
+
+    record(source, fields, payload = null, sample) {
+        const stream = source.stream;
+        const header = { ...fields, source: source.key, stream, cursor: this.journal.head(stream) + 1 };
+        if (sample) this.samples.append(header, sample);
+        if (this.lineProjection && header.event === 'bytes' && payload?.length) {
+            const lines = this.activeState(source)?.lines;
+            if (lines) {
+                const rawLength = header.array?.bytes ?? header.protocol?.bytes ?? header.rawFollow?.bytes ?? payload.length;
+                const { tail, dense, payload: flags } = lines.scan(payload.subarray(0, rawLength));
+                header.rawLineCuts = { tail, dense, start: payload.length };
+                if (flags.length) payload = Buffer.concat([payload, flags]);
+            }
+        }
+        const packet = packCapture(header, payload);
+        this.journal.append(stream, packet, countFrames(source, header, payload));
+        this.publish?.(header, payload, packet);
+    }
+
+    scheduleBoundaries(source, state) {
+        const { array, raw, projection } = state;
+        const emit = (event, revision) => {
+            if (this.activeState(source) === state && source.visible)
+                this.record(source, { event, revision, sequence: source.sequence, timestamp: Date.now() });
+        };
+        schedule(state, 'arrayTimer', array?.pending.length && array.timeout ? array.arrival + array.timeout : null, () => {
+            array.pending = EMPTY;
+            emit('array-idle', source.arrayRevision);
+        });
+        schedule(state, 'rawTimer', raw?.pending ? raw.deadline : null, () => {
+            raw.reset();
+            emit('raw-idle', source.rawRevision);
+        });
+        schedule(state, 'projectionTimer', projection?.deadline, () => {
+            this.flushProjection(source, state, true);
+            if (source.visible) this.scheduleBoundaries(source, state);
+        });
+    }
+
+    flushProjection(source, state, idleOnly = false) {
+        clearTimeout(state.projectionTimer);
+        state.projectionTimer = null;
+        if (!state.projection) return;
+        let event;
+        try {
+            event = state.projection.flush(performance.now(), idleOnly);
+        } catch (error) {
+            this.fault(source, state, error);
+        }
+        if (event) this.record(source, event.header, event.payload);
+    }
+
+    fault(source, state, error) {
+        source.visible = false;
+        source.state = 'error';
+        state.projection = null;
+        this.stopTimers(state);
+        if (this.onFault) this.onFault(source, error);
+        else this.record(source, { event: 'source', state: 'error', error: error.message });
+    }
+
+    stopTimers(state) {
+        for (const name of ['arrayTimer', 'rawTimer', 'projectionTimer']) {
+            clearTimeout(state[name]);
+            state[name] = null;
+        }
+    }
+
+    reset(source) {
+        const state = this.activeState(source);
+        if (!state) return;
+        this.stopTimers(state);
+        if (state.array) state.array.pending = EMPTY;
+        state.raw?.reset();
+        if (state.projection) {
+            const protocol = currentFormat(source, 'protocol'), follow = currentFormat(source, 'rawFollow');
+            const replacement = new LiveProjection(source.stream, protocol, follow);
+            this.flushProjection(source, state);
+            state.projection = replacement;
+        }
+        state.lines = new LineScanner();
+    }
+
+    close(source, { retain = false } = {}) {
+        const state = this.activeState(source);
+        if (!state) return;
+        try {
+            this.stopTimers(state);
+            this.flushProjection(source, state);
+        } finally {
+            this.active.delete(source.stream);
+            if (!retain) this.forget(source.stream);
+        }
+    }
+
+    forget(stream) {
+        this.journal.forget(stream);
+        this.samples.tracks.delete(stream);
+    }
+
+    clear() {
+        for (const { source } of this.active.values()) this.reset(source);
+        this.journal.clear();
+        this.samples.tracks.clear();
+    }
+
+    dispose() {
+        for (const { source } of this.active.values()) this.close(source);
+        for (const stream of this.journal.streams.keys()) this.forget(stream);
+    }
+
+    configure(maxBytes, maxFrames) { this.journal.configure(maxBytes, maxFrames); }
+    diagnostics() { return this.journal.diagnostics(); }
+    replayDiagnostics() { return { ...this.replayCounts }; }
+    resetReplayDiagnostics() { this.replayCounts = { sentEvents: 0, reportedMissingEvents: 0 }; }
+    read(reference, { partial = false, requireRetainedRange = false } = {}) {
+        return this.samples.read(reference, partial, requireRetainedRange);
+    }
+
+    replay(requested, retained, { canGoLive = true, fairSources, nextStream, feed = false, respectClear } = {}) {
+        const { missing, ...batch } = this.journal.replay(requested, retained, canGoLive, { fairSources, nextStream, respectClear });
+        if (!feed) this.replayCounts.sentEvents += batch.header.lengths.length;
+        this.replayCounts.reportedMissingEvents += missing;
+        return batch;
+    }
+}
+
+module.exports = { NodeCapture, decodeArrayBatch, replayArray };

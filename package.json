@@ -12,6 +12,7 @@
     "ws": "^8.16.0"
   },
   "optionalDependencies": {
+    "koffi": "3.4.0",
     "serialport": "^13.0.0"
   }
 }

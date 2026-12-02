@@ -1,0 +1,536 @@
+'use strict';
+
+const { createServer } = require('node:http');
+const { createReadStream } = require('node:fs');
+const { realpath, stat } = require('node:fs/promises');
+const { randomBytes, timingSafeEqual } = require('node:crypto');
+const { once } = require('node:events');
+const { relative, resolve, sep, extname } = require('node:path');
+const { WebSocketServer, WebSocket } = require('ws');
+const { decodeV3Packet, encodeV3Packet, decodeAnalysisJob, encodeAnalysisJob } = require('../v3Backend.js');
+const { createAnalysis, analysisWorkerCount } = require('./node_analysis.cjs');
+
+const analysisLimit = 96 * 1048576;
+const messageLimit = 24 * 1048576;
+const queuePacketLimit = 256;
+const queueByteLimit = 2 * 1048576;
+const captureBatchDelayMs = 8;
+const captureIdleWaitMs = 200;
+const mimeTypes = new Map([
+    ['.html', 'text/html; charset=utf-8'], ['.js', 'text/javascript; charset=utf-8'],
+    ['.mjs', 'text/javascript; charset=utf-8'], ['.css', 'text/css; charset=utf-8'],
+    ['.png', 'image/png'], ['.svg', 'image/svg+xml'], ['.ico', 'image/x-icon'], ['.woff', 'font/woff'], ['.woff2', 'font/woff2']
+]);
+const workspaceRoot = resolve(__dirname, '..');
+const sourceId = /^[A-Za-z0-9_-]{1,64}$/;
+const sourceFields = ['stream', 'sequence', 'visible', 'arrayRevision', 'arrayFormat', 'rawRevision', 'rawFormat',
+    'protocolRevision', 'protocolFormat', 'rawFollowRevision', 'rawFollowFormat'];
+const parallelCommands = new Set(['wavelet', 'decode-array-batch', 'capture-next']);
+const error = (message, code = 'request') => Object.assign(new Error(message), { code });
+const record = value => value && typeof value === 'object' && !Array.isArray(value);
+const token = bytes => randomBytes(bytes).toString('base64url');
+
+function matchesSecret(value, expected) {
+    if (typeof value !== 'string' || typeof expected !== 'string' || value.length > 256) return false;
+    const candidate = Buffer.from(value), current = Buffer.from(expected);
+    return candidate.length === current.length && timingSafeEqual(candidate, current);
+}
+
+function authorizedOrigin(request) {
+    const { host, origin } = request.headers;
+    return typeof host === 'string' && /^(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?$/i.test(host) &&
+        (origin === undefined || origin === 'http://' + host);
+}
+
+function bearer(request) {
+    const token = request.headers.authorization;
+    return token?.startsWith('Bearer ') ? token.slice(7) : '';
+}
+
+function json(response, status, value) {
+    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    response.end(JSON.stringify(value));
+}
+
+async function bodyBuffer(request) {
+    const length = Number(request.headers['content-length']);
+    if (length > analysisLimit) throw error('分析任务数据过大', 'analysis-size');
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of request) {
+        size += chunk.length;
+        if (size > analysisLimit) throw error('分析任务数据过大', 'analysis-size');
+        chunks.push(chunk);
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+    return bytes.buffer;
+}
+
+async function serveFile(request, response, url, root) {
+    const pathname = decodeURIComponent(url.pathname);
+    const homepage = pathname === '/' || pathname === '/index.html';
+    if (homepage && !url.searchParams.has('engine')) {
+        response.writeHead(302, { Location: '/?engine=v3' }).end();
+        return;
+    }
+    const filename = homepage ? 'index.html' : pathname.slice(1);
+    if (filename.includes('\\') || filename.split('/').some(part => !part || part.startsWith('.')) ||
+        !homepage && (filename.includes('/') && !/^(assets|v2)\//.test(filename) || extname(filename) === '.html')) {
+        response.writeHead(404).end();
+        return;
+    }
+    const type = mimeTypes.get(extname(filename));
+    const target = type && await realpath(resolve(root, filename)).catch(() => null);
+    const path = target && relative(root, target);
+    const info = target && path && path !== '..' && !path.startsWith('..' + sep) &&
+        (homepage ? path === 'index.html' : extname(path) === extname(filename) &&
+            (!path.includes(sep) || ['assets', 'v2'].includes(path.split(sep)[0]))) &&
+        (await stat(target).catch(() => null));
+    if (!info?.isFile()) { response.writeHead(404).end(); return; }
+    response.writeHead(200, { 'Content-Type': type, 'Content-Length': info.size, 'X-Content-Type-Options': 'nosniff' });
+    if (request.method === 'HEAD') response.end();
+    else createReadStream(target).on('error', reason => response.destroy(reason)).pipe(response);
+}
+
+class Peer {
+    constructor(socket) {
+        this.socket = socket;
+        this.queue = [];
+        this.queuedBytes = 0;
+        this.control = Promise.resolve();
+        this.commands = 0;
+        this.pong = true;
+    }
+    get open() { return this.socket.readyState === WebSocket.OPEN; }
+    get depth() { return this.queue.length + Number(Boolean(this.sending)); }
+    waitForCapture() {
+        return new Promise(resolve => {
+            let batch;
+            const finish = () => {
+                clearTimeout(idle);
+                clearTimeout(batch);
+                this.wakeCapture = null;
+                resolve();
+            };
+            const idle = setTimeout(finish, captureIdleWaitMs);
+            this.wakeCapture = (immediate = false) => {
+                if (immediate) finish();
+                else batch ??= setTimeout(finish, captureBatchDelayMs);
+            };
+        });
+    }
+    canQueue(bytes = 0) {
+        return this.depth < queuePacketLimit && (!this.depth || this.queuedBytes + bytes <= queueByteLimit);
+    }
+    send(header, payload = null, encoded = null, capture = false) {
+        if (!this.open) return false;
+        const packet = payload == null ? JSON.stringify(header) :
+            encoded ?? Buffer.from(encodeV3Packet(header, payload, { align: true }));
+        const bytes = typeof packet === 'string' ? Buffer.byteLength(packet) : packet.byteLength;
+        if (capture && !this.canQueue(bytes)) return false;
+        this.queue.push({ packet, bytes });
+        this.queuedBytes += bytes;
+        this.flush();
+        return true;
+    }
+    flush() {
+        if (!this.open || this.sending || !this.queue.length) return;
+        this.sending = true;
+        const { packet, bytes } = this.queue.shift();
+        this.socket.send(packet, cause => {
+            this.queuedBytes -= bytes;
+            this.sending = false;
+            if (cause) this.socket.terminate();
+            else this.flush();
+        });
+    }
+}
+
+class NodeBackend {
+    constructor({ accessCode, engine, openTransport, listDevices, captureFactory, analysisFactory, decodeArrayBatch }) {
+        Object.assign(this, { accessCode, engine, openTransport, listDevices, analysisFactory, decodeArrayBatch });
+        this.instance = randomBytes(12).toString('hex');
+        this.sources = new Map();
+        this.retired = new Map();
+        this.closing = new Set();
+        this.captureLive = true;
+        this.highWater = this.overflows = 0;
+        this.feed = { batches: 0, events: 0, pendingPeak: 0 };
+        this.capture = captureFactory({ publish: (header, payload, packet) => this.publish(header, payload, packet),
+            onFault: (source, cause) => this.sourceState(source, 'error', cause) });
+    }
+    publish(header, payload, packet) {
+        if (!this.captureLive || !this.owner?.open || header.event === 'tx' && !this.captureClient) return;
+        if (this.owner.captureFeed) { this.owner.wakeCapture?.(); return; }
+        if (!this.owner.send(header, payload, packet, true)) {
+            this.overflows++;
+            this.captureLive = false;
+            for (const source of this.sources.values()) source.traceGap = true;
+            this.owner.socket.close(1013, 'Subscriber behind');
+            return;
+        }
+        this.highWater = Math.max(this.highWater, this.owner.depth);
+    }
+    retainedSources() { return [...this.sources.values(), ...this.retired.values()]; }
+    async pair(peer, { code, resume, takeover, captureReplay, captureFeed, rawLineProjection }) {
+        if (this.owner?.open) throw error('该后端已绑定其它网页', 'workspace-busy');
+        if (this.pairing) throw error('该后端正在绑定其它网页', 'workspace-busy');
+        this.pairing = true;
+        try {
+            await this.releasing;
+            const resumes = matchesSecret(resume, this.session);
+            if (!resumes && !matchesSecret(code, this.accessCode)) throw error('本地后端访问码无效', 'access-code');
+            if (this.session && !resumes) {
+                if (takeover !== true) throw error('原会话仍持有设备，请使用原网页恢复', 'workspace-reserved');
+                await this.release();
+            }
+            if (!peer.open || this.stopping) throw error('打开会话的请求已取消', 'workspace-releasing');
+            if (!this.session) {
+                this.highWater = this.overflows = 0;
+                this.feed = { batches: 0, events: 0, pendingPeak: 0 };
+                this.capture.resetReplayDiagnostics?.();
+                const analysis = await this.analysisFactory({ engine: this.engine,
+                    readCapture: (reference, options) => this.capture.read(reference, options) });
+                if (!peer.open || this.stopping) {
+                    await analysis.dispose();
+                    throw error('打开会话的请求已取消', 'workspace-releasing');
+                }
+                this.analysis = analysis;
+                this.session = token(24);
+            }
+            if (!peer.open || this.stopping) throw error('打开会话的请求已取消', 'workspace-releasing');
+            this.owner = peer;
+            const retained = this.retainedSources();
+            this.captureClient = captureReplay === true;
+            peer.captureFeed = this.captureClient && captureFeed === true;
+            this.capture.lineProjection = rawLineProjection === true;
+            this.captureLive = !(resumes && this.captureClient && retained.length);
+            return { instance: this.instance, session: this.session, engine: this.engine,
+                analysisKinds: this.analysis.analysisKinds, protocolKernel: true, rawFollowKernel: true,
+                strictCaptureProjection: true, captureReplay: { pending: !this.captureLive, retention: true, fairSources: true,
+                    feed: peer.captureFeed },
+                sources: retained.map(source => ({ id: source.key, state: source.state, info: source.detail,
+                    ...Object.fromEntries(sourceFields.map(field => [field, source[field] ?? null])),
+                    gap: Boolean(source.traceGap && !this.captureClient) })) };
+        } finally { this.pairing = false; }
+    }
+    detach(peer) {
+        if (peer !== this.owner) return;
+        this.owner = null;
+        for (const source of this.sources.values()) source.traceGap = true;
+    }
+    sourceState(source, event, cause) {
+        if (this.sources.get(source.key) !== source) return;
+        if (event !== 'peer-disconnected') source.state = event;
+        this.capture.record(source, { event: 'source', state: event, error: cause ? String(cause.message || cause) : null });
+    }
+    async open(key, settings) {
+        const previous = this.sources.get(key);
+        if (previous && !['error', 'disconnected'].includes(previous.state)) {
+            await previous.opening;
+            return { info: previous.detail, state: previous.state, stream: previous.stream };
+        }
+        if (previous) await this.closeSource(key, true);
+        if (this.releasing) throw error('会话正在退出', 'workspace-releasing');
+        if (this.sources.size >= 32) throw error('此实例已达到来源上限', 'source-limit');
+        if (!record(settings)) throw error('来源配置无效');
+        const session = this.session, old = this.retired.get(key);
+        const identical = old && ['mode', 'audioDeviceId', 'audioKind'].every(field => settings[field] === old.settings[field]);
+        const source = { key, settings, stream: identical ? old.stream : token(16), sequence: identical ? old.sequence : 0,
+            visible: settings.visible !== false, state: 'opening', detail: null };
+        await this.capture.open(source);
+        if (this.releasing || session !== this.session) {
+            await this.capture.close(source);
+            throw error('会话正在退出', 'workspace-releasing');
+        }
+        if (old && !identical) this.capture.forget(old.stream);
+        this.retired.delete(key);
+        this.sources.set(key, source);
+        const incoming = () => this.sources.get(key) === source && source.visible;
+        let audioMetadata;
+        const callbacks = {
+            onBytes: bytes => { if (incoming() && bytes.length) this.capture.receive(source, bytes); },
+            onMetadata: metadata => { audioMetadata = metadata; },
+            onAudio: (first, rate, values, channels, metadata) => {
+                if (incoming()) this.capture.receivePcm(source, first, rate, channels, values, metadata ?? audioMetadata);
+            },
+            onStatus: (event, cause) => this.sourceState(source, event, cause)
+        };
+        source.opening = Promise.resolve().then(async () => {
+            source.handle = await this.openTransport(settings, callbacks);
+            const info = source.handle.info;
+            if (info) source.detail = { ...info, label: info.name, trackRate: info.deviceSampleRate, channels: info.channelCount };
+            if (source.state === 'opening') this.sourceState(source, 'connected');
+        });
+        try {
+            await source.opening;
+            if (this.sources.get(key) !== source) throw error('打开来源的请求已取消', 'source-closed');
+            return { info: source.detail, state: source.state, stream: source.stream };
+        } catch (cause) {
+            if (this.sources.get(key) === source) await this.closeSource(key, Boolean(identical));
+            throw cause;
+        } finally { source.opening = null; }
+    }
+    closeSource(key, retain = false) {
+        const source = this.sources.get(key);
+        if (!source) {
+            if (!retain && this.retired.has(key)) {
+                this.capture.forget(this.retired.get(key).stream);
+                this.retired.delete(key);
+            }
+            return Promise.resolve();
+        }
+        this.sources.delete(key);
+        const closing = (async () => {
+            await source.opening?.catch(() => {});
+            try {
+                await this.capture.close(source, { retain });
+                if (retain) {
+                    if (source.state !== 'disconnected') this.capture.record(source, { event: 'source', state: 'disconnected' });
+                    source.state = 'disconnected';
+                    this.retired.set(key, source);
+                }
+            } finally { await source.handle?.close(); }
+        })();
+        this.closing.add(closing);
+        closing.finally(() => this.closing.delete(closing)).catch(() => {});
+        return closing;
+    }
+    release() {
+        if (this.releasing) return this.releasing;
+        this.releasing = (async () => {
+            await Promise.allSettled([...this.sources.keys()].map(key => this.closeSource(key)));
+            await Promise.allSettled(this.closing);
+            for (const source of this.retired.values()) this.capture.forget(source.stream);
+            this.retired.clear();
+            await Promise.allSettled([this.analysis?.dispose(), this.capture.clear()]);
+            this.analysis = null;
+            this.session = null;
+        })().finally(() => { this.releasing = null; });
+        return this.releasing;
+    }
+    replay(peer, header) {
+        if (this.captureLive) throw error('当前连接未等待恢复采集', 'capture-live');
+        const { header: result, payload, nextStream } = this.capture.replay(header.cursors, this.retainedSources(), {
+            canGoLive: peer.canQueue(), fairSources: header.fairSources === true, nextStream: peer.replayNextStream,
+            respectClear: peer.captureFeed
+        });
+        peer.send({ id: header.id, ok: true, ...result }, payload);
+        peer.replayNextStream = nextStream;
+        this.captureLive = result.live;
+    }
+    async nextCapture(peer, cursors) {
+        if (!peer.captureFeed || !this.captureLive || this.releasing) throw error('当前会话未启用实时采集订阅', 'capture-inactive');
+        if (peer.readingCapture) throw error('前一批采集数据仍在交付', 'capture-busy');
+        peer.readingCapture = true;
+        try {
+            const read = () => {
+                const retained = record(cursors) ? this.retainedSources().filter(source => Object.hasOwn(cursors, source.stream)) : [];
+                return this.capture.replay(cursors, retained, { fairSources: true, nextStream: peer.replayNextStream, feed: true });
+            };
+            let batch = read();
+            if (!batch.header.lengths.length && !batch.header.gaps.length && !batch.header.cleared) {
+                await peer.waitForCapture();
+                if (!peer.open || this.owner !== peer) return {};
+                batch = read();
+            }
+            peer.replayNextStream = batch.nextStream;
+            const { header, payload } = batch;
+            if (header.lengths.length) {
+                this.feed.batches++;
+                this.feed.events += header.lengths.length;
+            }
+            const pending = Object.entries(header.heads).reduce((count, [stream, head]) => count + head - header.cursors[stream], 0);
+            this.feed.pendingPeak = Math.max(this.feed.pendingPeak, pending);
+            return { ...header, payload };
+        } finally { peer.readingCapture = false; }
+    }
+    async command(header, payload) {
+        const { cmd, source: key } = header;
+        if (cmd === 'release') { await this.release(); return {}; }
+        if (!this.session || this.releasing) throw error('会话正在退出', 'workspace-releasing');
+        if (cmd === 'list') return { devices: await this.listDevices(header.kind) };
+        if (cmd === 'capture-retention') {
+            const { maxBytes, maxFrames } = header;
+            if (!Number.isSafeInteger(maxBytes) || maxBytes < 1048576 || maxBytes > 8192 * 1048576 ||
+                !Number.isSafeInteger(maxFrames) || maxFrames < 2 || maxFrames > 10000000) throw error('后端历史保留数量无效');
+            this.capture.configure(maxBytes, maxFrames);
+            return {};
+        }
+        if (cmd === 'capture-diagnostics') return { capture: this.capture.diagnostics(),
+            sources: Object.fromEntries(this.retainedSources().map(source => [source.key, { stream: source.stream, sequence: source.sequence,
+                state: source.state, driver: source.handle?.captureDiagnostics?.() ?? null, capture: source.captureCounts }])),
+            queue: { size: this.owner?.depth ?? 0, highWater: this.highWater, overflows: this.overflows, feed: { ...this.feed } },
+            replay: this.capture.replayDiagnostics?.(), waveletHistory: this.analysis.diagnostics?.() };
+        if (cmd === 'capture-clear') {
+            await this.capture.clear();
+            await this.analysis.clear?.();
+            return {};
+        }
+        if (cmd === 'decode-array-batch') return this.decodeArrayBatch(header, payload);
+        if (cmd === 'wavelet') {
+            const { meta, payload: data } = await this.analysis.runWavelet(header, payload);
+            return { ...meta, payload: data };
+        }
+        if (typeof key !== 'string' || !sourceId.test(key)) throw error('来源标识无效');
+        if (cmd === 'open') return this.open(key, header.settings);
+        if (cmd === 'close' || cmd === 'forget-capture') { await this.closeSource(key, cmd === 'close'); return {}; }
+        const source = this.sources.get(key);
+        if (!source?.handle) throw error('来源未连接', 'source-closed');
+        if (cmd === 'send') {
+            if (!source.handle.send) throw error('该来源不支持发送');
+            await source.handle.send(payload);
+            if (this.sources.get(key) === source) this.capture.record(source, { event: 'tx', timestamp: Date.now() }, payload);
+        } else if (cmd === 'visibility') {
+            source.visible = header.visible !== false;
+            await this.capture.reset(source);
+        } else if (cmd === 'array-format') await this.capture.setFormats(source, header);
+        else throw error('未知命令');
+        return {};
+    }
+}
+
+function createBackendServer({ accessCode = token(16), engine = 'cpu', root = workspaceRoot, openTransport, listDevices,
+    captureFactory, analysisFactory, decodeArrayBatch, benchmarkRoute } = {}) {
+    if (!openTransport) openTransport = (...args) => require('./node_transport.cjs').openTransport(...args);
+    if (!listDevices) listDevices = (...args) => require('./node_transport.cjs').listDevices(...args);
+    if (!captureFactory) captureFactory = options => new (require('./node_capture.cjs').NodeCapture)(options);
+    if (!analysisFactory) analysisFactory = createAnalysis;
+    if (!decodeArrayBatch) decodeArrayBatch = (header, payload) => {
+        const result = require('./node_capture.cjs').decodeArrayBatch(header, payload);
+        return { ...result.header, payload: result.payload };
+    };
+    const backend = new NodeBackend({ accessCode, engine, openTransport, listDevices, captureFactory, analysisFactory, decodeArrayBatch });
+    const clients = new Set();
+    const wss = new WebSocketServer({ noServer: true, maxPayload: messageLimit, perMessageDeflate: false });
+    const maxAnalysis = analysisWorkerCount();
+    let analysisJobs = 0, closing;
+    const server = createServer((request, response) => void handleHttp(request, response).catch(cause => {
+        if (response.headersSent) { response.destroy(cause); return; }
+        json(response, cause instanceof URIError ? 400 : 500, { code: cause.code ?? 'request', error: cause.message });
+    }));
+    async function handleHttp(request, response) {
+        const url = new URL(request.url, 'http://127.0.0.1');
+        const { pathname } = url, { method } = request;
+        if (pathname === '/api/v3/health' && method === 'GET')
+            return json(response, 200, { protocol: 3, instance: backend.instance, engine: backend.engine });
+        if (pathname === '/api/v3/release' && method === 'POST') {
+            if (!authorizedOrigin(request) || !matchesSecret(bearer(request), backend.session)) {
+                response.writeHead(403).end(); return;
+            }
+            const owner = backend.owner;
+            await backend.release();
+            owner?.socket.close();
+            response.writeHead(204).end();
+            return;
+        }
+        if (pathname === '/api/v3/analysis' && method === 'POST') {
+            if (!authorizedOrigin(request)) return json(response, 403,
+                { code: 'analysis-origin', error: '请从本地后端提供的网页发起分析' });
+            const peer = backend.owner, secret = bearer(request);
+            const allowed = () => peer?.open && peer === backend.owner && !backend.releasing && matchesSecret(secret, backend.session);
+            const reject = () => json(response, 403, { code: 'analysis-session-inactive', error: '本地后端会话当前不可用' });
+            if (!allowed()) return reject();
+            if (analysisJobs >= maxAnalysis * 8) return json(response, 429, { code: 'busy', error: '后台任务过多' });
+            analysisJobs++;
+            try {
+                const input = await bodyBuffer(request);
+                if (!allowed()) return reject();
+                const task = decodeAnalysisJob(input);
+                if (!record(task) || typeof task.kind !== 'string') throw error('分析任务类型无效');
+                const started = performance.now();
+                const result = await backend.analysis.run(task);
+                if (!allowed()) return reject();
+                const output = Buffer.from(encodeAnalysisJob(result));
+                response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',
+                    'Server-Timing': 'analysis;dur=' + (performance.now() - started).toFixed(2) });
+                response.end(output);
+            } catch (cause) {
+                if (!allowed()) return reject();
+                json(response, cause.code === 'analysis-size' ? 413 : 400, { code: cause.code ?? 'analysis', error: cause.message });
+            } finally { analysisJobs--; }
+            return;
+        }
+        if (benchmarkRoute && pathname.startsWith('/api/benchmark/')) {
+            if (!authorizedOrigin(request) || !backend.owner?.open || !matchesSecret(bearer(request), backend.session))
+                return json(response, 403, { error: '需要当前本地后端会话' });
+            const payload = method === 'POST' ? JSON.parse(Buffer.from(await bodyBuffer(request)).toString('utf8')) : null;
+            return json(response, 200, await benchmarkRoute({ pathname, method, payload, backend }));
+        }
+        if (!['GET', 'HEAD'].includes(method)) { response.writeHead(404).end(); return; }
+        return serveFile(request, response, url, root);
+    }
+    function handlePeer(socket) {
+        const peer = new Peer(socket);
+        clients.add(peer);
+        socket.on('pong', () => { peer.pong = true; });
+        socket.on('error', () => socket.terminate());
+        socket.on('close', () => { peer.wakeCapture?.(true); clients.delete(peer); backend.detach(peer); });
+        socket.on('message', (data, binary) => {
+            let header, payload;
+            try {
+                if (binary) ({ header, payload } = decodeV3Packet(data));
+                else { header = JSON.parse(data.toString()); payload = Buffer.alloc(0); }
+                if (!record(header)) throw error('控制消息必须是对象');
+                if (peer.commands >= 48) throw error('后台任务过多', 'busy');
+            } catch (cause) { peer.send({ id: header?.id, ok: false, code: cause.code ?? 'request', error: cause.message }); return; }
+            peer.commands++;
+            const work = async () => {
+                try {
+                    if (!peer.open) return;
+                    if (backend.owner !== peer) {
+                        if (header.cmd !== 'pair') throw error('请先绑定本地后端', 'pair-required');
+                        const paired = await backend.pair(peer, header);
+                        peer.send({ id: header.id, ok: true, ...paired });
+                    } else if (header.cmd === 'capture-replay') backend.replay(peer, header);
+                    else {
+                        const received = header.clientSentMs === undefined ? null : Date.now();
+                        const { payload: replyBytes, ...reply } = await (header.cmd === 'capture-next'
+                            ? backend.nextCapture(peer, header.cursors) : backend.command(header, payload));
+                        peer.send({ id: header.id, ok: true, ...reply,
+                            ...(received === null ? {} : { serverReceivedMs: received, serverReplyMs: Date.now() }) }, replyBytes);
+                    }
+                } catch (cause) { peer.send({ id: header.id, ok: false, code: cause.code ?? 'request', error: cause.message }); }
+                finally { peer.commands--; }
+            };
+            if (parallelCommands.has(header.cmd) && backend.owner === peer) void work();
+            else peer.control = peer.control.then(work);
+        });
+    }
+    server.on('upgrade', (request, socket, head) => {
+        if (backend.stopping || request.url !== '/api/v3/session' || !authorizedOrigin(request)) {
+            socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return;
+        }
+        wss.handleUpgrade(request, socket, head, handlePeer);
+    });
+    const heartbeat = setInterval(() => {
+        for (const peer of clients) if (peer.open) {
+            if (!peer.pong) peer.socket.terminate();
+            else { peer.pong = false; peer.socket.ping(); }
+        }
+    }, 15000);
+    heartbeat.unref();
+    return {
+        backend, accessCode,
+        async listen({ port = 0 } = {}) {
+            server.listen(port, '127.0.0.1');
+            await once(server, 'listening');
+            return 'http://127.0.0.1:' + server.address().port;
+        },
+        close() {
+            if (closing) return closing;
+            backend.stopping = true;
+            clearInterval(heartbeat);
+            for (const { socket } of clients) socket.terminate();
+            wss.close();
+            const stopped = server.listening ? new Promise(resolve => server.close(resolve)) : Promise.resolve();
+            server.closeAllConnections();
+            closing = Promise.all([stopped, backend.release()]).then(() => backend.capture.dispose?.());
+            return closing;
+        }
+    };
+}
+
+module.exports = { createBackendServer };

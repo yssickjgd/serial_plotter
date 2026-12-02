@@ -1,0 +1,266 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { WebSocket } = require('ws');
+const { encodeAnalysisJob, decodeAnalysisJob, decodeV3Packet, PythonBackendClient, PythonSource } = require('../v3Backend.js');
+const { createBackendServer } = require('../backend/node_service.cjs');
+
+async function fixture(t, options = {}) {
+    const service = createBackendServer({
+        accessCode: 'test-owner-code',
+        captureFactory: () => ({ sources: () => [], close: async () => {}, clear: async () => {} }),
+        analysisFactory: () => ({ analysisKinds: ['echo'], run: async task => task.result, dispose: async () => {} }),
+        ...options
+    });
+    t.after(() => service.close());
+    return { service, origin: await service.listen({ port: 0 }) };
+}
+
+async function connection(t, origin) {
+    const ws = new WebSocket(origin.replace(/^http/, 'ws') + '/api/v3/session', { origin });
+    t.after(() => ws.terminate());
+    await once(ws, 'open');
+    let id = 0;
+    const request = async fields => {
+        const next = ++id;
+        const result = new Promise(resolve => {
+            const read = (data, binary) => {
+                const { header: message, payload } = binary ? decodeV3Packet(data) : { header: JSON.parse(data) };
+                if (message.id !== next) return;
+                ws.off('message', read);
+                resolve(payload === undefined ? message : { ...message, payload });
+            };
+            ws.on('message', read);
+        });
+        ws.send(JSON.stringify({ ...fields, id: next }));
+        return result;
+    };
+    const nextPacket = () => new Promise(resolve => {
+        const read = (data, binary) => {
+            if (!binary) return;
+            const packet = decodeV3Packet(Uint8Array.from(data));
+            if (Number.isInteger(packet.header.id)) return;
+            ws.off('message', read);
+            resolve(packet);
+        };
+        ws.on('message', read);
+    });
+    return { ws, request, nextPacket };
+}
+
+test('V3 serves the existing page, negotiates its authenticated protocol and preserves numerical data', async t => {
+    const { origin } = await fixture(t);
+    const health = await (await fetch(origin + '/api/v3/health')).json();
+    assert.equal(health.protocol, 3);
+    assert.equal(health.engine, 'cpu');
+    const page = await fetch(origin);
+    assert.match(page.url, /engine=v3/);
+    assert.match(await page.text(), /Scientific Plotter/);
+    assert.equal((await fetch(origin + '/backend/node_service.cjs')).status, 404);
+    const client = await connection(t, origin);
+    assert.equal((await client.request({ cmd: 'list' })).code, 'pair-required');
+    assert.equal((await client.request({ cmd: 'pair', code: 'incorrect' })).code, 'access-code');
+    const paired = await client.request({ cmd: 'pair', code: 'test-owner-code', captureReplay: true });
+    assert.equal(paired.ok, true);
+    assert.deepEqual(paired.analysisKinds, ['echo']);
+    const headers = { Authorization: 'Bearer ' + paired.session, 'Content-Type': 'application/octet-stream', Origin: origin };
+    const body = encodeAnalysisJob({ kind: 'echo', result: { values: Float64Array.of(1, NaN, Infinity), exact: 2n ** 60n } });
+    const response = await fetch(origin + '/api/v3/analysis', { method: 'POST', headers, body });
+    assert.equal(response.status, 200);
+    assert.deepEqual(decodeAnalysisJob(await response.arrayBuffer()), { values: Float64Array.of(1, NaN, Infinity), exact: 2n ** 60n });
+    assert.equal((await fetch(origin + '/api/v3/analysis', { method: 'POST', headers: { ...headers, Origin: 'https://example.com' }, body })).status, 403);
+});
+
+test('V3 protects active sessions, resumes disconnected owners and releases over HTTP', async t => {
+    const { origin } = await fixture(t);
+    const owner = await connection(t, origin);
+    const paired = await owner.request({ cmd: 'pair', code: 'test-owner-code' });
+    const second = await connection(t, origin);
+    assert.equal((await second.request({ cmd: 'pair', code: 'test-owner-code', takeover: true })).code, 'workspace-busy');
+    const closed = once(owner.ws, 'close');
+    owner.ws.close();
+    await closed;
+    assert.equal((await second.request({ cmd: 'pair', code: 'test-owner-code' })).code, 'workspace-reserved');
+    const resumed = await second.request({ cmd: 'pair', resume: paired.session, captureReplay: true });
+    assert.equal(resumed.session, paired.session);
+    const done = once(second.ws, 'close');
+    assert.equal((await fetch(origin + '/api/v3/release', { method: 'POST',
+        headers: { Authorization: 'Bearer ' + paired.session, Origin: origin } })).status, 204);
+    await done;
+    const next = await connection(t, origin);
+    const fresh = await next.request({ cmd: 'pair', code: 'test-owner-code' });
+    assert.ok(fresh.session);
+    assert.notEqual(fresh.session, paired.session);
+});
+
+test('V3 captures aligned array values and replays retained data before live events', async t => {
+    const drivers = [];
+    const { origin } = await fixture(t, { captureFactory: undefined,
+        openTransport: async (settings, callbacks) => {
+            drivers.push(callbacks);
+            return { send: async () => {}, close: async () => {} };
+        } });
+    const first = await connection(t, origin);
+    const paired = await first.request({ cmd: 'pair', code: 'test-owner-code', captureReplay: true });
+    const opened = await first.request({ cmd: 'open', source: 'serial-a', settings: { mode: 'serial',
+        arrayFormat: { revision: 2, format: {
+            header: [171], footer: [], channels: 1, type: 'uint16', littleEndian: true
+        } } } });
+    assert.equal(opened.ok, true, opened.error);
+    const packet = first.nextPacket();
+    drivers[0].onBytes(Buffer.of(171, 21, 2));
+    const { header, payload } = await packet;
+    assert.equal(header.array.revision, 2);
+    assert.equal((payload.byteOffset + header.array.valuesStart) % 8, 0);
+    assert.equal(new DataView(payload.buffer, payload.byteOffset).getFloat64(header.array.valuesStart, true), 533);
+    first.ws.close();
+    await once(first.ws, 'close');
+    drivers[0].onBytes(Buffer.of(171, 22, 2));
+    const owner = await connection(t, origin);
+    const reply = await owner.request({ cmd: 'pair', resume: paired.session, captureReplay: true });
+    assert.equal(reply.captureReplay.pending, true);
+    const recovered = await owner.request({ cmd: 'capture-replay', cursors: { [opened.stream]: header.cursor } });
+    assert.equal(recovered.live, true, recovered.error);
+    const prior = decodeV3Packet(recovered.payload.subarray(0, recovered.lengths[0]));
+    assert.deepEqual(Array.from(prior.payload.subarray(0, 3)), [171, 22, 2]);
+    const latest = owner.nextPacket();
+    drivers[0].onBytes(Buffer.of(171, 23, 2));
+    assert.equal((await latest).header.cursor, recovered.cursors[opened.stream] + 1);
+});
+
+test('V3 resumes a short audio history in the first batch alongside a larger serial backlog', async t => {
+    const drivers = new Map();
+    const { origin } = await fixture(t, { captureFactory: undefined,
+        openTransport: async ({ mode }, callbacks) => {
+            drivers.set(mode, callbacks);
+            return { close: async () => {} };
+        } });
+    const client = new PythonBackendClient({ WebSocketClass: class extends WebSocket {
+        constructor(url) { super(url, { origin }); }
+    } });
+    t.after(() => client.socket?.terminate());
+    const serial = new PythonSource(client, 'serial'), audio = new PythonSource(client, 'audio');
+    const bytes = [], samples = [], progress = [];
+    serial.onData(data => bytes.push(...data));
+    audio.onAudio((channels, timestamp, rate, { first }) => samples.push([first, ...channels[0]]));
+    client.onCaptureReplay = state => {
+        if (state) progress.push({ ...state, samples: samples.length });
+    };
+    await client.bind(origin, 'test-owner-code');
+    await serial.connect({ mode: 'serial' });
+    await audio.connect({ mode: 'audio' });
+    for (let i = 0; (!serial.lastCursor || !audio.lastCursor) && i < 20; i++)
+        await new Promise(resolve => setTimeout(resolve, 5));
+    assert.ok(serial.lastCursor && audio.lastCursor);
+    const socket = client.socket;
+    socket.close();
+    await once(socket, 'close');
+
+    for (let i = 0; i < 200; i++) drivers.get('serial').onBytes(Buffer.of(i));
+    drivers.get('audio').onAudio(0, 48000, Float32Array.of(0.25), 1);
+    drivers.get('audio').onAudio(1, 48000, Float32Array.of(0.5), 1);
+
+    await client.bind(origin);
+    assert.deepEqual(progress, [{ processed: 128, pending: 74, samples: 2 }]);
+    assert.deepEqual(bytes, Array.from({ length: 200 }, (_, i) => i));
+    assert.deepEqual(samples, [[0, 0.25], [1, 0.5]]);
+});
+
+test('short bursts of small capture messages can queue while the transport remains bounded', async t => {
+    const { origin, service } = await fixture(t);
+    const client = await connection(t, origin);
+    await client.request({ cmd: 'pair', code: 'test-owner-code', captureReplay: true });
+    const peer = service.backend.owner, closing = once(client.ws, 'close');
+    peer.socket.send = () => {}; // Hold the send callback to model a temporarily busy transport.
+    for (let i = 0; i < 64; i++) service.backend.publish({ event: 'test' });
+    assert.equal(peer.depth, 64);
+    assert.equal(service.backend.overflows, 0);
+    for (let i = 64; i <= 256; i++) service.backend.publish({ event: 'test' });
+    assert.equal(service.backend.overflows, 1);
+    const [code] = await closing;
+    assert.equal(code, 1013);
+});
+
+test('a slow subscriber draws from both retained sources without disconnecting or losing capture cursors', { timeout: 8000 }, async t => {
+    const drivers = new Map();
+    const { service, origin } = await fixture(t, { captureFactory: undefined,
+        openTransport: async ({ path }, callbacks) => {
+            drivers.set(path, callbacks);
+            return { close: async () => {} };
+        } });
+    const client = new PythonBackendClient({ WebSocketClass: class extends WebSocket {
+        constructor(url) { super(url, { origin }); }
+    } });
+    t.after(() => client.socket?.terminate());
+    const received = [[], []], restored = [], gaps = [];
+    const sources = received.map((values, i) => {
+        const source = new PythonSource(client, 'serial-' + i);
+        source.onData(data => values.push(new DataView(data.buffer, data.byteOffset).getUint32(0, true)));
+        source.onStatusChange((connected, error, info) => { if (info?.gap) gaps.push(i); });
+        return source;
+    });
+    client.onCaptureReplay = progress => { if (progress) restored.push(progress); };
+    await client.bind(origin, 'test-owner-code');
+    for (const source of sources) await source.connect({ mode: 'serial', path: source.id });
+
+    const peer = service.backend.owner, send = peer.socket.send.bind(peer.socket);
+    let unblock;
+    peer.socket.send = (...args) => { unblock = () => send(...args); };
+    try {
+        for (let batch = 0; batch < 300; batch++) {
+            const bytes = Buffer.alloc(4);
+            bytes.writeUInt32LE(batch);
+            for (const source of sources) drivers.get(source.id).onBytes(bytes);
+        }
+        // Leave one response stalled on the wire, as when the receiving tab is busy.
+        for (let i = 0; !unblock && i < 20; i++) await new Promise(resolve => setTimeout(resolve, 5));
+        assert.equal(peer.socket.readyState, WebSocket.OPEN);
+        assert.ok(unblock);
+        assert.ok(peer.depth <= 1);
+    } finally {
+        peer.socket.send = send;
+        unblock?.();
+    }
+    for (let i = 0; received.some(values => values.length < 300) && i < 100; i++)
+        await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(client.state, 'bound');
+    assert.equal(service.backend.overflows, 0);
+    assert.deepEqual(restored, []);
+    assert.deepEqual(gaps, []);
+    const expected = Array.from({ length: 300 }, (_, i) => i);
+    assert.deepEqual(received, [expected, expected]);
+});
+
+test('large capture messages reach the transport byte cap before the packet cap', async t => {
+    const { origin, service } = await fixture(t);
+    const client = await connection(t, origin);
+    await client.request({ cmd: 'pair', code: 'test-owner-code', captureReplay: true });
+    const peer = service.backend.owner, closing = once(client.ws, 'close');
+    peer.socket.send = () => {};
+    const payload = Buffer.alloc(1048576);
+    service.backend.publish({ event: 'test' }, payload);
+    assert.equal(peer.depth, 1);
+    service.backend.publish({ event: 'test' }, payload);
+    assert.equal(service.backend.overflows, 1);
+    assert.equal(peer.depth, 1);
+    const [code] = await closing;
+    assert.equal(code, 1013);
+});
+
+test('HTTP logout waits for an opening driver and releases it exactly once', async t => {
+    let finish, began, closed = 0;
+    const requested = new Promise(resolve => { began = resolve; });
+    const { origin, service } = await fixture(t, { captureFactory: undefined,
+        openTransport: () => new Promise(resolve => { finish = resolve; began(); }) });
+    const client = await connection(t, origin);
+    const paired = await client.request({ cmd: 'pair', code: 'test-owner-code' });
+    void client.request({ cmd: 'open', source: 'serial-a', settings: { mode: 'serial' } });
+    await requested;
+    const logout = fetch(origin + '/api/v3/release', { method: 'POST',
+        headers: { Authorization: 'Bearer ' + paired.session, Origin: origin } });
+    while (!service.backend.releasing) await new Promise(resolve => setTimeout(resolve, 1));
+    finish({ close: async () => { closed++; } });
+    assert.equal((await logout).status, 204);
+    assert.equal(closed, 1);
+    assert.equal(service.backend.sources.size, 0);
+});
