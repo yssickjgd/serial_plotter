@@ -184,7 +184,8 @@ class Source:
         self.handle = None
         self.opening = None
         self.sequence = 0
-        self.visible = True
+        self.visible = settings.get("visible") is not False
+        self.capture_after = float("-inf")
         self.state = "opening"
         self.detail = None
         self.trace_gap = False
@@ -553,9 +554,11 @@ class Backend:
 
         def receive_audio(first, rate, values):
             if is_current() and source.visible:
-                source.sequence = first + len(values)
                 timestamp = (local_epoch + audio_metadata.monotonic_time) * 1000 if audio_metadata else (
                     time.time_ns() / 1e6 - (len(values) - 1) * 1000 / rate)
+                if timestamp < source.capture_after:
+                    return
+                source.sequence = first + len(values)
                 self.publish_capture(source, {"event": "pcm", "source": key, "stream": source.stream,
                            "first": first, "rate": rate, "channels": values.shape[1],
                            "timestamp": timestamp,
@@ -1022,6 +1025,8 @@ class Backend:
                                               "timestamp": time.time_ns() / 1e6}, payload)
             return {}, None
         if operation == "visibility":
+            if not source.visible and header.get("visible") is not False:
+                source.capture_after = time.time_ns() / 1e6
             source.visible = header.get("visible") is not False
             source.stop_array_timer()
             if source.array_stream is not None:

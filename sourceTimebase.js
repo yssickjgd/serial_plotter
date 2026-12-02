@@ -2,7 +2,6 @@
 (() => {
     const units = new Map([['s', 1000000000], ['ms', 1000000], ['us', 1000], ['ns', 1]]);
     const sharedHighTimes = new WeakMap();
-    const batchContinuityGapMs = 50;
     const catchUpPerFrame = .5;
 
     function normalizeSourceTimebase(input) {
@@ -105,7 +104,6 @@
             this.checkpoints = this.anchors.get(streamKey) ?? { entries: [], head: 0 };
             const checkpoint = isTimestamp(order) ? this.checkpoints.entries[checkpointIndex(this.checkpoints, order)] : null;
             this.origin = checkpoint?.origin ?? null;
-            this.lowestBatchLag = checkpoint?.lowestBatchLag ?? Infinity;
             this.correction = checkpoint?.correction ?? null;
             this.recoverAt = checkpoint?.recoverAt ?? null;
             this.minimumTime = Math.max(this.lastTime, checkpoint?.minimumTime ?? -Infinity);
@@ -117,7 +115,7 @@
             if (!isTimestamp(order) || entries.length && order <= entries.at(-1).order) return;
             if (!entries.length) this.anchors.set(this.streamKey, this.checkpoints);
             entries.push({ order, origin: this.origin, recoverAt: this.recoverAt, minimumTime: this.minimumTime,
-                lowestBatchLag: this.lowestBatchLag, correction: this.correction });
+                correction: this.correction });
         }
 
         pruneBefore(streamKey, order) {
@@ -181,21 +179,17 @@
 
         #observeBatch(receiveTime, nominalTail, frameIndex) {
             if (receiveTime === this.lastBatchStamp) return 0;
-            if (this.lastBatchStamp !== null && receiveTime - this.lastBatchStamp > Math.max(batchContinuityGapMs, 2 * this.scale))
-                this.pendingCorrection = null;
             this.lastBatchStamp = receiveTime;
 
-            // Measure against the original cadence. Moving the plot must never lower the observed baseline.
+            // A new low in delivery delay can mean a backlog drained. Keep the signed error against the original clock.
             const lag = receiveTime - nominalTail;
-            this.lowestBatchLag = Math.min(this.lowestBatchLag, lag);
-            const excess = lag - this.lowestBatchLag;
             const target = this.correction?.target ?? 0;
-            const drift = excess - target * this.scale;
+            const drift = lag - target * this.scale;
             const threshold = Math.max(this.config.resyncDelayMs, 2 * this.scale);
             if (Math.abs(drift) <= threshold) { this.pendingCorrection = null; return 0; }
 
             const direction = Math.sign(drift);
-            const slots = Math.round(excess / this.scale);
+            const slots = Math.round(lag / this.scale);
             if (this.pendingCorrection?.direction !== direction) {
                 this.pendingCorrection = { direction, since: receiveTime, count: 0, slots };
             }
@@ -230,7 +224,9 @@
             let gapStart;
             const previous = this.previous;
             if (!this.origin) {
-                this.origin = { marker, time: this.shared ? this.#sharedTime(marker, receiveTime) : Math.max(receiveTime, this.lastTime) };
+                const batchOffset = this.fixed && !this.sequence ? (batchTail - frameIndex) * this.scale : 0;
+                this.origin = { marker, time: this.shared ? this.#sharedTime(marker, receiveTime)
+                    : Math.max(receiveTime - batchOffset, this.lastTime) };
                 newSegment = true;
             } else if (previous) {
                 let step = difference(marker, previous.marker);

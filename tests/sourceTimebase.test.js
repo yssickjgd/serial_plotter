@@ -267,6 +267,26 @@ function runFixedReplay(receipts, options = {}) {
     });
 }
 
+test('a source that starts with 500 buffered frames aligns their batch tail with an unbatched source', () => {
+    const steady = runFixedReplay(Array.from({ length: 1400 }, (_, i) => i));
+    const batched = runFixedReplay(Array.from({ length: 1400 }, (_, i) => Math.max(499, i)));
+    assert.deepEqual(batched, steady);
+});
+
+test('fixed-rate synchronization removes a persistent lead when an initial 500 ms delivery delay drains', () => {
+    const receipts = Array.from({ length: 2500 }, (_, i) => i < 150 ? i + 500 : Math.max(650, i + 1));
+    const frames = runFixedReplay(receipts);
+    assert.equal(frames.at(-1).time, receipts.at(-1));
+    assert.ok(frames.every((frame, i) => i === 0 || frame.time > frames[i - 1].time));
+    assert.ok(frames.every(frame => !frame.missingBefore));
+});
+
+test('normally spaced 60 ms batches can confirm a sustained fixed-rate delay', () => {
+    const receipts = Array.from({ length: 500 }, (_, i) => Math.floor(i / 60) * 60 + 59 + (i >= 120 ? 500 : 0));
+    const frames = runFixedReplay(receipts);
+    assert.equal(frames[240].missingBefore, 500);
+});
+
 test('short recurring delivery delays never insert missing frames', () => {
     const receipts = Array.from({ length: 2400 }, (_, frame) => {
         const batch = Math.floor(frame / 24), index = frame % 24;

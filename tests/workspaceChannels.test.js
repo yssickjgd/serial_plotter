@@ -434,7 +434,7 @@ test('a single delayed browser batch does not shift a fixed rate source', () => 
         timebases: { primary: { mode: 'fixed' } } }, 128);
     capture.collect([a]);
     const frames = capture.numericSource.frames;
-    assert.deepEqual(frames.rawTraceAt(0, 0, frames.length).times, Array.from({ length: 18 }, (_, i) => 1000 + i));
+    assert.deepEqual(frames.rawTraceAt(0, 0, frames.length).times, Array.from({ length: 18 }, (_, i) => 999 + i));
 });
 
 test('live 5000-point viewport stays five seconds wide while formulas catch up after a long gap', () => {

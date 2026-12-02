@@ -63,6 +63,27 @@ test('retained workspace projection resets cleanly after the source capture gene
     assert.deepEqual(Array.from(browser.numericSource.frames.copyChannel(2)), [13, 14]);
 });
 
+test('differently batched copies of a serial signal share a clock in backend plots and formulas', async () => {
+    const context = new Map(), capacity = 640;
+    const timing = { mode: 'fixed', sampleRate: 1000 };
+    const config = { ...settings, timebases: { primary: timing, 'serial-2': timing } };
+    const workspace = new WorkspaceChannelCapture(config, capacity);
+    const frameCount = 540;
+    const signal = Array.from({ length: frameCount }, (_, i) => (i * 17) % 113);
+    const { delta } = await runWorkspace({ kind: 'workspace-sync', operation: 'collect', key: 'serial-timing', revision: 0,
+        settings: config, capacity, cutoff: 2000, limit: 4096, sources: [
+            lane('primary', 0, signal.map((value, i) => [1000 + i, value])),
+            lane('serial-2', 0, signal.map((value, i) => [1000 + Math.max(499, i), value]))
+        ] }, context);
+    applyWorkspaceDelta(workspace, delta);
+    const frames = workspace.numericSource.frames;
+    const first = frames.rawTraceAt(0, 0, frames.length), second = frames.rawTraceAt(1, 0, frames.length);
+    assert.equal(first.times.length, frameCount);
+    assert.deepEqual(second.times, first.times);
+    assert.deepEqual(second.values, first.values);
+    assert.deepEqual([...frames.copyChannel(2)], signal.map(value => value * 2));
+});
+
 function connected(id, settings = {}) {
     const frames = new FrameBuffer(1, 32), history = new CaptureHistory(), arraySource = { frames, generation: 1 };
     const connection = { settings: { id, ...settings }, capture: { history, epoch: 1, dataEngine: {

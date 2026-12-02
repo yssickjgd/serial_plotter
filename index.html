@@ -87,7 +87,7 @@
                                     <div class="input-group">
                                         <label for="sidebar-resync-delay">延迟阈值（ms）</label>
                                         <input id="sidebar-resync-delay" type="number" min="0" max="60000" step="any" value="5" aria-describedby="sidebar-resync-delay-hint" />
-                                        <span id="sidebar-resync-delay-hint" class="hint-text">比较每批末帧的实际接收时刻与预计时刻，以正常交付延迟为基准判断偏差。连续丢帧可能造成持续偏差，批量交付也可能造成短暂偏差。有效阈值至少为两个帧周期。</span>
+                                        <span id="sidebar-resync-delay-hint" class="hint-text">比较该来源每批末帧的实际接收时刻和预计时刻。连续丢帧可能造成持续偏差，批量交付可能造成短暂偏差。有效阈值至少为两个帧周期。</span>
                                     </div>
                                     <div class="input-group">
                                         <label for="sidebar-resync-batches">连续批次数</label>
@@ -970,7 +970,7 @@
                                             <div class="input-group">
                                                 <label for="channel-resync-delay">延迟阈值（ms）</label>
                                                 <input id="channel-resync-delay" type="number" min="0" max="60000" step="any" value="5" aria-describedby="channel-resync-delay-hint" />
-                                                <span id="channel-resync-delay-hint" class="hint-text">比较每批末帧的实际接收时刻与预计时刻，以正常交付延迟为基准判断偏差。连续丢帧可能造成持续偏差，批量交付也可能造成短暂偏差。有效阈值至少为两个帧周期。</span>
+                                                <span id="channel-resync-delay-hint" class="hint-text">比较该来源每批末帧的实际接收时刻和预计时刻。连续丢帧可能造成持续偏差，批量交付可能造成短暂偏差。有效阈值至少为两个帧周期。</span>
                                             </div>
                                             <div class="input-group">
                                                 <label for="channel-resync-batches">连续批次数</label>

@@ -597,7 +597,7 @@ test('source timebase settings update retained samples atomically and survive co
     const frames = wave.source.frames;
     assert.notEqual(frames, previous);
     const trace = frames.rawTraceAt(0, 0, frames.length);
-    assert.deepEqual(Array.from(trace.times), [1000, 1001, 1002]);
+    assert.deepEqual(Array.from(trace.times), [998, 999, 1000]);
     assert.equal(frames.getValue(0, 2), 13);
     assert.equal(single.view.timeXUnit, 's');
     assert.equal(single.view.sampleRateHz, 1000);
@@ -635,7 +635,7 @@ test('changing a timebase without rebuilding preserves the time of already recei
     service.receive(Uint8Array.of(14, 15), { timestamp: 1010 });
     await f.tick(100);
     assert.equal(workspaceChannels.numericSource.frames, history);
-    assert.deepEqual(trace(), [1000, 1000, 1005, 1005, 1010, 1011]);
+    assert.deepEqual(trace(), [1000, 1000, 1005, 1005, 1009, 1010]);
     assert.deepEqual(Array.from({ length: 6 }, (_, index) => single.view.timeProjection.timestampAt(index)),
         [0, 0, 5, 5, 6, 7]);
     assert.equal(single.view.sampleRateHz, 1000);
@@ -1173,6 +1173,65 @@ test('pause catch-up preserves a historical viewport and can be interrupted by r
     await f.tick(100);
     assert.equal(view.vp.time.autoFollow, true);
     assert.equal(view._drawState.aligned.last, f.start + 6800);
+});
+
+test('pausing serial and microphone capture keeps the resumed global waveform on the newest retained samples', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const configureArray = async () => {
+        f.change('engine-mode', 'Data_Array'); f.change('chk-header', false);
+        f.change('chk-footer', false); f.change('data-type', 'uint8');
+        await f.app.engineView.apply();
+    };
+    await configureArray();
+    addSerial(f);
+    f.selectConnection('serial-2', 'engine-parsing');
+    await configureArray();
+    addSerial(f, { 'conn-type': 'microphone' });
+    const audio = f.app.serialSources.get('serial-3');
+    audio.adapter.connect = async function(_device, configure) {
+        this.info = { label: 'Test microphone', trackRate: 48000, sampleRate: 48000, channels: 1 };
+        await configure(this.info);
+        this.statusCallback(true);
+    };
+    f.click('serial-3-connect'); await f.tick(10);
+    assert.equal(audio.connected, true);
+    f.click('serial-manager-close');
+    f.click('workspace-channel-auto-map');
+    const workspace = f.app.workspaceChannels, widgets = f.app.widgets;
+    assert.deepEqual(Array.from(workspace.mappings, entry => entry.sourceId), ['primary', 'serial-2', 'serial-3']);
+    const wave = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    widgets.setChannelVisible(0, true); widgets.setChannelVisible(1, true);
+    const captures = [f.app.service, f.app.serialSources.get('serial-2').capture];
+    const start = Date.now() - 12000;
+    let wall = start;
+    f.app.service.wallNow = () => wall;
+    const send = (time, a, b) => {
+        for (const [i, capture] of captures.entries()) capture.receive(Uint8Array.of(i ? b : a), { timestamp: start + time });
+    };
+    send(0, 20, 40); send(1, 21, 41);
+    audio.capture.receiveAudio([Float32Array.of(1)], start, 48000);
+    await f.tick(30);
+    assert.ok(wave.view._drawState.traces.length >= 2);
+    wall = start + 20;
+    f.click('btn-pause');
+    assert.equal(audio.adapter.visible, false);
+    await f.tick(30);
+    send(1000, 100, 101);
+    audio.capture.receiveAudio([Float32Array.of(99)], start + 7000, 48000);
+    wall = start + 9000;
+    f.click('btn-pause');
+    assert.equal(audio.adapter.visible, true);
+    audio.adapter.audioCallback([Float32Array.of(98)], start + 8000, 48000);
+    send(9001, 22, 42); send(9002, 23, 43);
+    audio.capture.receiveAudio([Float32Array.of(2)], start + 9001, 48000);
+    await f.tick(30);
+    assert.equal(wave.view.vp.time.autoFollow, true);
+    assert.equal(wave.view._drawState?.aligned.last, start + 22,
+        'discarded microphone frames must not push both selected serial traces outside the live window');
+    const frames = workspace.numericSource.frames;
+    assert.deepEqual(Array.from(frames.events.get(0), event => event.value), [20, 21, 22, 23]);
+    assert.deepEqual(Array.from(frames.events.get(1), event => event.value), [40, 41, 42, 43]);
+    assert.deepEqual(Array.from(audio.capture.dataEngine.pcmSource.frames.copyChannel(0)), [1, 2]);
 });
 
 test('foreground return wakes a deferred alignment timer without mouse input', async t => {

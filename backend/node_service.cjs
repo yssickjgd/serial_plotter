@@ -254,7 +254,9 @@ class NodeBackend {
             onBytes: bytes => { if (incoming() && bytes.length) this.capture.receive(source, bytes); },
             onMetadata: metadata => { audioMetadata = metadata; },
             onAudio: (first, rate, values, channels, metadata) => {
-                if (incoming()) this.capture.receivePcm(source, first, rate, channels, values, metadata ?? audioMetadata);
+                const stamp = metadata ?? audioMetadata;
+                if (incoming() && !(stamp?.timestamp < source.captureAfter))
+                    this.capture.receivePcm(source, first, rate, channels, values, stamp);
             },
             onStatus: (event, cause) => this.sourceState(source, event, cause)
         };
@@ -384,6 +386,7 @@ class NodeBackend {
             await source.handle.send(payload);
             if (this.sources.get(key) === source) this.capture.record(source, { event: 'tx', timestamp: Date.now() }, payload);
         } else if (cmd === 'visibility') {
+            if (!source.visible && header.visible !== false) source.captureAfter = Date.now();
             source.visible = header.visible !== false;
             await this.capture.reset(source);
         } else if (cmd === 'array-format') await this.capture.setFormats(source, header);

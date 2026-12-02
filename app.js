@@ -346,11 +346,14 @@ async function startSerialPlotterApplication() {
     async function pumpWorkspaceChannels(firstPauseBatch = false) {
         if (disposed || visibilityCutoff || python?.replaying || pauseDrain && !pauseDrain.targets) return;
         const remote = workspaceSync && python.session && python.supportsAnalysis({ kind: 'workspace-sync' });
-        if (remote && (python.state !== 'bound' || workspaceSyncPending)) return;
+        if (remote && (python.state !== 'bound' || workspaceSyncPending)) {
+            if (workspaceSyncPending && firstPauseBatch) workspaceSyncRequested = true;
+            return;
+        }
         if (alignmentReplay && alignmentReplay.epoch !== workspaceChannels.epoch) cancelAlignmentReplay();
         if (pauseDrain && (!workspaceChannels.mappings.length || pauseDrain.epoch !== workspaceChannels.epoch)) finishPauseDrain();
         if (!workspaceChannels.mappings.length || service.paused && !pauseDrain && !replayWorkspace && !alignmentReplay) return;
-        const inputs = allConnections(), cutoff = service.paused ? Infinity : Date.now();
+        const inputs = allConnections(), cutoff = service.paused ? Infinity : Date.now(), drain = pauseDrain;
         let next;
         const pendingRequest = remote ? {} : null;
         if (pendingRequest) workspaceSyncPending = pendingRequest;
@@ -365,14 +368,14 @@ async function startSerialPlotterApplication() {
             }
             if (remote) {
                 workspaceSync.attach?.(capture);
-                next = await workspaceSync.collect(capture, inputs, cutoff, { limit: 4096, boundaries: pauseDrain?.targets });
+                next = await workspaceSync.collect(capture, inputs, cutoff, { limit: 4096, boundaries: drain?.targets });
                 if (disposed || python.state !== 'bound' || replay && alignmentReplay?.capture !== replay) return;
             } else {
                 // Drain more than one bounded batch when there is backlog, then yield to receive and paint.
                 const deadline = performance.now() + 6;
                 let batches = 0;
                 do {
-                    next = capture.collect(inputs, cutoff, undefined, pauseDrain?.targets);
+                    next = capture.collect(inputs, cutoff, undefined, drain?.targets);
                 } while (Number.isFinite(next) && next <= cutoff &&
                     ++batches < (firstPauseBatch ? 1 : 8) && performance.now() < deadline);
             }
@@ -386,7 +389,7 @@ async function startSerialPlotterApplication() {
                     tools?.invalidate();
                 } else reportAlignmentReplay(replay, caughtUp);
             }
-            if (pauseDrain) {
+            if (drain && pauseDrain === drain) {
                 if (pending) reportPauseDrain(capture);
                 else finishPauseDrain();
             }
@@ -1095,7 +1098,7 @@ async function startSerialPlotterApplication() {
     function watchTransport(source, adapter) {
         const current = () => !disposed && source.adapter === adapter &&
             (source === primarySource || connectionSources.get(source.settings.id) === source);
-        adapter.setCaptureVisible?.(!visibilityCutoff);
+        adapter.setCaptureVisible?.(!manuallyPaused && !visibilityCutoff);
         source.capture.setBackendProjection(
             adapter instanceof S.PythonSource && python.strictCaptureProjection ? python : null);
         adapter.onProjectionDrain?.(() => source.capture.waitForBackendProjections());
@@ -1107,29 +1110,34 @@ async function startSerialPlotterApplication() {
             if (current()) void adapter.refreshArrayFormat?.().catch(report);
         };
         if (visibilityStarted && !visibilityCutoff) adapter.setCaptureGrace?.(Math.max(0, Math.ceil(visibilityGraceMs - visibilityElapsed())));
-        const canReceive = () => {
-            if (!current() || visibilityCutoff) return;
+        const canReceive = timestamp => {
+            if (!current() || visibilityCutoff || source.capture.paused) return false;
             // A transport callback can run before an overdue visibility timer after a freeze.
             if (visibilityStarted && visibilityElapsed() >= visibilityGraceMs) { syncCaptureVisibility(); return false; }
+            if (Number.isFinite(timestamp)) {
+                // A queued backend batch can arrive after the page resumes.
+                const section = workspaceChannels.pauseSection(timestamp);
+                if (timestamp >= (workspaceChannels.pauses[section]?.start ?? Infinity)) return false;
+            }
             return true;
         };
-        const boundary = action => {
-            if (canReceive() && !source.capture.deferForHistoryHandoff(action)) action();
+        const boundary = (stamp, action) => {
+            if (canReceive(stamp?.timestamp) && !source.capture.deferForHistoryHandoff(action)) action();
         };
         adapter.onData?.((bytes, stamp) => {
-            if (canReceive()) source.capture.receive(bytes, stamp);
+            if (canReceive(stamp?.timestamp)) source.capture.receive(bytes, stamp);
         });
         adapter.onTx?.((bytes, timestamp) => {
             if (current()) appendTxRecord(source.capture, bytes, timestamp);
         });
-        adapter.onArrayIdle?.((sequence, stamp, compatible) => boundary(() =>
+        adapter.onArrayIdle?.((sequence, stamp, compatible) => boundary(stamp, () =>
             source.capture.finishBackendArrayIdle(sequence, stamp, compatible)));
-        adapter.onRawIdle?.((sequence, stamp, compatible) => boundary(() =>
+        adapter.onRawIdle?.((sequence, stamp, compatible) => boundary(stamp, () =>
             source.capture.finishBackendRawIdle(sequence, stamp, compatible)));
-        adapter.onProtocolIdle?.((packet, stamp) => boundary(() => source.capture.finishBackendProtocolIdle(packet, stamp)));
-        adapter.onRawFollowIdle?.((follow, stamp) => boundary(() => source.capture.finishBackendRawFollow(follow, stamp)));
+        adapter.onProtocolIdle?.((packet, stamp) => boundary(stamp, () => source.capture.finishBackendProtocolIdle(packet, stamp)));
+        adapter.onRawFollowIdle?.((follow, stamp) => boundary(stamp, () => source.capture.finishBackendRawFollow(follow, stamp)));
         adapter.onAudio?.((channels, timestamp, rate, timing) => {
-            if (canReceive()) source.capture.receiveAudio(channels, timestamp, rate, timing);
+            if (canReceive(timestamp)) source.capture.receiveAudio(channels, timestamp, rate, timing);
         });
         adapter.onStatusChange((connected, error, info) => {
             if (!current()) return;
@@ -2528,7 +2536,7 @@ async function startSerialPlotterApplication() {
         if (service.memory.blockedReason) manuallyPaused = true;
         applyCapturePause(undefined, true);
         for (const { adapter } of allConnections()) {
-            adapter.setCaptureVisible?.(true);
+            adapter.setCaptureVisible?.(!manuallyPaused);
             adapter.setCaptureGrace?.(null);
         }
         widgets.setCaptureHidden(false);
@@ -2541,6 +2549,7 @@ async function startSerialPlotterApplication() {
     });
     function setPaused(paused) {
         manuallyPaused = paused;
+        for (const { adapter } of allConnections()) adapter.setCaptureVisible?.(!paused && !visibilityCutoff);
         applyCapturePause();
     }
     function applyCapturePause(boundary, automaticResume = false) {
@@ -2552,10 +2561,9 @@ async function startSerialPlotterApplication() {
             pauseDrain = { epoch: workspaceChannels.epoch, targets: null };
             widgets.setWorkspacePresentationDeferred(true);
         }
-        const retainAudio = paused && manuallyPaused && !visibilityCutoff;
-        service.pause(paused, boundary, { retainAudio });
+        service.pause(paused, boundary);
         for (const { capture } of connectionSources.values()) {
-            if (!automaticResume || paused || !capture.memory.blockedReason) capture.pause(paused, boundary, { retainAudio });
+            if (!automaticResume || paused || !capture.memory.blockedReason) capture.pause(paused, boundary);
         }
         if (pauseDrain && paused) {
             const drain = pauseDrain, inputs = allConnections();

@@ -181,6 +181,46 @@ test('short bursts of small capture messages can queue while the transport remai
     assert.equal(code, 1013);
 });
 
+test('closing the capture gate omits paused serial and PCM from backend history', async t => {
+    const drivers = new Map();
+    const { service, origin } = await fixture(t, { captureFactory: undefined,
+        openTransport: async ({ mode }, callbacks) => {
+            drivers.set(mode, callbacks);
+            return { close: async () => {} };
+        } });
+    const client = new PythonBackendClient({ WebSocketClass: class extends WebSocket {
+        constructor(url) { super(url, { origin }); }
+    } });
+    t.after(() => client.socket?.terminate());
+    const serial = new PythonSource(client, 'serial'), audio = new PythonSource(client, 'audio');
+    await client.bind(origin, 'test-owner-code');
+    await serial.connect({ mode: 'serial' });
+    audio.setCaptureVisible(false);
+    await audio.connect({ mode: 'audio' });
+    assert.equal(service.backend.sources.get('audio').visible, false);
+    const counts = async id => (await client.request({ cmd: 'capture-diagnostics' })).header.sources[id].capture;
+    const presentAudio = (i, timestamp) => drivers.get('audio').onAudio(i, 48000, Float32Array.of(i), 1, { timestamp });
+    drivers.get('serial').onBytes(Buffer.of(1));
+    serial.setCaptureVisible(false);
+    assert.equal((await counts('serial')).archivedEvents, 2);
+    const timestamp = Date.now();
+    drivers.get('serial').onBytes(Buffer.of(2));
+    presentAudio(4, timestamp);
+    serial.setCaptureVisible(true);
+    audio.setCaptureVisible(true);
+    assert.equal((await counts('serial')).archivedEvents, 2);
+    drivers.get('serial').onBytes(Buffer.of(3));
+    presentAudio(5, timestamp - 1);
+    presentAudio(6, Date.now());
+    const { streams } = service.backend.capture.diagnostics();
+    assert.equal(streams[serial.stream].retainedFrames, 2);
+    assert.equal(streams[audio.stream].retainedFrames, 1);
+    const retained = service.backend.capture.replay({ [audio.stream]: 0 }, service.backend.retainedSources());
+    const last = retained.header.lengths.at(-1);
+    const offset = retained.payload.byteLength - Math.ceil(last / 8) * 8;
+    assert.equal(decodeV3Packet(retained.payload.subarray(offset, offset + last)).header.first, 6);
+});
+
 test('a slow subscriber draws from both retained sources without disconnecting or losing capture cursors', { timeout: 8000 }, async t => {
     const drivers = new Map();
     const { service, origin } = await fixture(t, { captureFactory: undefined,

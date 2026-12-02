@@ -548,15 +548,16 @@
             this.opening = true;
             this.early = [];
             try {
+                const visible = this.visible;
                 const { header } = await this.client.request({ cmd: 'open', source: this.id,
-                    settings: { ...settings, arrayFormat: this.arraySpecification(), rawFormat: this.rawSpecification(),
+                    settings: { ...settings, visible, arrayFormat: this.arraySpecification(), rawFormat: this.rawSpecification(),
                         protocolFormat: this.protocolSpecification(), rawFollowFormat: this.rawFollowSpecification() } });
                 if (this.stream !== header.stream) this.lastCursor = 0;
                 this.stream = header.stream;
                 this.info = header.info;
                 if (this.info && configureAudio) await configureAudio(this.info);
                 this.connected = true;
-                if (!this.visible) await this.client.request({ cmd: 'visibility', source: this.id, visible: false });
+                if (this.visible !== visible) await this.client.request({ cmd: 'visibility', source: this.id, visible: this.visible });
                 this.statusCallback?.(true);
                 this.opening = false;
                 for (const [meta, data] of this.early) this.receive(meta, data);

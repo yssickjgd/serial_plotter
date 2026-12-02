@@ -182,30 +182,7 @@ class CaptureService {
 
     receiveAudio(channels, timestamp, sampleRate, timing) {
         const source = this.dataEngine?.pcmSource, count = channels[0]?.length;
-        if (this.disposed || !source || !count) return;
-        if (this.paused) {
-            const pending = this.pausedAudio;
-            if (pending?.source !== source) return;
-            const cost = count * channels.length * Float32Array.BYTES_PER_ELEMENT + 96 + channels.length * 64;
-            const available = this.memory.limitBytes - (this.memory.measure().usedBytes - pending.bytes);
-            while (pending.blocks.length &&
-                (pending.count + count > source.frames.capacity || pending.bytes + cost > available)) {
-                const removed = pending.blocks.shift();
-                pending.count -= removed.count;
-                pending.bytes -= removed.cost;
-                pending.gap = true;
-            }
-            if (count > source.frames.capacity || cost > available) { pending.gap = true; return; }
-            pending.blocks.push({ channels, timestamp, sampleRate, timing, count, cost });
-            pending.count += count;
-            pending.bytes += cost;
-            return;
-        }
-        this._appendAudio(source, channels, timestamp, sampleRate, timing);
-    }
-
-    _appendAudio(source, channels, timestamp, sampleRate, timing, notify = true) {
-        const count = channels[0].length;
+        if (this.disposed || this.paused || !source || !count) return;
         const frames = source.frames, bytes = count * channels.length * Float32Array.BYTES_PER_ELEMENT;
         const gap = timing?.discontinuity
             ? Math.min(frames.capacity, Math.max(Number(frames.length > 0), Number(timing.droppedFrames) || 0)) : 0;
@@ -237,8 +214,7 @@ class CaptureService {
         this.nextOrder += count;
         this.stats.rxBytes += bytes;
         source.parser.frameCount += count;
-        if (notify) this._safeNotify(this.onChange, source);
-        return true;
+        this._safeNotify(this.onChange, source);
     }
 
     receive(bytes, metadata = {}) {
@@ -839,30 +815,15 @@ class CaptureService {
         buffer.stftCuts = [...(buffer.stftCuts ?? []).filter(cut => cut > first && cut < end), end];
     }
 
-    pause(paused = true, boundary, { retainAudio = false } = {}) {
+    pause(paused = true, boundary) {
         if (this.paused === Boolean(paused)) return;
         if (!paused) this.memory.blockedReason = '';
         this.endStream(boundary);
-        const audio = this.dataEngine?.pcmSource;
-        if (paused && retainAudio && audio) this.pausedAudio = { source: audio, blocks: [], count: 0, bytes: 0, gap: false };
-        if (paused) for (const source of this.sources) {
-            if (source !== this.pausedAudio?.source) this.markStftBoundary(source.frames);
-        }
+        if (paused) for (const source of this.sources) this.markStftBoundary(source.frames);
         this.paused = Boolean(paused);
         if (this.paused) return;
         for (const source of this.sources)
             if (!source.rebuilding) source.parser.resumeTimers?.();
-        const pending = this.pausedAudio;
-        this.pausedAudio = null;
-        if (pending && pending.source === audio) {
-            if (pending.gap) this.markStftBoundary(audio.frames);
-            let changed = false;
-            for (const { channels, timestamp, sampleRate, timing } of pending.blocks) {
-                if (this.paused) break;
-                if (this._appendAudio(audio, channels, timestamp, sampleRate, timing, false)) changed = true;
-            }
-            if (changed) this._safeNotify(this.onChange, audio);
-        }
     }
 
     endStream(boundary = { timestamp: this.wallNow(), arrival: this.now() }) {
@@ -1045,7 +1006,6 @@ class CaptureService {
     clear() {
         this.epoch++;
         this.backendLanes.clear();
-        this.pausedAudio = null;
         this.lastAudioPosition = null;
         this.historyHandoff = null;
         this.onStreamBoundary?.();
@@ -1072,7 +1032,6 @@ class CaptureService {
         if (this.disposed) return;
         this.disposed = true; this.epoch++;
         this.backendLanes.clear();
-        this.pausedAudio = null;
         this.lastAudioPosition = null;
         this.dataEngine?.dispose();
         for (const source of this.sources) {

@@ -556,7 +556,8 @@ test('global pause and clear update every view and preserve pause state', async 
     assert.equal(f.app.widgets.widgets.get('w1').view.isPaused, true);
     f.app.serialAdapter.onDataCallback(Uint8Array.of(3));
     assert.equal(f.app.service.numericSource.frames.length, 2);
-    assert.equal(f.app.service.stats.rxBytes, 3);
+    assert.equal(f.app.service.stats.rxBytes, 2);
+    assert.equal(f.app.service.history.endByte, 2);
     f.click('btn-clear');
     assert.equal(f.app.service.paused, true);
     assert.equal(f.app.service.numericSource.frames.length, 0);
@@ -565,6 +566,7 @@ test('global pause and clear update every view and preserve pause state', async 
     f.click('btn-pause');
     f.app.serialAdapter.onDataCallback(Uint8Array.of(4));
     assert.equal(f.app.service.numericSource.frames.length, 1);
+    assert.equal(f.app.service.stats.rxBytes, 1);
 });
 
 test('configuration import validates atomically and saves a complete versioned workspace', async t => {
