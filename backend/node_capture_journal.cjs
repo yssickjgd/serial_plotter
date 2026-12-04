@@ -189,7 +189,7 @@ class SampleIndex {
         const revision = array?.revision ?? null;
         let track = this.tracks.get(stream);
         if (!track || track.revision !== revision || (!array && first < track.end)) {
-            track = { epoch: cursor, end: 0, revision, spans: [] };
+            track = { epoch: cursor, end: 0, revision, source: header.source, spans: [] };
             this.tracks.set(stream, track);
         }
         const { spans } = track, floor = this.journal.floor(stream);
@@ -201,6 +201,52 @@ class SampleIndex {
         } else header.pcmEpoch = track.epoch;
         track.end = first + frames;
         spans.push({ first, end: track.end, channels, cursor, discontinuity, offset, width });
+    }
+
+    readWorkspaceSlice({ stream, epoch, first, end }, source, columns, width, byteLength) {
+        const track = this.tracks.get(stream);
+        if (!track || track.epoch !== epoch || track.source !== source || end > track.end) return null;
+        const { spans } = track;
+        const earliest = firstAtLeast(spans, this.journal.floor(stream), 'cursor');
+        if (earliest === spans.length || first < spans[earliest].first || spans[earliest].width !== width) return null;
+
+        const channels = columns.length, stride = channels * width, rows = end - first;
+        // The Worker owns this buffer. The journal keeps each packet available for replay.
+        const bytes = new Uint8Array(byteLength), values = new DataView(bytes.buffer);
+        const write = width === 4 ? values.setFloat32 : values.setFloat64;
+        const nativeOrder = columns.every((channel, index) => channel === index);
+        const fillGap = (from, to) => {
+            for (let byte = (from - first) * stride; byte < (to - first) * stride; byte += width)
+                write.call(values, byte, NaN, true);
+        };
+        const start = firstAtLeast(spans, first + 1, 'end', earliest);
+        let written = first;
+        for (let i = start; i < spans.length && spans[i].first < end; i++) {
+            const span = spans[i], packet = this.journal.packetAt(stream, span.cursor);
+            if (!packet || span.width !== width) return null;
+            const payload = 4 + packet.readUInt32LE(0) + span.offset;
+            const left = Math.max(first, span.first), right = Math.min(end, span.end);
+            const inputStride = span.channels * width;
+            const inputFirst = payload + (left - span.first) * inputStride;
+            const inputEnd = inputFirst + (right - left) * inputStride;
+            fillGap(written, left);
+            let output = (left - first) * stride;
+            if (nativeOrder && channels === span.channels) {
+                bytes.set(packet.subarray(inputFirst, inputEnd), output);
+            } else {
+                const read = width === 4 ? packet.readFloatLE : packet.readDoubleLE;
+                for (let input = inputFirst; input < inputEnd; input += inputStride) {
+                    for (const channel of columns) {
+                        const value = channel < span.channels ? read.call(packet, input + channel * width) : NaN;
+                        write.call(values, output, value, true);
+                        output += width;
+                    }
+                }
+            }
+            written = right;
+        }
+        fillGap(written, end);
+        return { first: 0, end: rows, width, channels, bytes };
     }
 
     read(reference, partial, requireRetainedRange = false) {

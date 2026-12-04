@@ -2,12 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { RealFFT } from '../dsp/fft.mjs';
-import { spectrum } from '../dsp/spectrum.mjs';
 import { MorletTransform } from '../dsp/morlet.mjs';
 
 const require = createRequire(import.meta.url);
 const { createWaveletProcessor, waveletResolutionGrid } = require('../../wavelet');
-const { prepareFrequencySeries } = require('../../spectrum');
 
 test('real FFT returns every nonnegative bin, including DC and Nyquist', () => {
     const input = Float64Array.of(2, -1, 4, 2, 3, 1, 0, 7);
@@ -17,15 +15,6 @@ test('real FFT returns every nonnegative bin, including DC and Nyquist', () => {
         assert.ok(Math.abs(real[bin] - input.reduce((s, x, i) => s + x * Math.cos(i * angle), 0)) < 1e-12);
         assert.ok(Math.abs(imag[bin] - input.reduce((s, x, i) => s + x * Math.sin(i * angle), 0)) < 1e-12);
     }
-});
-
-test('one-sided Hann spectrum agrees with main for a window beyond 65536 samples', () => {
-    const samples = Float64Array.from({ length: 96000 }, (_, i) => 3 + Math.sin(2 * Math.PI * 440 * i / 48000));
-    const found = spectrum(samples, { removeDc: true });
-    const expected = prepareFrequencySeries(samples, true, 'hann');
-    assert.equal(found.size, expected.fftSize);
-    assert.equal(found.dominantBin, expected.dominantBin);
-    assert.ok(found.amplitude.every((value, i) => Math.abs(value - expected.mags[i]) < 1e-9));
 });
 
 test('Morlet matches the explicit row count on linear and logarithmic grids with the same endpoints', () => {

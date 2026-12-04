@@ -1182,6 +1182,7 @@ class WidgetController {
         if (!data) return;
         const frequencyUnit = view.freqXUnit === 'bins' ? 'Bin' : 'Hz';
         const periodUnit = view.timeXUnit === 's' ? 's' : 'Sample';
+        const rate = view.frequencySampleRate;
         const number = (value, axis = 'y') => {
             if (!Number.isFinite(value)) return '--';
             const format = view.axisNumberFormats[axis];
@@ -1189,8 +1190,8 @@ class WidgetController {
         };
         const entries = [['通道:', data.channelLabel], ['最大值:', number(data.max)], ['最小值:', number(data.min)],
             ['峰峰值:', number(data.pp)], ['均值:', number(data.mean)], ['标准差:', number(data.stdDev)],
-            ['主频:', `${number(frequencyUnit === 'Bin' ? data.dominantBin : view.sampleRateHz > 0 ? data.freq * view.sampleRateHz : NaN, 'x')} ${frequencyUnit}`],
-            ['主周期:', `${number(periodUnit === 'Sample' ? data.period : view.sampleRateHz > 0 ? data.period / view.sampleRateHz : NaN, 'x')} ${periodUnit}`]];
+            ['主频:', `${number(frequencyUnit === 'Bin' ? data.dominantBin : rate > 0 ? data.freq * rate : NaN, 'x')} ${frequencyUnit}`],
+            ['主周期:', `${number(periodUnit === 'Sample' ? data.period : rate > 0 ? data.period / rate : NaN, 'x')} ${periodUnit}`]];
         const target = refs['plot-channel-stats'];
         if (!target.children.length) target.replaceChildren(...entries.map(([label]) => {
             const cell = this.document.createElement('span'); cell.className = 'monitor-stat-item';

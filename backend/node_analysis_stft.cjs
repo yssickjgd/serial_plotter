@@ -5,6 +5,20 @@ const { FFT_WINDOWS } = require('../spectrum');
 const { createStftProcessor, resolveStftGrid } = require('../stft');
 const { analysisError, maxInputPoints, referenceRange, sampleOrdinal } = require('./node_analysis.cjs');
 
+function stftInput(first, values, cuts) {
+    if (first == null) throw new TypeError('STFT 输入缺少样点序号');
+    if (!(Array.isArray(values) || ArrayBuffer.isView(values)) || !Number.isSafeInteger(values.length) ||
+        values.length > maxInputPoints || values.length && typeof values[0] !== 'number')
+        throw new TypeError('STFT 输入必须为单通道数值数组');
+    const end = sampleOrdinal(first + values.length);
+    const positions = Array.from(cuts ?? [], position => {
+        if (!Number.isSafeInteger(position) || position < 0 || position >= values.length)
+            throw new RangeError('STFT 断点位置无效');
+        return position;
+    });
+    return { end, cuts: positions.sort((a, b) => a - b) };
+}
+
 class StftSource {
     constructor(task) {
         const { sampleRate, windowPoints, overlapPercent = 75, windowType = 'hann', removeDc = true } = task;
@@ -29,16 +43,9 @@ class StftSource {
     }
 
     prepare(first, values, cuts) {
-        if (first == null) throw new TypeError('STFT 输入缺少样点序号');
-        if (!(Array.isArray(values) || ArrayBuffer.isView(values)) || !Number.isSafeInteger(values.length) ||
-            values.length > maxInputPoints || values.length && typeof values[0] !== 'number')
-            throw new TypeError('STFT 输入必须为单通道数值数组');
-        const end = sampleOrdinal(first + values.length);
-        cuts = Array.from(cuts ?? [], position => {
-            if (!Number.isSafeInteger(position) || position < 0 || position >= values.length)
-                throw new RangeError('STFT 断点位置无效');
-            return first + position;
-        });
+        const input = stftInput(first, values, cuts);
+        const { end } = input;
+        cuts = input.cuts.map(position => first + position);
         const tailFirst = this.end - this.tail.length;
         if (tailFirst < first && first <= this.end && end > this.end) {
             const prefix = first - tailFirst;
@@ -64,9 +71,10 @@ class StftSource {
 
     read(task, subscription) {
         const { first, values, cuts, unavailableEnd, requestEnd } = task;
+        if (first != null) sampleOrdinal(first);
+        if (task.latestFirst != null) return this.readLatest(task);
         const explicit = task.requestFirst != null || requestEnd != null;
         const requestFirst = task.requestFirst ?? (explicit ? null : subscription.cursor);
-        if (first != null) sampleOrdinal(first);
         if (requestFirst != null) sampleOrdinal(requestFirst);
         if (requestEnd != null && sampleOrdinal(requestEnd) < (requestFirst ?? 0)) throw new RangeError('STFT 列范围无效');
         let input;
@@ -93,11 +101,35 @@ class StftSource {
             }
             columns.push(cached ?? { first: start, magnitude: this.missing, phase: this.missing });
         }
-        const retention = Math.max(...this.subscriptions.values());
-        while (this.columns.size > retention) this.columns.delete(this.columns.keys().next().value);
+        this.prune();
         const nextFirst = Math.max(left, right);
         if (!explicit) subscription.cursor = nextFirst;
         return { columns, nextFirst };
+    }
+
+    readLatest({ first, values, cuts, latestFirst }) {
+        const start = sampleOrdinal(latestFirst);
+        const input = values == null ? null : stftInput(first, values, cuts);
+        const cached = this.columns.get(start);
+        if (cached) return { columns: [cached], nextFirst: start + 1 };
+        const end = sampleOrdinal(start + this.options.windowPoints);
+        if (!input || first > start || input.end < end)
+            return { columns: [], nextFirst: start };
+        // Exact live reads do not advance a subscription's historical cursor or its input tail.
+        const processor = createStftProcessor({ ...this.options, first, values, cuts: input.cuts, latestFirst: start });
+        processor.step(Infinity);
+        const result = processor.result();
+        const column = result.columns[0];
+        if (start % this.hop === 0 && Number.isFinite(column.magnitude[0])) {
+            this.columns.set(start, column);
+            this.prune();
+        }
+        return result;
+    }
+
+    prune() {
+        const retention = Math.max(...this.subscriptions.values());
+        while (this.columns.size > retention) this.columns.delete(this.columns.keys().next().value);
     }
 
     compute({ first, end, values, cuts }, left, right) {
@@ -131,7 +163,10 @@ async function readStftWorkspace(task, workspaceSamples) {
         throw new TypeError('STFT 同步表输入引用无效');
     Object.assign(reference, ranges?.[0], range);
     const unavailableEnd = sampleOrdinal(sampleOrdinal(task.first) + referenceRange(reference));
-    const [samples] = await workspaceSamples([{ clipFirst: reference.first, clipEnd: reference.end, ...reference }], true);
+    const live = task.latestFirst != null;
+    const { first, end, clipFirst = first, clipEnd = end } = reference;
+    const input = { ...reference, clipFirst: live ? first : clipFirst, clipEnd: live ? end : clipEnd };
+    const [samples] = await workspaceSamples([input], !live, 'spectrogram-input-stale');
     return { unavailableEnd, values: samples?.values, cuts: [...(task.cuts ?? []), ...(samples?.cuts ?? [])] };
 }
 

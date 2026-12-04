@@ -50,7 +50,7 @@
             const end = () => { if (this.drag) { this.drag = null; this.onCameraChange({ ...this.settings.camera }); } };
             for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) this._listen(this.canvas, name, end);
             this._listen(this.canvas, 'wheel', event => {
-                if (event.ctrlKey) return;
+                if (event.ctrlKey || event.metaKey || event.shiftKey || !event.deltaY) return;
                 event.preventDefault(); event.stopPropagation?.();
                 this.settings.camera.scale = Math.max(0.25, Math.min(4, this.settings.camera.scale * (event.deltaY < 0 ? 1.1 : 1 / 1.1)));
                 this.revision++; this.requestRender(); this.onCameraChange({ ...this.settings.camera });

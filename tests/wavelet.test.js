@@ -413,9 +413,31 @@ test('wavelet brightness ignores cells outside the current zoom', () => {
     assert.deepEqual(heatmapColorScale(plot, snapshot, false), { min: 2, max: 5 });
 });
 
+test('resuming a wavelet from pause establishes an STFT baseline at the newest complete window', async t => {
+    const f = bootArrayApplication(); t.after(() => f.app.dispose());
+    const { source, view } = f.app.widgets.create({ type: 'wavelet', settings: {
+        viewMode: 'magnitude', stftWindowPoints: 64, stftStepEnabled: true, stftOverlap: 75
+    } });
+    source.sampleRate.rate = 1000;
+    const fill = (from, end) => {
+        for (let i = from; i < end; i++)
+            source.frames.append([Math.cos(Math.PI * i / 25)], undefined, '', i + 1, 1000 + i);
+    };
+    const settle = async () => { view.renderNow(); for (let i = 0; i < 4; i++) await f.tick(); };
+    fill(0, 200); await settle();
+    assert.equal(view.waveletDrawSnapshot.lastColumnEnd, 200);
+    view.setPaused(true); await settle();
+    assert.equal(view.waveletDrawSnapshot.result.stft, undefined);
+    fill(200, 204);
+    view.setPaused(false); await settle();
+    assert.equal(view.waveletDrawSnapshot.lastColumnEnd, 204);
+});
+
 test('frozen STFT selections keep full coverage while capture advances and scrollbars pan', async t => {
     const f = bootArrayApplication(); t.after(() => f.app.dispose());
-    const { source, view, refs } = f.app.widgets.create({ type: 'wavelet', settings: { freezeXOnZoom: true, stftWindowPoints: 64 } });
+    const { source, view, refs } = f.app.widgets.create({ type: 'wavelet', settings: {
+        freezeXOnZoom: true, stftWindowPoints: 64, stftStepEnabled: true, stftOverlap: 75
+    } });
     source.sampleRate.rate = 1000;
     const fill = (from, stop) => {
         for (let i = from; i < stop; i++) {

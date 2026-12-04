@@ -452,7 +452,8 @@ function historyAbortError() {
 }
 
 function isLiveSpectrumTask(task) {
-    return task.kind === 'fft' || task.kind === 'pairSpectrum' || task.kind === 'wavelet' || task.kind === 'trajectory';
+    return task.kind === 'fft' || task.kind === 'pairSpectrum' || task.kind === 'wavelet' || task.kind === 'trajectory' ||
+        task.kind === 'spectrogram' && task.latestFirst != null;
 }
 
 class HistoryWorkerPool {

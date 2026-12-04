@@ -2,9 +2,10 @@ export async function runInBrowser(options) {
     const S = globalThis.SerialPlotter, app = S.application;
     const { workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
-        webTrial, stftWindow, nodeBackend } = options;
+        webTrial, stftWindow, nodeBackend, workspaceRelay } = options;
     const paired = webTrial ? null : await app.python.bind(location.origin, accessCode);
     if (!webTrial && paired.engine !== engine) throw new Error('Paired backend selected ' + paired.engine);
+    if (workspaceRelay) app.python.workspaceCaptureReads = false;
     app.applyConfig(workspace);
     const pcm = app.serialSources.get(pcmSource).capture;
     const serialB = app.serialSources.get(secondSerial).capture;
@@ -42,6 +43,10 @@ export async function runInBrowser(options) {
 
     const watch = app.widgets.widgets.get(waveletId).view;
     const fftView = app.widgets.widgets.get('wave-26').view;
+    const mixedViews = workspace.widgets.filter(widget =>
+        widget.type === 'wave' && widget.settings.connectionSource === 'workspace').map(widget =>
+        app.widgets.widgets.get(widget.id)?.view).filter(view => view?.displayMode === 'time');
+    const mixedLags = mixedViews.map(view => ({ view, synchronizedMs: [], paintedMs: [] }));
     const widgetNames = [...app.widgets.widgets.keys()];
     const visible = () => [...app.widgets.widgets.values()]
         .filter(widget => widget.intersecting && widget.element.getBoundingClientRect().width > 0).length;
@@ -73,7 +78,7 @@ export async function runInBrowser(options) {
     let workerError;
     let frameHandle, observer;
     const render = watch.renderNow, request = app.python.request;
-    const analysisTiming = app.python.onAnalysisTiming;
+    const analysisTiming = app.python.onAnalysisTiming, runAnalysis = app.python.runAnalysis;
     try {
         if (worker) await new Promise((resolve, reject) => {
             worker.onmessage = ({ data }) => { if (data.ready) resolve(); };
@@ -90,6 +95,20 @@ export async function runInBrowser(options) {
         const inputEpoch = performance.timeOrigin + inputStarts;
         const active = time => time >= measureStarts && time < measureEnds;
         const analysisJobs = new Map();
+        let referencedFrames = 0, staleReferences = 0;
+        app.python.runAnalysis = async function(task, ...args) {
+            const direct = active(performance.now()) && task.kind === 'workspace-sync' && task.operation === 'collect'
+                ? task.sources?.reduce((count, source) => count +
+                    (source.captureRead ? source.captureRead.end - source.captureRead.first : 0), 0) : 0;
+            try {
+                const reply = await runAnalysis.call(this, task, ...args);
+                referencedFrames += direct || 0;
+                return reply;
+            } catch (error) {
+                if (direct && error.code === 'workspace-capture-stale') staleReferences++;
+                throw error;
+            }
+        };
         app.python.onAnalysisTiming = entry => {
             if (!active(entry.started)) return;
             if (!analysisJobs.has(entry.kind)) analysisJobs.set(entry.kind, []);
@@ -201,6 +220,13 @@ export async function runInBrowser(options) {
                     if (Number.isFinite(currentFullWindow.right)) unavailableRightColumns.push(currentFullWindow.right);
                 }
                 inputLagMs.push(1000 * (newestOrdinal(now) - deliveredPcm + 1) / pcmRate);
+                const newestTime = inputEpoch + 1000 * newestOrdinal(now) / pcmRate;
+                for (const { view, synchronizedMs, paintedMs } of mixedLags) {
+                    const last = view.frames.sourceTimeBounds?.(view._workspaceTimeChannels())?.last;
+                    if (Number.isFinite(last)) synchronizedMs.push(Math.max(0, newestTime - last));
+                    const painted = view._drawState?.aligned?.last;
+                    if (Number.isFinite(painted)) paintedMs.push(Math.max(0, newestTime - painted));
+                }
                 fftDraws = fftView.completedSpectrumDraws - initialFftDraws;
             }
             frameHandle = requestAnimationFrame(probe);
@@ -296,6 +322,10 @@ export async function runInBrowser(options) {
                 requestBytes: summary(requestBytes), requestTransitMs: summary(requestTransitMs),
                 serverHandlingMs: summary(serverHandlingMs), replyTransitMs: summary(replyTransitMs), paintMs: summary(paintMs) },
             animationIntervalMs: summary(frameGaps), longTaskMs: summary(longTasks), fftDraws,
+            workspaceSync: { captureReadsEnabled: app.python.workspaceCaptureReads === true, referencedFrames, staleReferences,
+                plots: mixedLags.map(({ synchronizedMs, paintedMs }) => ({
+                    synchronizedMs: summary(synchronizedMs), paintedMs: summary(paintedMs)
+                })) },
             analysisJobs: Object.fromEntries([...analysisJobs].map(([kind, entries]) => [kind,
                 Object.fromEntries(['encodeMs', 'totalMs', 'computeMs', 'inputBytes', 'outputBytes']
                     .map(field => [field, summary(entries.map(entry => entry[field]))]))])),
@@ -317,5 +347,6 @@ export async function runInBrowser(options) {
         watch.renderNow = render;
         app.python.request = request;
         app.python.onAnalysisTiming = analysisTiming;
+        app.python.runAnalysis = runAnalysis;
     }
 }

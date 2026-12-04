@@ -29,12 +29,16 @@ test('old sampled waveforms keep their freeze-on-zoom behavior on import', () =>
 
 test('interface layout defaults migrate and custom panel preferences roundtrip with strict validation', () => {
     const config = migrateWorkspaceConfig(null);
-    assert.deepEqual(config.uiLayout, { leftWidth: 268, rightWidth: 320, leftOpen: true, rightOpen: true, sendHeight: 200, leftSplitRatio: .5 });
-    config.uiLayout = { leftWidth: 355, rightWidth: 410, leftOpen: false, rightOpen: true, sendHeight: 300, leftSplitRatio: .5 };
+    assert.deepEqual(config.uiLayout, { leftWidth: 268, rightWidth: 320, leftOpen: true, rightOpen: true,
+        searchOpen: true, sendOpen: true, sendHeight: 200, leftSplitRatio: .5 });
+    const legacyLayout = { leftWidth: 355, rightWidth: 410, leftOpen: false, rightOpen: true, sendHeight: 300, leftSplitRatio: .5 };
+    assert.deepEqual(validateWorkspaceConfig({ ...config, uiLayout: legacyLayout }).uiLayout,
+        { ...legacyLayout, searchOpen: true, sendOpen: true });
+    config.uiLayout = { ...legacyLayout, searchOpen: false, sendOpen: false };
     assert.deepEqual(validateWorkspaceConfig(JSON.parse(JSON.stringify(config))).uiLayout, config.uiLayout);
     assert.deepEqual(migrateWorkspaceConfig({}).uiLayout, migrateWorkspaceConfig(null).uiLayout);
     for (const input of [null, [], 'bad', { leftWidth: 239 }, { rightWidth: 701 }, { sendHeight: 159 },
-        { sendHeight: Infinity }, { leftOpen: 'false' }, { rightOpen: 0 }]) {
+        { sendHeight: Infinity }, { leftOpen: 'false' }, { rightOpen: 0 }, { searchOpen: 0 }, { sendOpen: null }]) {
         assert.throws(() => validateWorkspaceConfig({ ...config, uiLayout: input }), /界面布局/);
     }
 });

@@ -4,7 +4,14 @@ const { ArrayStream, bytesView, decodeArrayBatch, replayArray } = require('./nod
 const { align, CaptureJournal, packCapture, SampleIndex } = require('./node_capture_journal.cjs');
 const { LineScanner, LiveProjection, RawStream } = require('./node_capture_projection.cjs');
 
+const { sourceFields } = require('../workspaceProjection');
+const { PROJECT_LIMITS } = require('../projectLimits');
+
 const EMPTY = Buffer.alloc(0);
+const WORKSPACE_CAPTURE_BYTES = 32 * 1048576;
+const validWorkspaceColumns = columns => Array.isArray(columns) && columns.length <= PROJECT_LIMITS.maxChannels &&
+    new Set(columns).size === columns.length &&
+    columns.every(channel => Number.isSafeInteger(channel) && channel >= 0 && channel < PROJECT_LIMITS.maxChannels);
 const revisionError = '帧解析配置无效';
 
 function specification(spec, message = revisionError) {
@@ -178,8 +185,9 @@ class NodeCapture {
             throw new RangeError('PCM 样点格式无效');
         const payload = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
         const frames = payload.length / (4 * channels);
-        source.sequence = first + frames;
         const stamp = Number.isFinite(timestamp) ? timestamp : Date.now() - (frames - 1) * 1000 / rate;
+        if (stamp < source.captureAfter) return;
+        source.sequence = first + frames;
         this.record(source, { event: 'pcm', first, rate, channels, timestamp: stamp,
             discontinuity: Boolean(discontinuity), droppedFrames: droppedFrames ?? 0 }, payload,
             { first, frames, channels, discontinuity: Boolean(discontinuity) });
@@ -301,6 +309,28 @@ class NodeCapture {
     resetReplayDiagnostics() { this.replayCounts = { sentEvents: 0, reportedMissingEvents: 0 }; }
     read(reference, { partial = false, requireRetainedRange = false } = {}) {
         return this.samples.read(reference, partial, requireRetainedRange);
+    }
+
+    readWorkspaceBatch(batch, remainingBytes = WORKSPACE_CAPTURE_BYTES) {
+        const { id, first: ordinal, keepFrom, mode, frames, columns, markers, exact, captureRead, rawPackets } = batch ?? {};
+        const { stream, epoch, first, end } = captureRead ?? {};
+        const width = mode === 'PCM_Audio' ? 4 : mode === 'Data_Array' ? 8 : 0;
+        if (!width || typeof id !== 'string' || typeof stream !== 'string' || Reflect.ownKeys(captureRead).length !== 4 ||
+            ![epoch, first, end, ordinal, keepFrom, remainingBytes].every(Number.isSafeInteger) ||
+            first < 0 || keepFrom < 0 || keepFrom > ordinal || remainingBytes < 0 ||
+            !(frames instanceof Float64Array) || rawPackets !== undefined || batch.captureSlices !== undefined ||
+            !validWorkspaceColumns(columns) || !columns.length || !validWorkspaceColumns(markers)) return null;
+        const rows = end - first;
+        if (rows < 1 || rows > 2_500_000 || !Number.isSafeInteger(ordinal + rows)) return null;
+        const stride = sourceFields.length + markers.length, length = rows * stride;
+        if (frames.length !== length || exact !== undefined && (!Array.isArray(exact) || exact.some(entry =>
+            !Array.isArray(entry) || entry.length !== 2 || !Number.isSafeInteger(entry[0]) ||
+            entry[0] < 0 || entry[0] >= length || entry[0] % stride < sourceFields.length || typeof entry[1] !== 'bigint')))
+            return null;
+        const byteLength = rows * columns.length * width;
+        if (byteLength > Math.min(remainingBytes, WORKSPACE_CAPTURE_BYTES)) return null;
+        const slice = this.samples.readWorkspaceSlice(captureRead, id, columns, width, byteLength);
+        return slice && { ...batch, captureSlices: [slice] };
     }
 
     replay(requested, retained, { canGoLive = true, fairSources, nextStream, feed = false, respectClear } = {}) {

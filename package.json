@@ -1,10 +1,10 @@
 {
-  "name": "serial-network-bridge",
+  "name": "scientific-plotter",
   "version": "1.0.0",
-  "description": "Local WebSocket Bridge for serial, TCP and UDP",
-  "main": "bridge.js",
+  "description": "Scientific Plotter local Node.js backend",
+  "main": "backend/node_service.cjs",
   "scripts": {
-    "start": "node bridge.js",
+    "start": "node scripts/start-v3.cjs",
     "check": "node scripts/checkStyle.js",
     "test": "node --test --test-isolation=none tests/*.test.js"
   },

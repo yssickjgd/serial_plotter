@@ -10,6 +10,7 @@ const { parseArgs } = require('node:util');
 
 const root = resolve(__dirname, '..');
 const runtime = join(root, '.runtime-v3');
+const defaultPort = 7820;
 
 async function withDependencyLock(callback) {
     await mkdir(runtime, { recursive: true });
@@ -109,16 +110,28 @@ function openBrowser(address) {
     proc.unref();
 }
 
+async function listenForWorkspace(service, port, report = console.warn) {
+    if (port !== undefined) return service.listen({ port: Number(port) });
+    try { return await service.listen({ port: defaultPort }); }
+    catch (cause) {
+        if (cause.code !== 'EADDRINUSE') throw cause;
+        report('默认端口 ' + defaultPort + ' 已被占用，本次使用临时端口和独立的浏览器配置。');
+        return service.listen({ port: 0 });
+    }
+}
+
 async function main(argv = process.argv.slice(2)) {
     const { values } = parseArgs({ args: argv, options: {
-        port: { type: 'string', default: '0' }, engine: { type: 'string', default: 'auto' },
+        port: { type: 'string' }, engine: { type: 'string', default: 'auto' },
         'no-open': { type: 'boolean' }, open: { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
     } });
     if (values.help) {
         console.log('start-v3 [--port PORT] [--engine auto|cpu|cuda] [--no-open]');
+        console.log('默认端口为 ' + defaultPort + '，占用时使用临时端口。--port 0 始终使用临时端口。');
         return;
     }
-    if (!/^\d{1,5}$/.test(values.port) || Number(values.port) > 65535) throw new Error('端口需为 0–65535 的整数');
+    if (values.port !== undefined && (!/^\d{1,5}$/.test(values.port) || Number(values.port) > 65535))
+        throw new Error('端口需为 0–65535 的整数');
     if (!['auto', 'cpu', 'cuda'].includes(values.engine)) throw new Error('计算引擎需为 auto、cpu 或 cuda');
     await setupDependencies();
     const engine = await selectEngine(values.engine, probeCuda);
@@ -128,7 +141,7 @@ async function main(argv = process.argv.slice(2)) {
     process.once('SIGINT', closing);
     process.once('SIGTERM', closing);
     try {
-        const address = await service.listen({ port: Number(values.port) });
+        const address = await listenForWorkspace(service, values.port);
         console.log('SerialPlotter V3: ' + address + '/');
         console.log('访问码: ' + service.accessCode);
         console.log('分析引擎: ' + engine);
@@ -140,4 +153,4 @@ async function main(argv = process.argv.slice(2)) {
 }
 
 if (require.main === module) void main().catch(cause => { console.error(cause.message); process.exitCode = 1; });
-module.exports = { selectEngine };
+module.exports = { selectEngine, listenForWorkspace };

@@ -45,6 +45,19 @@ Windows 实机检查同时打开 COM3、COM518、48 kHz 双声道麦克风和系
 node backend/benchmark/replay.mjs --node-backend --backend-capture --engine cpu --config "$env:USERPROFILE/Desktop/serialplot-config.json" --recording tmp/stft-hardware-input-20261201.spr --warmup 7 --seconds 10 --stft-window 2048 --stft-view phaseSpectrogram --wavelet-points 2048 --wavelet-band 20,500 --output tmp/stft-node-phase.json
 ```
 
+## 专用同步 Worker 与后端样点直读
+
+2026-12-04 使用同一份本地合成记录及 18 控件配置回放两路 1 kHz 串口、48 kHz 双声道音频。每轮预热 6 秒、测量 8 秒。两条路径都开启专用同步 Worker。通过 `--workspace-relay` 保留网页上传数值的方式作对照，四轮按上传、直读、直读、上传的顺序执行。每轮均收齐 671,744 个 PCM 样本帧。
+
+| 模式 | 同步请求体 P95 | 同步末端滞后中位数 / P95 | 多来源波形已绘滞后中位数 / P95 |
+| --- | ---: | ---: | ---: |
+| 浏览器上传，第 1 轮 | 470 KiB | 188 / 252 ms | 209 / 273 ms |
+| 后端直读，第 1 轮 | 259 KiB | 165 / 229 ms | 186 / 229 ms |
+| 后端直读，第 2 轮 | 300 KiB | 146 / 295 ms | 166 / 316 ms |
+| 浏览器上传，第 2 轮 | 339 KiB | 144 / 229 ms | 165 / 250 ms |
+
+直读两轮在测量期间分别成功引用 397,868 和 396,800 个样点帧，均无过期引用。请求体缩小，整条绘图路径的滞后在不同轮次有波动。同步和已绘滞后按回放时间表计算。单独的回归测试验证了持续计算小波时同步 Worker 可以先完成同步任务，并核对直读和上传路径的样点、缺口与精确时标。
+
 ## V3 小波回放历史记录
 
 以下保留实时小波阶段的实测记录。现行回放脚本在捕获期间测量 STFT，传入小波频带时另外测量暂停后的小波首张和历史回看。

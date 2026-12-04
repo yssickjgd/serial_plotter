@@ -15,7 +15,10 @@ function inspector(t, type, settings, channels = [], options = {}) {
     redraw();
     const get = name => display.querySelector('#' + name) ?? bindings.querySelector('#' + name);
     function change(name, value) {
-        const input = get(name); input.value = value; input.dispatchEvent({ type: 'change' });
+        const input = get(name);
+        if (input.type === 'checkbox') input.checked = value;
+        else input.value = value;
+        input.dispatchEvent({ type: 'change' });
     }
     return { document, display, bindings, widget, redraw, get, change, clear: () => clear(display) };
 }
@@ -164,6 +167,7 @@ test('XY inspector switches axis panels while retaining channel bindings and FFT
 test('XY overlap slider previews whole percentages and stays in sync with typed input', t => {
     const f = inspector(t, 'xy', { viewMode: 'phase' });
     const slider = () => f.get('xy-fftOverlap-slider'), number = () => f.get('xy-fftOverlap');
+    assert.ok(!f.get('xy-fftStepEnabled'));
     assert.equal(slider().value, '50');
     slider().value = '37'; slider().dispatchEvent({ type: 'input' });
     assert.equal(number().value, '37');
@@ -177,6 +181,44 @@ test('XY overlap slider previews whole percentages and stays in sync with typed 
     f.change('xy-fftOverlap', '80');
     assert.equal(f.widget.settings.fftOverlap, 63);
     assert.match(f.display.querySelector('[role="alert"]').textContent, /0 至 75/);
+    f.change('xy-viewMode', 'gain');
+    assert.equal(slider().value, '63');
+});
+
+test('Lissajous spectra share separate Welch and FFT overlap controls in order', t => {
+    const f = inspector(t, 'xy', {});
+    const sections = () => f.display.querySelectorAll('.section-title').map(title => title.textContent);
+    const group = id => f.get(id).closest('.control-group').querySelector('.section-title').textContent;
+    for (const mode of ['gain', 'phase', 'coherence']) {
+        f.change('xy-viewMode', mode);
+        assert.deepEqual(sections().slice(-2), ['Welch配置', 'FFT 设置']);
+        assert.equal(group('xy-fftUpdateStepEnabled'), 'Welch配置');
+        for (const key of ['fftOverlap', 'fftWindow', 'fftRemoveDc']) assert.equal(group('xy-' + key), 'FFT 设置');
+        assert.ok(!f.get('xy-fftStepEnabled'));
+        assert.equal(f.get('xy-fftUpdateStepEnabled').checked, false);
+        assert.equal(f.get('xy-fftUpdateOverlap'), null);
+    }
+    f.change('xy-fftUpdateStepEnabled', true);
+    const number = f.get('xy-fftUpdateOverlap'), slider = f.get('xy-fftUpdateOverlap-slider');
+    assert.equal(number.value, '50');
+    assert.equal(number.parentElement, slider.parentElement);
+    assert.equal(group('xy-fftUpdateOverlap'), 'Welch配置');
+    assert.equal(number.closest('.input-group').querySelector('label').textContent, '整窗更新重叠率（%）');
+    const segmentOverlap = f.get('xy-fftOverlap');
+    assert.equal(group('xy-fftOverlap'), 'FFT 设置');
+    assert.equal(segmentOverlap.closest('.input-group').querySelector('label').textContent, 'FFT 分段重叠率（%）');
+    f.change('xy-fftOverlap', '0');
+    f.change('xy-fftUpdateOverlap-slider', '75');
+    assert.deepEqual([f.widget.settings.fftOverlap, f.widget.settings.fftUpdateOverlap], [0, 75]);
+    f.change('xy-fftOverlap-slider', '75');
+    f.change('xy-fftUpdateOverlap', '0');
+    assert.deepEqual([f.widget.settings.fftOverlap, f.widget.settings.fftUpdateOverlap], [75, 0]);
+    f.change('xy-fftUpdateStepEnabled', false);
+    assert.equal(f.get('xy-fftUpdateOverlap'), null);
+    f.change('xy-fftUpdateStepEnabled', true);
+    assert.equal(f.get('xy-fftUpdateOverlap').value, '0');
+    f.change('xy-viewMode', 'trajectory');
+    assert.ok(!sections().includes('Welch配置') && !sections().includes('FFT 设置'));
 });
 
 test('wavelet inspector offers each family and switches coefficient views by basis', t => {
@@ -422,6 +464,10 @@ test('wavelet inspector separates STFT parameters from paused wavelet display', 
     assert.equal(f.get('wavelet-viewMode').parentElement.querySelector('label').textContent, '绘图模式');
     assert.equal(f.get('wavelet-phaseUnit').value, 'radians');
     assert.equal(f.get('wavelet-stftPhaseReference').value, 'center');
+    assert.equal(f.get('wavelet-stftStepEnabled').checked, false);
+    assert.equal(f.get('wavelet-stftOverlap-slider'), null);
+    assert.ok(f.display.querySelectorAll('.hint-text').some(hint => /使用最新完整窗口/.test(hint.textContent)));
+    f.change('wavelet-stftStepEnabled', true);
     assert.equal(f.get('wavelet-stftOverlap').value, '75');
     assert.equal(f.get('wavelet-stftOverlap').parentElement, f.get('wavelet-stftOverlap-slider').parentElement);
     assert.equal(f.get('wavelet-stftWindowPoints').max, '65536');

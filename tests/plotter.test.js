@@ -37,7 +37,7 @@ function fftFixture({ capacity = 32, window = 6, overlap = 50, workerPool, synch
     return { plotter, frames, append, FrameBuffer, prepareFrequencySeries };
 }
 
-test('FFT overlap advances by actual sample count and shares the hop grid with phase', () => {
+test('FFT overlap advances by actual sample count and uses the newest eligible window in both modes', () => {
     const { plotter, append } = fftFixture({ window: 10 });
     plotter.setComputeWindowPoints(6);
     append(6);
@@ -51,10 +51,26 @@ test('FFT overlap advances by actual sample count and shares the hop grid with p
     assert.equal(plotter.completedDraws, drawCount);
     assert.equal(plotter._frequencyForChannel(0), first);
     append(5);
-    assert.equal(plotter._frequencyForChannel(0).mags[0], 8.5,
-        'the newest complete aligned window ends at sample 11 even though sample 12 is retained');
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 9.5,
+        'the submitted window includes the latest sample rather than stopping on the old grid');
     plotter.setDisplayOptions({ displayMode: 'phase' });
-    assert.equal(plotter._frequencyForChannel(0).mags[0], 8.5);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 9.5);
+});
+
+test('75% FFT overlap uses the last submitted window as a minimum step', () => {
+    const { plotter, append } = fftFixture({ capacity: 8192, window: 4096, overlap: 75 });
+    append(4096);
+    const first = plotter._frequencyForChannel(0);
+    append(1023);
+    assert.equal(plotter._frequencyForChannel(0), first);
+    append(1);
+    const next = plotter._frequencyForChannel(0);
+    assert.equal(next.mags[0], 3071.5);
+    append(1300);
+    const latest = plotter._frequencyForChannel(0);
+    assert.equal(latest.mags[0], 4371.5);
+    append(1023);
+    assert.equal(plotter._frequencyForChannel(0), latest);
 });
 
 test('75% FFT overlap rounds the overlap down with synchronized sample ordinals', () => {
@@ -71,7 +87,7 @@ test('75% FFT overlap rounds the overlap down with synchronized sample ordinals'
     assert.equal(plotter._frequencyForChannel(0), latest, 'retention offsets do not change the absolute FFT window');
 });
 
-test('0% overlap uses adjacent fixed windows while disabled FFT follows the latest samples', () => {
+test('0% overlap waits a full window while disabled FFT follows the latest samples', () => {
     const { plotter, append } = fftFixture({ overlap: 0 });
     append(6);
     const first = plotter._frequencyForChannel(0);
@@ -84,7 +100,24 @@ test('0% overlap uses adjacent fixed windows while disabled FFT follows the late
     assert.equal(plotter._frequencyForChannel(0).mags[0], 9.5);
 });
 
-test('FFT overlap reanchors at the live edge when a due window is evicted in a one-window ring', () => {
+test('waveform FFT keeps synchronized history at its original rate after a prospective grid change', () => {
+    const { plotter, frames, append } = fftFixture({ overlap: 50, window: 8, synchronized: true });
+    append(8);
+    frames.stop();
+    frames.sampleRate = 2000;
+    plotter.setSampleRateHz(2000);
+    frames.ingest(8, [[0, 30]], { order: 8 });
+    frames.ingest(8.5, [[0, 10]], { order: 9 });
+
+    assert.equal(plotter._frequencyForChannel(0).fftSize, 2);
+    assert.equal(plotter._formatFrequencyBin(1, 2, 'hz'), '1000 Hz');
+    plotter.isPaused = true;
+    plotter._timeViewportRange = () => ({ start: 0, end: 8 });
+    assert.equal(plotter._frequencyForChannel(0).fftSize, 8);
+    assert.equal(plotter._formatFrequencyBin(1, 8, 'hz'), '125 Hz');
+});
+
+test('FFT overlap catches up to the live edge when a full hop arrives in a one-window ring', () => {
     const { plotter, append } = fftFixture({ capacity: 6 });
     append(6);
     const first = plotter._frequencyForChannel(0);
@@ -92,7 +125,7 @@ test('FFT overlap reanchors at the live edge when a due window is evicted in a o
     assert.equal(plotter._frequencyForChannel(0), first, 'the next hop has not arrived');
     append(2);
     const latest = plotter._frequencyForChannel(0);
-    assert.equal(latest.mags[0], 6.5, 'the aligned window was already evicted');
+    assert.equal(latest.mags[0], 6.5, 'the newest samples remain available even after eviction');
     append(2);
     assert.equal(plotter._frequencyForChannel(0), latest, 'the full window became the new hop reference');
     append(1);
@@ -126,7 +159,7 @@ test('FFT overlap gives jumps and pause their exact window and resumes at the li
     append(6);
     plotter._frequencyForChannel(0);
     append(5);
-    assert.equal(plotter._frequencyForChannel(0).mags[0], 5.5);
+    assert.equal(plotter._frequencyForChannel(0).mags[0], 7.5);
     plotter.jumpToFrame(2);
     assert.equal(plotter._frequencyForChannel(0).mags[0], 2.5);
     plotter.followLatest();
@@ -160,13 +193,13 @@ test('a pending FFT coalesces live hops and keeps statistics tied to the complet
     await complete(0);
     plotter.draw();
     assert.equal(requests.length, 2);
-    assert.deepEqual([...requests[1].values], [6, 7, 8, 9, 10, 11]);
+    assert.deepEqual([...requests[1].values], [8, 9, 10, 11, 12, 13]);
     assert.deepEqual([summary.min, summary.max, summary.mean], [0, 5, 2.5]);
     assert.equal(plotter._drawState.traces[0].points[0].value, 2.5);
     await complete(1);
     plotter.draw();
     assert.equal(requests.length, 2);
-    assert.deepEqual([summary.min, summary.max, summary.mean], [6, 11, 8.5]);
+    assert.deepEqual([summary.min, summary.max, summary.mean], [8, 13, 10.5]);
 });
 
 test('waveform FFT and statistics cap compute windows at 65,536 samples', () => {

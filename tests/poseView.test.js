@@ -75,6 +75,11 @@ test('orbit, wheel and reset keep the vector camera synchronized while vertical 
     f.listeners.get('pointerup')({ pointerId: 1 }); f.tick(34);
     assert.notDeepEqual(f.view.settings.camera.direction, before);
     const orbit = [...f.view.settings.camera.direction], scale = f.view.settings.camera.scale;
+    for (const gesture of [{ deltaX: 120, deltaY: 0 }, { ctrlKey: true, deltaY: 120 },
+        { metaKey: true, deltaY: 120 }, { shiftKey: true, deltaY: 120 }]) {
+        f.listeners.get('wheel')({ ...gesture, preventDefault() {} });
+        assert.equal(f.view.settings.camera.scale, scale);
+    }
     f.listeners.get('wheel')({ deltaY: -1, preventDefault() {} }); f.tick(34);
     assert.deepEqual(f.view.settings.camera.direction, orbit);
     assert.ok(f.view.settings.camera.scale > scale);

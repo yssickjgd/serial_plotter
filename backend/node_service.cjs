@@ -11,6 +11,7 @@ const { decodeV3Packet, encodeV3Packet, decodeAnalysisJob, encodeAnalysisJob } =
 const { createAnalysis, analysisWorkerCount } = require('./node_analysis.cjs');
 
 const analysisLimit = 96 * 1048576;
+const workspaceCaptureBudget = 32 * 1048576;
 const messageLimit = 24 * 1048576;
 const queuePacketLimit = 256;
 const queueByteLimit = 2 * 1048576;
@@ -29,6 +30,21 @@ const parallelCommands = new Set(['wavelet', 'decode-array-batch', 'capture-next
 const error = (message, code = 'request') => Object.assign(new Error(message), { code });
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const token = bytes => randomBytes(bytes).toString('base64url');
+
+function prepareWorkspaceCapture(task, capture) {
+    if (task.kind !== 'workspace-sync' || task.operation !== 'collect' || !Array.isArray(task.sources)) return task;
+    let remaining = workspaceCaptureBudget, prepared = false;
+    const sources = task.sources.map(batch => {
+        if (!record(batch) || Object.hasOwn(batch, 'captureSlices')) throw error('同步来源批次无效');
+        if (!Object.hasOwn(batch, 'captureRead')) return batch;
+        const source = capture.readWorkspaceBatch?.(batch, remaining);
+        if (!source) throw error('工作区采集样点已移出后端保留范围', 'workspace-capture-stale');
+        for (const slice of source.captureSlices) remaining -= slice.bytes.byteLength;
+        prepared = true;
+        return source;
+    });
+    return prepared ? { ...task, sources } : task;
+}
 
 function matchesSecret(value, expected) {
     if (typeof value !== 'string' || typeof expected !== 'string' || value.length > 256) return false;
@@ -209,7 +225,9 @@ class NodeBackend {
             this.captureLive = !(resumes && this.captureClient && retained.length);
             return { instance: this.instance, session: this.session, engine: this.engine,
                 analysisKinds: this.analysis.analysisKinds, protocolKernel: true, rawFollowKernel: true,
-                strictCaptureProjection: true, captureReplay: { pending: !this.captureLive, retention: true, fairSources: true,
+                strictCaptureProjection: true, workspaceCaptureReads: typeof this.capture.readWorkspaceBatch === 'function' &&
+                    this.analysis.analysisKinds.includes('workspace-sync'),
+                captureReplay: { pending: !this.captureLive, retention: true, fairSources: true,
                     feed: peer.captureFeed },
                 sources: retained.map(source => ({ id: source.key, state: source.state, info: source.detail,
                     ...Object.fromEntries(sourceFields.map(field => [field, source[field] ?? null])),
@@ -254,9 +272,7 @@ class NodeBackend {
             onBytes: bytes => { if (incoming() && bytes.length) this.capture.receive(source, bytes); },
             onMetadata: metadata => { audioMetadata = metadata; },
             onAudio: (first, rate, values, channels, metadata) => {
-                const stamp = metadata ?? audioMetadata;
-                if (incoming() && !(stamp?.timestamp < source.captureAfter))
-                    this.capture.receivePcm(source, first, rate, channels, values, stamp);
+                if (incoming()) this.capture.receivePcm(source, first, rate, channels, values, metadata ?? audioMetadata);
             },
             onStatus: (event, cause) => this.sourceState(source, event, cause)
         };
@@ -367,6 +383,8 @@ class NodeBackend {
             queue: { size: this.owner?.depth ?? 0, highWater: this.highWater, overflows: this.overflows, feed: { ...this.feed } },
             replay: this.capture.replayDiagnostics?.(), waveletHistory: this.analysis.diagnostics?.() };
         if (cmd === 'capture-clear') {
+            const cutoff = Date.now();
+            for (const source of this.sources.values()) source.captureAfter = cutoff;
             await this.capture.clear();
             await this.analysis.clear?.();
             return {};
@@ -444,7 +462,7 @@ function createBackendServer({ accessCode = token(16), engine = 'cpu', root = wo
                 const task = decodeAnalysisJob(input);
                 if (!record(task) || typeof task.kind !== 'string') throw error('分析任务类型无效');
                 const started = performance.now();
-                const result = await backend.analysis.run(task);
+                const result = await backend.analysis.run(prepareWorkspaceCapture(task, backend.capture));
                 if (!allowed()) return reject();
                 const output = Buffer.from(encodeAnalysisJob(result));
                 response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',

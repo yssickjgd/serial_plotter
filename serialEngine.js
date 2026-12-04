@@ -155,7 +155,7 @@ class SerialEngine {
         await this.disconnect();
     }
 
-    /** 强制断开（接口与 NetEngine 保持一致，内部委托给 disconnect） */
+    /** 强制断开，内部委托给 disconnect */
     async forceDisconnect() {
         return this.disconnect();
     }

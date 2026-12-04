@@ -1,6 +1,6 @@
 'use strict';
 
-const { Worker } = require('node:worker_threads');
+const { Worker, isMarkedAsUntransferable } = require('node:worker_threads');
 const { availableParallelism } = require('node:os');
 const { join } = require('node:path');
 
@@ -20,6 +20,7 @@ const parallelJobs = new Set([
     'text-count', 'text-export', 'text-prepare', 'time-scan', 'trajectory', 'wavelet-csv-export'
 ]);
 const stftJobs = new Set(['spectrogram-open', 'spectrogram-read', 'spectrogram-close']);
+const snapshotJobs = new Set(['spectrum-input', 'wavelet-input']);
 
 function analysisError(message, code) {
     return Object.assign(new Error(message), { code });
@@ -44,9 +45,27 @@ function analysisWorkerCount(workers = availableParallelism() - 2) {
     return Math.max(1, Math.floor(workers));
 }
 
+function transferableBuffers(value) {
+    const buffers = new Set(), visited = new Set();
+    function visit(item) {
+        if (item == null || typeof item !== 'object' || visited.has(item)) return;
+        visited.add(item);
+        if (ArrayBuffer.isView(item)) {
+            if (item.buffer instanceof ArrayBuffer && !isMarkedAsUntransferable(item.buffer)) buffers.add(item.buffer);
+        } else {
+            for (const entry of Object.values(item)) visit(entry);
+        }
+    }
+    visit(value);
+    return Array.from(buffers);
+}
+
 function createAnalysis({ readCapture = () => null, engine = 'cpu', workers } = {}) {
     const slots = new Array(analysisWorkerCount(workers)).fill(null);
-    const stftSlot = Math.min(1, slots.length - 1);
+    // Keep slot zero available for multi-source state even under the two-worker budget.
+    const workspaceSlot = 0;
+    const stateSlot = Math.min(1, slots.length - 1);
+    const stftSlot = Math.min(2, slots.length - 1);
     const parallelStart = Math.min(stftSlot + 1, slots.length - 1);
     const stftDispatches = new Map();
     let nextId = 0, generation = 0, disposed = false, waveletPending = null;
@@ -62,7 +81,9 @@ function createAnalysis({ readCapture = () => null, engine = 'cpu', workers } = 
 
     function selectSlot(task) {
         if (stftJobs.has(task.kind)) return stftSlot;
-        if (task.workspaceRead !== undefined || !parallelJobs.has(task.kind)) return 0;
+        if (task.kind === 'workspace-sync' && !(typeof task.operation === 'string' && task.operation.startsWith('computed')))
+            return workspaceSlot;
+        if (!parallelJobs.has(task.kind)) return stateSlot;
         let best = parallelStart;
         for (let i = parallelStart; i < slots.length; i++) {
             if (slots[i]?.pending.size === 0) return i;
@@ -71,16 +92,15 @@ function createAnalysis({ readCapture = () => null, engine = 'cpu', workers } = 
         return best;
     }
 
-    function send(task, expectedGeneration = generation) {
+    function send(task, expectedGeneration = generation, { index = selectSlot(task), transfer } = {}) {
         if (disposed || expectedGeneration !== generation)
             return Promise.reject(analysisError('后端分析会话已重置', 'backend-kernel-reset'));
-        const index = selectSlot(task);
         if (!slots[index]) {
             const worker = new Worker(join(__dirname, 'node_analysis_worker.cjs'), { workerData: { engine } });
             const slot = slots[index] = { worker, pending: new Map() };
             const failed = () => {
                 if (slots[index] !== slot) return;
-                if (index === 0) void clear();
+                if (index === workspaceSlot || index === stateSlot) void clear();
                 else void stop(index, analysisError('后端分析工作线程已重置', 'backend-kernel-reset'));
             };
             worker.on('error', failed);
@@ -98,21 +118,30 @@ function createAnalysis({ readCapture = () => null, engine = 'cpu', workers } = 
         const id = ++nextId;
         return new Promise((resolve, reject) => {
             pending.set(id, { resolve, reject });
-            // STFT columns remain owned by the worker's shared cache.
-            const transferable = (index !== 0 && !stftJobs.has(task.kind)) || task.kind === 'legacy-wavelet';
-            try { worker.postMessage({ id, task, transferable }); }
+            // STFT columns and stable wavelet tiles remain owned by their caches.
+            const transferable = parallelJobs.has(task.kind) || snapshotJobs.has(task.kind) || task.kind === 'legacy-wavelet';
+            try { worker.postMessage({ id, task, transferable }, transfer); }
             catch (error) { pending.delete(id); reject(error); }
         });
     }
 
+    function ownerOf(reference) {
+        return reference?.protocol === true || reference?.computed === true ? stateSlot : workspaceSlot;
+    }
+
+    function readWaveletWorkspace(references, current) {
+        return send({ kind: 'wavelet-input', references }, current, { index: ownerOf(references[0]) });
+    }
+
     async function prepareStftInput(task, current) {
         if (task.kind !== 'spectrogram-read') return task;
-        const { first, workspaceRead, pcmRead, arrayRead, cuts } = task;
+        const { first, workspaceRead, pcmRead, arrayRead, cuts, latestFirst } = task;
         const references = [pcmRead, arrayRead, workspaceRead].filter(reference => reference !== undefined);
         if (references.length > 1 || references.length && task.values != null) throw new TypeError('STFT 只能从一个输入读取样点');
         if (!references.length) return task;
         if (workspaceRead !== undefined) {
-            const input = await send({ kind: 'spectrogram-input', first, workspaceRead, cuts }, current);
+            const owner = ownerOf({ ...workspaceRead, ...workspaceRead?.ranges?.[0], ...workspaceRead?.range });
+            const input = await send({ kind: 'spectrogram-input', first, workspaceRead, cuts, latestFirst }, current, { index: owner });
             return { ...task, ...input };
         }
         const [reference] = references;
@@ -147,22 +176,55 @@ function createAnalysis({ readCapture = () => null, engine = 'cpu', workers } = 
         return { ...task, ...samples };
     }
 
+    async function runWaveletHistory(task, current) {
+        const { blocks } = task;
+        if (!Array.isArray(blocks) || !blocks.length || blocks.length > 16)
+            throw new RangeError('小波历史块批次无效');
+        const groups = new Map(), samples = [];
+        for (const [index, block] of blocks.entries()) {
+            if (!block?.task || typeof block.task !== 'object') throw new TypeError('小波历史块无效');
+            const reference = block.workspaceRead;
+            if (reference == null) continue;
+            const { key, token, protocol = false, computed = false } = reference;
+            const groupKey = JSON.stringify([key, token, protocol, computed]);
+            const group = groups.get(groupKey) ?? [];
+            group.push({ index, reference });
+            groups.set(groupKey, group);
+        }
+        // Enqueue every workspace snapshot before awaiting any capture input or later state change.
+        const snapshots = Array.from(groups.values(), async group => {
+            const values = await readWaveletWorkspace(group.map(({ reference }) => reference), current);
+            group.forEach(({ index }, position) => { samples[index] = values[position]; });
+        });
+        const captureInputs = Promise.all(blocks.map(block => captureWavelet(block, block.task)));
+        const [inputs] = await Promise.all([captureInputs, ...snapshots]);
+        const prepared = blocks.map(({ tile, stable }, index) => ({ tile, stable, task: { ...inputs[index], ...samples[index] } }));
+        return send({ ...task, blocks: prepared }, current, { transfer: transferableBuffers(samples) });
+    }
+
     async function run(task) {
         const current = generation;
         if (!task || !analysisKinds.includes(task.kind)) throw analysisError('分析任务类型无效', 'analysis-kind');
         if (stftJobs.has(task.kind)) return runStft(task, current);
-        if (task.kind === 'wavelet') task = await captureWavelet(task, task);
-        if (task.kind === 'wavelet-history') {
-            if (!Array.isArray(task.blocks) || !task.blocks.length || task.blocks.length > 16)
-                throw new RangeError('小波历史块批次无效');
-            const blocks = [];
-            for (const block of task.blocks) {
-                if (!block?.task || typeof block.task !== 'object') throw new TypeError('小波历史块无效');
-                blocks.push({ tile: block.tile, stable: block.stable, workspaceRead: block.workspaceRead,
-                    task: await captureWavelet(block, block.task) });
-            }
-            task = { ...task, blocks };
+        if ((task.kind === 'fft' || task.kind === 'pairSpectrum') && task.workspaceRead !== undefined) {
+            const { workspaceRead, ...input } = task;
+            const snapshot = await send({ kind: 'spectrum-input', workspaceRead, pair: task.kind === 'pairSpectrum' },
+                current, { index: workspaceSlot });
+            return send({ ...input, ...snapshot }, current, { transfer: transferableBuffers(snapshot) });
         }
+        if (task.kind === 'wavelet') {
+            if (task.workspaceRead != null) {
+                const { workspaceRead, ...input } = task;
+                if (input.values !== undefined || input.pcmRead != null || input.arrayRead != null)
+                    throw new TypeError('小波同步表输入引用无效');
+                const [samples] = await readWaveletWorkspace([workspaceRead], current);
+                return send({ ...input, ...samples }, current, { transfer: transferableBuffers(samples) });
+            }
+            task = await captureWavelet(task, task);
+        }
+        if (task.kind === 'wavelet-history') return runWaveletHistory(task, current);
+        if (task.kind === 'workspace-sync' && task.operation === 'collect' && task.sources?.some(source => source.captureSlices))
+            return send(task, current, { transfer: transferableBuffers(task.sources.flatMap(source => source.captureSlices ?? [])) });
         return send(task, current);
     }
 
@@ -196,4 +258,5 @@ function createAnalysis({ readCapture = () => null, engine = 'cpu', workers } = 
         dispose() { disposed = true; return clear(); } };
 }
 
-module.exports = { createAnalysis, analysisWorkerCount, analysisKinds, analysisError, maxInputPoints, referenceRange, sampleOrdinal };
+module.exports = { createAnalysis, analysisWorkerCount, analysisKinds, analysisError, maxInputPoints, referenceRange,
+    sampleOrdinal, transferableBuffers };

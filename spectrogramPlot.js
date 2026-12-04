@@ -5,6 +5,8 @@
     const { captureReference, workspaceReference, nativeWaveletInput, selectedTimeRange } = typeof module !== 'undefined' ?
         require('./waveletPlot') : S.WaveletPlot;
     const { nativeChannelEvents } = typeof module !== 'undefined' ? require('./analysisSamples') : S.AnalysisSamples;
+    const { effectiveStftOverlap } = typeof module !== 'undefined' ?
+        require('./analysisSettings').AnalysisSettings : S.AnalysisSettings;
     const finite = Number.isFinite;
     const maximumBytes = 8 * 1024 * 1024;
     const sources = new WeakMap();
@@ -51,9 +53,11 @@
         const anchor = native ? native.timeAt(0) : finite(section.time) ? section.time - (ordinal + end - 1) / rate : 0;
         const timeAt = sample => anchor + sample / rate;
         const indexAt = time => (time - anchor) * rate;
+        const firstEvent = events?.at(0);
+        const retainedFirst = firstEvent ? firstEvent.sampleOrdinal - Number(Boolean(firstEvent.origin)) : ordinal;
         const retained = [live?.firstTime ?? timeAt(from), live?.time ?? timeAt(until - 1)];
         const liveTime = live?.time ?? (finite(liveClock.time) ? liveClock.time : retained[1]);
-        return { ordinal, events, native, rate, from, until, anchor, timeAt, indexAt, retained, liveTime,
+        return { ordinal, events, native, rate, from, until, anchor, timeAt, indexAt, retained, retainedFirst, liveTime,
             viewEnd: native?.end ?? ordinal + end };
     }
 
@@ -86,7 +90,7 @@
 
     class StftStreamView {
         constructor(pool, redraw) { this.pool = pool; this.redraw = redraw; }
-        get request() { return this.stream?.request; }
+        get request() { return this.stream?.liveRequest ?? (!this.following ? this.stream?.historyRequest : null); }
         get error() {
             return this.stream?.backend?.state === 'offline' ? '后端连接中断，等待恢复' : this.stream?.error;
         }
@@ -98,20 +102,23 @@
             state.views.delete(this);
             if (state.views.size) return;
             state.owner.delete(state.key);
-            state.request?.abort.abort();
+            this.cancelRequests(state);
             const close = id => state.backend.runAnalysis({ kind: 'spectrogram-close', subscriptionId: id }).catch(() => {});
             if (state.subscriptionId && state.backend.session === state.session) close(state.subscriptionId);
         }
-        clear() { this.releaseStream(); this.snapshot = this.requestedWindow = null; }
+        clear() { this.releaseStream(); this.resetLive(); this.snapshot = this.requestedWindow = null; }
+        cancelRequests(state) { state.liveRequest?.abort.abort(); state.historyRequest?.abort.abort(); }
+        resetLive() { this.following = this.rebaseLive = false; }
         resumeFullWindow() { this.snapshot = null; }
         displaySnapshot() { return this.snapshot; }
 
-        useStream(frames, range, grid, channel, settings, backend) {
+        useStream(frames, range, grid, channel, settings, overlapPercent, stepEnabled, backend) {
             const session = backend?.session;
             const source = range.events ?? frames;
             let streams = sources.get(source);
             if (!streams) sources.set(source, streams = new Map());
-            const key = [frames.generation, frames.revision, channel, range.rate, grid.windowPoints, grid.hop,
+            const key = [frames.generation, frames.revision, channel, range.native?.sectionStart, range.rate,
+                grid.windowPoints, overlapPercent, stepEnabled,
                 settings.stftWindow, settings.stftRemoveDc, session ?? 'web'].join('/');
             if (this.stream?.owner === streams && this.stream.key === key && this.stream.backend === backend) return this.stream;
             this.clear();
@@ -121,8 +128,8 @@
                 stream = { ...grid, key, owner: streams, backend, session, channel, capacity, version: 0,
                     socket: backend?.socket, backendState: backend?.state,
                     sourceKey: 'frontend-stft-' + ++sourceSequence,
-                    columns: new Map(), latest: -Infinity, views: new Set(), parameters: { windowPoints: grid.windowPoints,
-                        overlapPercent: settings.stftOverlap, windowType: settings.stftWindow, removeDc: settings.stftRemoveDc } };
+                    columns: new Map(), views: new Set(), parameters: { windowPoints: grid.windowPoints,
+                        overlapPercent, windowType: settings.stftWindow, removeDc: settings.stftRemoveDc } };
                 streams.set(key, stream);
             }
             stream.views.add(this); this.stream = stream;
@@ -136,26 +143,49 @@
             if (!end || channel == null || channel >= frames.channelCount || frames.isSignal?.(channel) === false) {
                 this.clear(); return;
             }
-            const range = clockRange(frames, channel, clock, end, presentationPoints, zoom);
+            const follow = live && !paused && (!zoom || finite(followFrom));
+            const range = clockRange(frames, channel, clock, end, presentationPoints, follow ? null : zoom);
             if (!range) { this.message = '等待来源采样率'; return; }
             const { rate, from, until, timeAt, indexAt, retained, liveTime, viewEnd } = range;
             const displayPoints = presentationSeconds > 0 ? Math.max(2, Math.round(presentationSeconds * rate)) : presentationPoints;
             const backend = this.pool?.backend?.session ? this.pool.backend : null;
-            const grid = resolveStftGrid(rate, displayPoints, settings.stftWindowPoints, settings.stftOverlap);
-            const state = this.useStream(frames, range, grid, channel, settings, backend);
+            const overlap = effectiveStftOverlap(settings);
+            const stepEnabled = settings.stftStepEnabled ?? overlap > 0;
+            const grid = resolveStftGrid(rate, displayPoints, settings.stftWindowPoints, overlap);
+            const state = this.useStream(frames, range, grid, channel, settings, overlap, stepEnabled, backend);
+            if (follow && !this.following) this.rebaseLive = true;
+            if (!follow) this.rebaseLive = false;
+            this.following = follow;
             if (backend && (state.socket !== backend.socket || state.backendState !== backend.state)) {
                 // Rebinding can keep the session and its columns. A failed request only belongs to the old connection.
                 state.socket = backend.socket;
                 state.backendState = backend.state;
-                state.request?.abort.abort();
-                state.failed = null;
+                this.cancelRequests(state);
+                state.liveEnd = null;
+                state.liveFailed = state.historyFailed = null;
                 state.error = '';
             }
             const { windowPoints, hop, fftSize, capacity } = state, half = (windowPoints - 1) / 2;
-            const first = Math.ceil(from / hop) * hop, last = Math.floor((until - windowPoints) / hop) * hop;
-            const follow = live && !paused && (!zoom || finite(followFrom));
+            const latestFirst = follow && viewEnd - windowPoints >= from ? viewEnd - windowPoints : null;
+            if (state.retainedFirst !== range.retainedFirst) {
+                state.retainedFirst = range.retainedFirst;
+                for (const sample of state.columns.keys()) if (sample < state.retainedFirst) state.columns.delete(sample);
+            }
+            if (follow && state.liveColumn?.first + half + hop / 2 <= from) state.liveColumn = null;
+            if (latestFirst === state.liveColumn?.first) this.rebaseLive = false;
+            const wantLive = latestFirst != null && latestFirst !== state.liveColumn?.first &&
+                (this.rebaseLive || state.liveEnd == null || viewEnd - state.liveEnd >= (stepEnabled ? hop : 1));
+            if (wantLive && !state.liveRequest && state.columns.has(latestFirst)) {
+                state.liveEnd = viewEnd;
+                state.liveColumn = state.columns.get(latestFirst);
+                state.version = ++revision;
+                this.rebaseLive = false;
+            }
+            const latest = follow ? state.liveColumn : null;
+            const first = Math.ceil(from / hop) * hop;
+            const last = Math.floor(Math.min(until - windowPoints, latest?.first ?? Infinity) / hop) * hop;
             const columnRight = sample => timeAt(sample + half + hop / 2);
-            const readyEdge = follow && state.latest >= first && state.latest <= last ? columnRight(state.latest) : null;
+            const readyEdge = latest ? columnRight(latest.first) : null;
             const axisTime = readyEdge ?? liveTime;
             const axisRetained = readyEdge == null ? retained : [retained[0], readyEdge];
             const presentationAt = right => [Math.max(timeAt(from), right - (displayPoints - 1) / rate), right];
@@ -167,72 +197,83 @@
                     Math.ceil((indexAt(left) - half - hop / 2) / hop - 1e-7) * hop);
                 return [start, end];
             };
-            const [displayFirst, displayEnd] = columnRange(selection ?? presentation);
-            // Keep asking for complete input windows at the capture head while painting at the completed head.
-            const [wantedFirst, wantedEnd] = follow && last >= first
-                ? columnRange(presentationAt(columnRight(last))) : [displayFirst, displayEnd];
+            const visible = selection ?? presentation;
+            const [displayFirst, displayEnd] = columnRange(visible);
+            const showLatest = latest && columnRight(latest.first) >= visible[0] &&
+                timeAt(latest.first + half - hop / 2) <= visible[1];
             const log = settings.stftFrequencyScale !== 'linear';
             const frequencyRange = [log ? rate / Math.max(4, fftSize) : 0, rate / 2];
             this.requestedWindow = { rate, t0: presentation[0], lastTime: presentation[1], retained: axisRetained, liveTime: axisTime,
                 presentation, selection, presentationSelection: selection, zoom, followFrom, frequencyRange };
-            const shownEnd = selection ? Math.min(until, Math.floor(indexAt(selection[1]) + 1e-7) + 1) : viewEnd;
-            this.present(state, settings, log, range, displayFirst, displayEnd, shownEnd, follow && !zoom);
-            if (state.request || backend && backend.state !== 'bound') return;
+            const shownEnd = selection ? Math.min(until, Math.floor(indexAt(selection[1]) + 1e-7) + 1) :
+                latest ? latest.first + windowPoints : viewEnd;
+            this.present(state, settings, log, range, displayFirst, displayEnd, shownEnd, showLatest ? latest : null);
+            if (backend && backend.state !== 'bound') return;
             if (backend && !backend.supportsAnalysis?.({ kind: 'spectrogram-open' })) {
                 this.message = '请重启支持 STFT 的 本地后端'; return;
             }
-            const liveFirst = Math.max(first, last + hop - Math.min(capacity, Math.ceil(displayPoints / hop)) * hop);
-            const search = (begin, stop) => {
-                for (let sample = begin; sample < stop; sample += hop) if (!state.columns.has(sample)) return sample;
-                return stop;
-            };
-            let begin = search(wantedFirst, wantedEnd), stop = wantedEnd;
-            if (begin >= stop && follow && selection) {
-                stop = displayEnd; begin = search(displayFirst, stop);
+            const history = state.historyRequest;
+            const pendingOnGrid = history && latestFirst % hop === 0 && latestFirst >= history.first && latestFirst < history.end;
+            if (wantLive && latestFirst !== latest?.first && !state.liveRequest && !pendingOnGrid && state.liveFailed !== viewEnd &&
+                (!backend || state.subscriptionId || !history)) {
+                state.liveEnd = viewEnd;
+                for (const view of state.views) if (view.following) view.rebaseLive = false;
+                this.runRequest(state, frames, range, clock, { first: latestFirst, inputEnd: viewEnd, live: true, ticket: viewEnd });
             }
-            // A historical view can remain on screen while acquisition continues.
-            if (begin >= stop && !paused && wantedEnd < last + hop && liveFirst >= wantedEnd) {
-                stop = last + hop; begin = search(liveFirst, stop);
-            }
-            if (begin >= stop) return;
+            // Use the completed live edge to backfill history without blocking a newer live request.
+            if (history || follow && !latest || backend && !state.subscriptionId && state.liveRequest) return;
+            const present = first => state.columns.has(first) || state.liveRequest?.first === first;
+            let begin = displayFirst;
+            while (begin < displayEnd && present(begin)) begin += hop;
+            if (begin >= displayEnd) return;
             const columnCost = (fftSize / 2 + 1) * 8;
             const count = Math.min(64, Math.max(1, Math.floor(512 * 1024 / columnCost)));
-            stop = Math.min(stop, begin + count * hop);
+            let stop = Math.min(displayEnd, begin + count * hop);
             for (let sample = begin + hop; sample < stop; sample += hop)
-                if (state.columns.has(sample)) { stop = sample; break; }
-            const inputEnd = stop - hop + windowPoints;
+                if (present(sample)) { stop = sample; break; }
             const ticket = [begin, stop, until].join('/');
-            if (state.failed === ticket) return;
-            const request = state.request = { abort: new AbortController() };
+            if (state.historyFailed !== ticket) this.runRequest(state, frames, range, clock,
+                { first: begin, end: stop, inputEnd: stop - hop + windowPoints, live: false, ticket });
+        }
+
+        runRequest(state, frames, range, clock, { first: begin, end, inputEnd, live, ticket }) {
+            const { backend, capacity, channel, hop } = state;
+            const { rate } = range;
+            const field = live ? 'liveRequest' : 'historyRequest';
+            const failed = live ? 'liveFailed' : 'historyFailed';
+            const request = state[field] = { first: begin, end, abort: new AbortController() };
+            const bounds = live ? { latestFirst: begin } : { requestFirst: begin, requestEnd: end };
+            const base = { first: begin, ...bounds, ...state.parameters };
             const options = { signal: request.abort.signal };
-            const base = { first: begin, requestFirst: begin, requestEnd: stop, ...state.parameters };
+            const generation = frames.generation, frameRevision = frames.revision;
+            const socket = backend?.socket;
+            const current = () => !request.abort.signal.aborted && generation === frames.generation &&
+                frameRevision === frames.revision && (!backend || backend.session === state.session && backend.socket === socket);
             const execute = async () => {
                 if (!backend) {
                     const task = { kind: 'spectrogram', ...base, ...readSamples(frames, channel, range, clock, begin, inputEnd) };
                     if (this.pool) return this.pool.runTask(task, options);
                     const processor = createStftProcessor(task); processor.step(Infinity); return processor.result();
                 }
+                const capture = !range.native && captureReference(frames, channel, begin, inputEnd, begin, inputEnd);
+                const workspace = !capture && workspaceReference(frames, !!range.native, channel, begin, inputEnd, begin, inputEnd);
+                const input = capture ? { ...capture, cuts: sectionCuts(frames, range, clock, begin, inputEnd) } : workspace ?
+                    { workspaceRead: workspace } : readSamples(frames, channel, range, clock, begin, inputEnd);
                 if (!state.subscriptionId) {
                     const { subscriptionId } = await backend.runAnalysis({ kind: 'spectrogram-open', ...state.parameters,
                         sampleRate: rate, sourceKey: state.sourceKey, retainColumns: capacity }, options);
-                    if (request.abort.signal.aborted || !state.views.size) {
+                    if (!current() || !state.views.size) {
                         if (backend.session === state.session) await backend.runAnalysis({ kind: 'spectrogram-close', subscriptionId });
                         return { columns: [] };
                     }
                     state.subscriptionId = subscriptionId;
                 }
-                const capture = !range.native && captureReference(frames, channel, begin, inputEnd, begin, inputEnd);
-                const workspace = !capture && workspaceReference(frames, !!range.native, channel, begin, inputEnd, begin, inputEnd);
-                const input = capture ? { ...capture, cuts: sectionCuts(frames, range, clock, begin, inputEnd) } : workspace ?
-                    { workspaceRead: workspace } : readSamples(frames, channel, range, clock, begin, inputEnd);
                 const read = samples => backend.runAnalysis({ kind: 'spectrogram-read',
                     subscriptionId: state.subscriptionId, ...base, ...samples }, options);
                 if (!capture && !workspace) return read(input);
-                const generation = frames.generation;
                 try { return await read(input); }
                 catch (error) {
-                    if (error.code !== 'spectrogram-input-stale' || request.abort.signal.aborted || generation !== frames.generation)
-                        throw error;
+                    if (error.code !== 'spectrogram-input-stale' || !current()) throw error;
                     const ordinal = frames.frameOrdinalAt?.(0) ?? frames.head ?? 0;
                     const first = range.native
                         ? range.events.at(0)?.sampleOrdinal - Number(Boolean(range.events.at(0)?.origin)) : ordinal;
@@ -241,58 +282,63 @@
                 }
             };
             execute().then(result => {
-                if (request.abort.signal.aborted) return;
-                const columns = result.columns ?? [];
+                if (!current()) return;
+                const columns = live ? (result.columns ?? []).filter(column => column.first === begin) : result.columns ?? [];
                 for (const column of columns) {
-                    state.columns.set(column.first, column);
-                    state.latest = Math.max(state.latest, column.first);
+                    if (live) state.liveColumn = column;
+                    if (column.first >= state.retainedFirst && column.first % hop === 0) state.columns.set(column.first, column);
                 }
-                for (const sample of state.columns.keys()) if (sample < from) state.columns.delete(sample);
                 while (state.columns.size > capacity) state.columns.delete(state.columns.keys().next().value);
-                if (!state.columns.has(state.latest)) {
-                    state.latest = -Infinity;
-                    for (const sample of state.columns.keys()) state.latest = Math.max(state.latest, sample);
-                }
                 state.version = ++revision;
                 state.error = '';
-                state.failed = columns.length ? null : ticket;
+                state[failed] = columns.length ? null : ticket;
             }, error => {
-                if (request.abort.signal.aborted) return;
-                if (error?.code === 'spectrogram-subscription-stale' && state.failed !== ticket) state.subscriptionId = null;
-                else { state.failed = ticket; state.error = error.message; }
+                if (!current()) return;
+                if (error?.code === 'spectrogram-subscription-stale' && state[failed] !== ticket) {
+                    state.subscriptionId = null;
+                    if (live) state.liveEnd = null;
+                } else { state[failed] = ticket; state.error = error.message; }
             }).finally(() => {
-                state.request = null;
+                state[field] = null;
                 for (const view of state.views) view.redraw();
             });
         }
 
-        present(state, settings, log, range, first, end, viewEnd, followLatest) {
+        present(state, settings, log, range, first, end, viewEnd, latest) {
             const { columns, hop, fftSize, windowPoints } = state;
             const phaseView = settings.viewMode === 'phase' || settings.viewMode === 'phaseSpectrogram';
             const reference = settings.stftPhaseReference ?? 'center';
             const { timeAt, rate, native } = range;
-            let { presentation } = this.requestedWindow;
-            const { retained, liveTime, selection, zoom, followFrom, frequencyRange } = this.requestedWindow;
+            const { retained, liveTime, presentation, selection, zoom, followFrom, frequencyRange } = this.requestedWindow;
             let start = first, last = end - hop;
-            while (start <= last && !columns.has(start)) start += hop;
-            while (last >= start && !columns.has(last)) last -= hop;
-            if (last < start) { this.snapshot = null; return; }
+            if (!latest) {
+                while (start <= last && !columns.has(start)) start += hop;
+                while (last >= start && !columns.has(last)) last -= hop;
+            }
+            const historyCount = Math.max(0, (last - start) / hop + 1);
+            const tail = latest?.first ?? last;
+            const appended = Boolean(latest && (!historyCount || tail !== last));
+            const size = historyCount + Number(appended);
+            if (!size) { this.snapshot = null; return; }
+            if (!historyCount) start = tail;
             const center = (windowPoints - 1) / 2, t0 = timeAt(start + center - hop / 2);
-            const endTime = timeAt(last + center + hop / 2);
-            if (followLatest) presentation = [Math.max(t0, presentation[0]), endTime];
-            const key = [state.version, start, last, phaseView, log, phaseView && reference, range.anchor, selection ?? presentation].join('|');
+            const span = tail - start + hop;
+            const endTime = timeAt(tail + center + hop / 2);
+            const key = [state.version, start, tail, phaseView, log, phaseView && reference, range.anchor, selection ?? presentation].join('|');
             if (this.snapshot?.key === key) {
                 Object.assign(this.snapshot, { retained, liveTime, zoom, followFrom, presentation });
                 return;
             }
-            const size = (last - start) / hop + 1, binStart = Number(log), rows = fftSize / 2 + 1 - binStart;
+            const binStart = Number(log), rows = fftSize / 2 + 1 - binStart;
+            const positions = appended && historyCount ? Float64Array.from({ length: size }, (_, i) =>
+                (i === historyCount ? tail - start : i * hop) + hop / 2) : undefined;
             const frequencies = Float64Array.from({ length: rows }, (_, i) => (i + binStart) * rate / fftSize);
             const magnitude = new Float32Array(size * rows).fill(NaN);
             const phase = phaseView ? new Float32Array(magnitude.length).fill(NaN) : null;
             const samples = [];
             let minMagnitude = Infinity, peak = -Infinity, hasSamples = false;
             for (let col = 0; col < size; col++) {
-                const ordinal = start + col * hop, data = columns.get(ordinal);
+                const data = latest && col === size - 1 ? latest : columns.get(start + col * hop);
                 samples.push(data);
                 if (!data) continue;
                 const display = displayColumn(data, binStart, phaseView ? reference : '', fftSize, windowPoints);
@@ -306,12 +352,12 @@
             }
             const result = { engine: 'stft', stft: true, hasSamples, magnitude, phase, frequencies, binStart, peak, minMagnitude, columns: size,
                 highBandStart: Infinity, frequencyScale: log ? 'log' : 'linear', reference: new Uint8Array(0),
-                first: hop / 2, hop, fftSize, fullRows: rows, fullColumns: size,
-                runs: [{ start: 0, end: size * hop + .5, from: 0, until: size }] };
+                first: hop / 2, hop, positions, fftSize, fullRows: rows, fullColumns: size,
+                runs: [{ start: 0, end: span + .5, from: 0, until: size }] };
             this.snapshot = { key, result, samples, t0, lastTime: endTime, coverage: [t0, endTime], rate,
                 retained, liveTime, presentation, selection, presentationSelection: selection, zoom, followFrom,
                 resolutionKey: state.key, frequencyRange,
-                lastColumnEnd: last + windowPoints, lastColumnCenter: last + center,
+                lastColumnEnd: tail + windowPoints, lastColumnCenter: tail + center,
                 viewNativeTime: native?.timestampAt(viewEnd - 1), viewOrdinal: viewEnd - 1 };
         }
     }
@@ -328,7 +374,8 @@
             if (frequencies[row] < low || frequencies[row] > high) continue;
             let lines = '';
             for (let col = 0; col < columns; col++) {
-                const time = t0 + (result.first + col * result.hop) / rate;
+                const position = result.positions?.[col] ?? result.first + col * result.hop;
+                const time = t0 + position / rate;
                 if (time < left || time > right) continue;
                 const value = samples[col]?.magnitude[row + binStart], index = row * columns + col;
                 const phi = phase ? result.phase[index] * (degrees ? 180 / Math.PI : 1) : NaN;

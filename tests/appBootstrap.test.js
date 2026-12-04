@@ -18,7 +18,8 @@ test('panel dimensions and explicit collapse preferences survive save reload and
     f.click('workspace-toggle-left');
     f.get('global-send').clientHeight = 200;
     f.get('send-resizer').dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
-    const expected = { leftWidth: 355, rightWidth: 410, leftOpen: false, rightOpen: true, sendHeight: 220, leftSplitRatio: .5 };
+    const expected = { leftWidth: 355, rightWidth: 410, leftOpen: false, rightOpen: true, searchOpen: true, sendOpen: true,
+        sendHeight: 220, leftSplitRatio: .5 };
     assert.deepEqual(JSON.parse(JSON.stringify(f.app.getConfig().uiLayout)), expected);
     await f.tick(200);
     assert.deepEqual(JSON.parse(f.storage.get('serialplot_v3_config')).uiLayout, expected);
@@ -38,6 +39,96 @@ test('panel dimensions and explicit collapse preferences survive save reload and
     const before = JSON.stringify(f.app.getConfig());
     assert.throws(() => f.app.applyConfig({ ...f.app.getConfig(), uiLayout: { leftWidth: -1 } }), /界面布局/);
     assert.equal(JSON.stringify(f.app.getConfig()), before);
+});
+
+test('workspace toolbar panels toggle independently and restore saved visibility', async t => {
+    const f = boot(t);
+    const search = f.get('navigation-panel'), sender = f.get('global-send');
+    const searchToggle = f.get('workspace-toggle-search'), sendToggle = f.get('workspace-toggle-send');
+    const upper = f.get('workspace-send-resizer'), lower = f.get('send-resizer');
+    assert.deepEqual(searchToggle?.parentElement.children.map(node => node.textContent.trim()),
+        ['通用设置', '控件设置', '搜索框', '发送界面']);
+    assert.equal(searchToggle.getAttribute('aria-controls'), search.id);
+    assert.equal(sendToggle.getAttribute('aria-controls'), sender.id);
+    assert.equal(searchToggle.getAttribute('aria-pressed'), 'true');
+    assert.equal(sendToggle.getAttribute('aria-pressed'), 'true');
+    assert.equal(upper.hidden, false);
+    assert.equal(lower.hidden, false);
+
+    f.click('workspace-toggle-search');
+    assert.equal(search.hidden, true);
+    assert.equal(searchToggle.getAttribute('aria-pressed'), 'false');
+    assert.equal(sender.hidden, false);
+    assert.equal(upper.hidden, true);
+    assert.equal(lower.hidden, false);
+
+    f.click('workspace-toggle-send');
+    assert.equal(sender.hidden, true);
+    assert.equal(sendToggle.getAttribute('aria-pressed'), 'false');
+    assert.equal(lower.hidden, true);
+    await f.tick(200);
+    const saved = JSON.parse(f.storage.get('serialplot_v3_config'));
+    assert.equal(saved.uiLayout.searchOpen, false);
+    assert.equal(saved.uiLayout.sendOpen, false);
+
+    const restored = boot(t, saved);
+    assert.equal(restored.get('navigation-panel').hidden, true);
+    assert.equal(restored.get('global-send').hidden, true);
+    restored.click('workspace-toggle-search');
+    assert.equal(restored.get('navigation-panel').hidden, false);
+    assert.equal(restored.get('global-send').hidden, true);
+    assert.equal(restored.get('workspace-send-resizer').hidden, true);
+    assert.equal(restored.get('send-resizer').hidden, true);
+    restored.click('workspace-toggle-send');
+    assert.equal(restored.get('workspace-send-resizer').hidden, false);
+    assert.equal(restored.get('send-resizer').hidden, false);
+});
+
+test('workspace separator and sender separator adjust one height without resizing search', t => {
+    const f = boot(t);
+    const search = f.get('navigation-panel'), sender = f.get('global-send');
+    const upper = f.get('workspace-send-resizer'), lower = f.get('send-resizer');
+    f.get('main-display').clientHeight = 620;
+    f.get('workspace-toolbar').offsetHeight = 28;
+    search.clientHeight = 70;
+    sender.getBoundingClientRect = () => ({ height: parseFloat(sender.style.height) });
+    assert.ok(upper, 'the workspace needs a separator above search');
+    upper.clientHeight = 7;
+    const press = (handle, key) => handle.dispatchEvent({ type: 'keydown', key });
+    const move = clientY => f.document.dispatchEvent({ type: 'pointermove', pointerId: 9, clientY });
+
+    f.window.dispatchEvent({ type: 'resize' });
+    upper.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 9, clientY: 400 });
+    move(320);
+    assert.equal(sender.style.height, '280px');
+    assert.equal(f.app.getConfig().uiLayout.sendHeight, 200);
+    move(-1000);
+    assert.equal(sender.style.height, '373px', 'reserve space for the workspace, search, and upper handle');
+    f.document.dispatchEvent({ type: 'pointerup', pointerId: 9 });
+    assert.equal(f.app.getConfig().uiLayout.sendHeight, 373);
+    assert.equal(search.style.height, undefined);
+
+    press(lower, 'ArrowDown');
+    assert.equal(sender.style.height, '353px');
+    press(upper, 'Home');
+    assert.equal(sender.style.height, '160px');
+    press(lower, 'ArrowUp');
+    assert.equal(f.app.getConfig().uiLayout.sendHeight, 180);
+
+    upper.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 9, clientY: 400 });
+    move(300);
+    f.click('workspace-toggle-search');
+    move(200);
+    f.document.dispatchEvent({ type: 'pointerup', pointerId: 9 });
+    press(upper, 'ArrowUp');
+    assert.equal(sender.style.height, '180px', 'hiding search cancels a drag and disables the upper handle');
+    press(lower, 'ArrowUp');
+    assert.equal(f.app.getConfig().uiLayout.sendHeight, 200);
+    f.click('workspace-toggle-send');
+    press(lower, 'ArrowUp');
+    assert.equal(f.app.getConfig().uiLayout.sendHeight, 200, 'hiding the sender disables keyboard resize');
+    f.click('workspace-toggle-send');
+    assert.equal(sender.style.height, '200px');
 });
 
 test('sender pointer resize saves only the completed drag and cancellation preserves the saved height', async t => {
@@ -60,7 +151,8 @@ test('sender pointer resize saves only the completed drag and cancellation prese
 
 test('temporary compact layout and sender clamping preserve imported layout preferences', t => {
     const f = boot(t);
-    const preferred = { leftWidth: 350, rightWidth: 400, leftOpen: true, rightOpen: false, sendHeight: 350, leftSplitRatio: .5 };
+    const preferred = { leftWidth: 350, rightWidth: 400, leftOpen: true, rightOpen: false, searchOpen: true, sendOpen: true,
+        sendHeight: 350, leftSplitRatio: .5 };
     f.window.innerWidth = 900;
     f.get('main-display').clientHeight = 380;
     f.get('navigation-panel').clientHeight = 70;
@@ -159,7 +251,11 @@ const config = widgets => ({ version: 2, global: { ...GLOBAL_DEFAULTS, dataType:
     widgets, workspace: { step: 10, rects: {} }, nextNumber: 10 });
 const wave = id => ({ id, type: 'wave', title: id, settings: {} });
 const bytes = (id, settings = {}) => ({ id, type: 'byte', title: id, settings: { captureMode: 'hex', ...settings } });
-function boot(t, state) { const f = bootApplication(state); t.after(() => f.app?.dispose()); return f; }
+function boot(t, state) {
+    const f = bootApplication(state);
+    f.get('workspace-send-resizer').clientHeight = 7;
+    t.after(() => f.app?.dispose()); return f;
+}
 
 test('one-click commands persist nested editing and tab state while ordinary sending remains independent', async t => {
     const f = boot(t), view = f.app.commandView;
@@ -754,7 +850,7 @@ test('long searches show progress at the top while completed results stay with t
     assert.equal(panel.hidden, true);
 });
 
-test('the top progress reports byte replay and timing changes and clears cancelled replay', async t => {
+test('the top progress reports byte replay and opted-in sync history rebuilds, then clears cancelled replay', async t => {
     const f = boot(t, config([wave('w1'), bytes('b1')]));
     f.app.service.receive(new Uint8Array(1024).fill(65));
     await f.tick();
@@ -768,9 +864,14 @@ test('the top progress reports byte replay and timing changes and clears cancell
     assert.equal(panel.hidden, true);
 
     f.click('workspace-channel-auto-map');
+    f.app.service.receive(new Uint8Array(1024).fill(66));
     await f.tick();
     f.change('sidebar-timebase-mode', 'fixed');
     f.get('sidebar-time-alignment-group').dispatchEvent({ type: 'pointerleave' });
+    assert.equal(panel.hidden, true);
+    f.change('workspace-rebuild-sync-history', true);
+    f.change('workspace-hold-ms', '100');
+    f.get('workspace-grid-settings').dispatchEvent({ type: 'pointerleave' });
     assert.equal(panel.hidden, false);
     assert.match(panel.textContent, /重新对齐保留历史/);
     assert.doesNotMatch(f.get('sidebar-timebase-state').textContent, /重新对齐保留历史/);
@@ -896,6 +997,12 @@ test('widget file encoding and metadata survive a configuration reload independe
 
 test('primary network mode is configured in the dialog and connects with the requested ports', async t => {
     const f = boot(t, config([]));
+    let received;
+    f.app.python.request = async ({ cmd, settings }) => {
+        if (cmd === 'open') { received = settings; return { header: { stream: 'udp-test' } }; }
+        return { header: {} };
+    };
+    f.app.python.setState('bound');
     assert.ok(f.get('conn-type').closest('#serial-config-dialog'));
     f.click('serial-manager-open'); f.selectConnection('primary');
     f.change('conn-type', 'udp');
@@ -903,8 +1010,6 @@ test('primary network mode is configured in the dialog and connects with the req
     assert.equal(f.get('wrap-local-port').hidden, false);
     f.change('net-port', '9001'); f.change('net-local', '9002');
     f.click('engine-apply');
-    let received;
-    f.app.netAdapter.connect = async value => { received = value; f.app.netAdapter.onConnectStatusChange(true); };
     f.click('serial-manager-close'); f.click('btn-connect'); await f.tick();
     assert.equal(received.mode, 'udp'); assert.equal(received.port, 9001); assert.equal(received.localPort, 9002);
     f.click('serial-manager-open'); f.selectConnection('primary');
@@ -1063,6 +1168,7 @@ test('the shared global sender resizes upward while reserving workspace space an
     assert.ok(handle, 'the global sender needs its own separator');
     f.get('main-display').clientHeight = 620;
     f.get('navigation-panel').clientHeight = 70;
+    f.get('workspace-send-resizer').clientHeight = 7;
     sender.clientHeight = 200;
     f.get('monitor-workspace').clientHeight = 400;
     f.get('workspace-toolbar').offsetHeight = 28;
@@ -1070,7 +1176,7 @@ test('the shared global sender resizes upward while reserving workspace space an
     f.document.dispatchEvent({ type: 'pointermove', pointerId: 9, clientY: 500 });
     assert.equal(sender.style.height, '300px');
     f.document.dispatchEvent({ type: 'pointermove', pointerId: 9, clientY: -1000 });
-    assert.equal(sender.style.height, '380px', 'reserve space for the workspace toolbar and visible help');
+    assert.equal(sender.style.height, '373px', 'reserve space for the workspace toolbar, visible help, and upper handle');
     f.document.dispatchEvent({ type: 'pointermove', pointerId: 9, clientY: 1000 });
     assert.equal(sender.style.height, '160px', 'retain room for the four-line input and panel controls');
     f.document.dispatchEvent({ type: 'pointermove', pointerId: 9, clientY: 400 });

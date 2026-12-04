@@ -71,7 +71,7 @@
                                 <label for="sidebar-timebase-rate">该来源的帧率（帧/秒）</label>
                                 <input id="sidebar-timebase-rate" type="number" min="0.001" max="1000000" step="any" />
                             </div>
-                            <p id="sidebar-alignment-hint" class="hint-text">以主连接为基准。正值后移，负值前移。移出本栏或按 Enter 即可应用。帧解析中的「重建历史数据」决定是否按新时基重新对齐已保留的波形。</p>
+                            <p id="sidebar-alignment-hint" class="hint-text">以主连接为基准。正值后移，负值前移。移出本栏或按 Enter 即可应用。新时间基准从后续样点生效。</p>
                             <p id="sidebar-alignment-status" class="hint-text" role="status" hidden></p>
                         </section>
                         <section class="control-group" id="sidebar-sampling-group" aria-labelledby="sidebar-sampling-title">
@@ -193,7 +193,7 @@
                 <div class="tab-content" id="tab-channel-configuration" hidden>
                     <div class="control-group">
                         <div class="section-title">全局通道映射</div>
-                        <p class="hint-text">点击「自动映射」后，按通讯来源顺序从 CH00001 连续编号，再排列运算通道。</p>
+                        <p class="hint-text">点击「自动映射」后，按通讯来源顺序从 CH00001 连续编号，再排列运算通道，并执行「清空缓冲」。</p>
                         <div id="workspace-channel-ranges" class="hint-text"></div>
                         <button id="workspace-channel-auto-map" class="btn btn-primary" type="button">自动映射</button>
                         <p id="workspace-channel-status" class="hint-text" role="status" hidden></p>
@@ -214,7 +214,8 @@
                             <input id="workspace-wait-ms" type="number" min="0" max="60000" value="20" step="1" aria-describedby="workspace-wait-hint" />
                             <span id="workspace-wait-hint" class="hint-text">实时计算等待后续样点的时长。到期时，高阶插值可降阶。线性及高阶插值都需要前、后两个有效样点。设为 0 表示不额外等待。</span>
                         </div>
-                        <p class="hint-text">离开编辑区或按 Enter 应用。</p>
+                        <label class="chk-label"><input id="workspace-rebuild-sync-history" type="checkbox" />同步表参数变更时重建历史数据</label>
+                        <p class="hint-text">默认保留已生成的同步数据，新参数从后续采样生效。离开编辑区或按 Enter 应用。</p>
                         <p id="workspace-grid-state" class="hint-text" role="status" hidden></p>
                     </section>
                     <div id="workspace-channel-panel" hidden></div>
@@ -237,8 +238,9 @@
                 <div class="workspace-toolbar" id="workspace-toolbar">
                     <div class="workspace-toolbar-group workspace-panel-controls">
                         <button id="workspace-toggle-left" type="button" aria-controls="sidebar" aria-expanded="true">通用设置</button>
-                        <span class="workspace-label">工作区</span>
                         <button id="workspace-toggle-right" type="button" aria-controls="channel-sidebar" aria-expanded="true">控件设置</button>
+                        <button id="workspace-toggle-search" type="button" aria-controls="navigation-panel" aria-pressed="true">搜索框</button>
+                        <button id="workspace-toggle-send" type="button" aria-controls="global-send" aria-pressed="true">发送界面</button>
                     </div>
                     <div class="workspace-toolbar-group" aria-label="工作区缩放">
                         <label class="workspace-zoom-input">缩放 <input id="workspace-zoom-percent" type="number" min="25" max="500" step="1" value="100" aria-label="工作区缩放百分比" />%</label>
@@ -270,6 +272,7 @@
                     </div>
                 </div>
             </section>
+            <div class="send-resizer" id="workspace-send-resizer" role="separator" aria-orientation="horizontal" aria-label="调整绘图区和发送区域高度" aria-controls="global-send" tabindex="0"></div>
             <!-- 独立的时间定位与搜索面板，保持在工作区外 -->
             <section class="navigation-panel box-border" id="navigation-panel" aria-label="时间定位和搜索">
                 <div class="monitor-tool-row" id="nav-time-tools">
@@ -863,13 +866,12 @@
                                 <div class="connection-config-fields">
                                     <div class="input-group">
                                         <label for="conn-type">模式</label>
-                                        <select id="conn-type" aria-describedby="serial-config-status serial-mode-help">
-                                            <option value="serial">Web-原生串口</option>
-                                            <option value="bridge-serial">Bridge-原生串口</option>
-                                            <option value="tcp-client">Bridge-TCP 客户端</option>
-                                            <option value="tcp-server">Bridge-TCP 服务端</option>
-                                            <option value="udp">Bridge-UDP</option>
-                                            <option value="microphone">设备麦克风</option>
+                                        <select id="conn-type" aria-describedby="python-backend-status">
+                                            <option value="serial">原生串口</option>
+                                            <option value="tcp-client">TCP 客户端</option>
+                                            <option value="tcp-server">TCP 服务端</option>
+                                            <option value="udp">UDP</option>
+                                            <option value="microphone">音频通道</option>
                                         </select>
                                     </div>
                                     <div id="serial-config-name-wrap" class="input-group">
@@ -877,7 +879,6 @@
                                         <input id="serial-config-name" type="text" maxlength="80" />
                                     </div>
                                 </div>
-                                <p id="serial-config-status" class="hint-text" role="status">正在检测 Bridge…</p>
                                 <p id="python-backend-status" class="hint-text" role="status" hidden></p>
                                 <p id="serial-config-locked" class="hint-text" hidden>断开该来源后可修改模式和连接参数。</p>
                                 <div id="microphone-parameters" class="sidebar-stack" hidden>
@@ -886,7 +887,7 @@
                                         <select id="audio-kind"><option value="input">麦克风输入</option><option value="output">设备输出</option></select>
                                     </div>
                                     <div class="input-group">
-                                        <label for="microphone-device" id="audio-device-label">麦克风设备</label>
+                                        <label for="microphone-device" id="audio-device-label">音频设备</label>
                                         <select id="microphone-device"><option value="">系统默认麦克风</option></select>
                                     </div>
                                     <button id="microphone-devices-refresh" class="btn btn-secondary" type="button">授权并刷新设备</button>
@@ -932,12 +933,6 @@
                                     </div>
                                 </div>
                                 <p id="serial-config-error" class="serial-config-error" role="alert" hidden></p>
-                                <div id="serial-mode-help" class="serial-mode-help">
-                                    <p class="hint-text">选择模式后立即生效。修改其他连接参数后，点击「应用设置」。</p>
-                                    <p class="hint-text"><strong>Web-原生串口</strong>　由浏览器直接收发，无需启动 Bridge。网页休眠时，读取、发送和绘图可能暂停。</p>
-                                    <p class="hint-text"><strong>Bridge</strong>　由本机进程收发。只要电脑和 Bridge 仍在运行，网页休眠时 Bridge 可继续接收串口数据，并完成已交给它的发送。网页唤醒后继续绘图，重连可补取仍保留的串口历史。网页发起的定时发送可能延迟。</p>
-                                    <p class="hint-text"><strong>启动 Bridge</strong>　Windows 双击 <code>start-bridge.bat</code>，Linux 运行 <code>sh ./start-bridge.sh</code>。启动成功后会自动打开本页面。授权时使用终端显示的访问码。</p>
-                                </div>
                                 <div id="serial-config-controls"></div>
                             </div>
                             <div class="sidebar-stack source-timing-settings" id="serial-config-alignment">
@@ -959,7 +954,7 @@
                                         <label for="channel-timebase-rate">该来源的帧率（帧/秒）</label>
                                         <input id="channel-timebase-rate" type="number" min="0.001" max="1000000" step="any" />
                                     </div>
-                                    <p id="channel-alignment-hint" class="hint-text">以主连接为基准。正值后移，负值前移。点击「应用设置」生效。帧解析中的「重建历史数据」决定是否按新时基重新对齐已保留的波形。</p>
+                                    <p id="channel-alignment-hint" class="hint-text">以主连接为基准。正值后移，负值前移。点击「应用设置」生效。新时间基准从后续样点生效。</p>
                                 </section>
                                 <section class="control-group" id="channel-sampling-group" aria-labelledby="channel-sampling-title">
                                     <div class="section-title" id="channel-sampling-title">同步采样</div>
@@ -1076,9 +1071,9 @@
                                 <p class="hint-text">有效期为 0 表示关闭；超过有效期后为空，不补零。</p>
                             </div>
                             <div class="control-group" id="frame-history-settings">
-                                <div class="section-title">重建历史数据 <span class="scope-badge">全局共用</span></div>
-                                <label class="chk-label"><input type="checkbox" id="rebuild-history" checked />解析规则或时间基准变更时重建</label>
-                                <span class="hint-text">未勾选时，解析规则变更从当前接收位置开始记录。切换时间基准时，已收帧保留原来的时间位置。</span>
+                                <div class="section-title">重建历史数据 <span class="scope-badge">当前来源</span></div>
+                                <label class="chk-label"><input type="checkbox" id="rebuild-history" checked />解析规则、对齐偏移或欠采样恢复策略变更时重建</label>
+                                <span class="hint-text">未勾选时，解析规则变更从当前接收位置开始记录。时间基准变更始终保留已收帧的时间位置。</span>
                             </div>
                             </div>
                         </div>
@@ -1117,25 +1112,8 @@
         </div>
         <section id="protocol-editor-host" hidden></section>
     </dialog>
-    <dialog id="bridge-serial-binding" class="bridge-serial-dialog" aria-labelledby="bridge-serial-binding-title">
-        <h2 id="bridge-serial-binding-title">绑定 Bridge 串口</h2>
-        <p id="bridge-serial-source" class="hint-text"></p>
-        <div class="bridge-serial-access">
-            <div class="input-group"><label for="bridge-serial-token">Bridge 访问码</label><input id="bridge-serial-token" type="password" autocomplete="off" spellcheck="false" autofocus /></div>
-            <button id="bridge-serial-list" class="btn btn-secondary" type="button">列出端口</button>
-        </div>
-        <div id="bridge-serial-port-wrap" class="input-group" hidden>
-            <label for="bridge-serial-port">系统串口</label>
-            <select id="bridge-serial-port" size="5"></select>
-        </div>
-        <p id="bridge-serial-status" class="hint-text" role="status"></p>
-        <div class="bridge-serial-actions">
-            <button id="bridge-serial-cancel" class="btn btn-secondary" type="button">取消</button>
-            <button id="bridge-serial-connect" class="btn btn-primary" type="button" disabled>绑定并连接</button>
-        </div>
-    </dialog>
-    <dialog id="backend-login-dialog" class="bridge-serial-dialog" aria-labelledby="backend-login-title">
-        <h2 id="backend-login-title">登录 本地后端</h2>
+    <dialog id="backend-login-dialog" class="backend-dialog" aria-labelledby="backend-login-title" aria-describedby="backend-login-hint backend-login-trial-help">
+        <h2 id="backend-login-title">登录本地后端</h2>
         <form id="backend-login-form" class="backend-login-form">
             <div id="backend-login-address-group" class="input-group" hidden>
                 <label for="backend-login-address">本机后端地址</label>
@@ -1146,14 +1124,15 @@
                 <input id="python-access-code" type="password" autocomplete="off" maxlength="256" spellcheck="false" />
             </div>
             <p id="backend-login-hint" class="hint-text"></p>
+            <p id="backend-login-trial-help" class="hint-text">无需登录即可使用 Web 试用版，支持浏览器串口和麦克风输入。TCP、UDP 和系统音频输出采集需要登录本地后端。</p>
             <p id="backend-login-error" class="hint-text is-error" role="alert" hidden></p>
-            <div class="bridge-serial-actions">
-                <button id="backend-login-cancel" class="btn btn-secondary" type="button">取消</button>
+            <div class="backend-dialog-actions">
+                <button id="backend-login-cancel" class="btn btn-secondary" type="button">继续使用 Web 试用版</button>
                 <button id="backend-login-submit" class="btn btn-primary" type="submit">登录</button>
             </div>
         </form>
     </dialog>
-    <dialog id="python-serial-dialog" class="bridge-serial-dialog">
+    <dialog id="python-serial-dialog" class="backend-dialog">
         <form method="dialog" class="control-group">
             <h2>绑定系统串口</h2>
             <label for="python-serial-port">端口</label>
@@ -1216,9 +1195,7 @@
     <script src="textHistory.js"></script>
     <script src="serialEngine.js"></script>
     <script src="microphoneEngine.js"></script>
-    <script src="bridgeSerialEngine.js"></script>
     <script src="serialSourceView.js"></script>
-    <script src="netEngine.js"></script>
     <script src="sendController.js"></script>
     <script src="monitorWorkspace.js"></script>
     <script src="monitorSettingsView.js"></script>

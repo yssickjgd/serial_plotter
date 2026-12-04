@@ -67,7 +67,9 @@
         // With DC removal, measure differences within blocks so discarded offsets cannot set the scale.
         let xScale = 0, yScale = 0;
         for (const { x, y } of segments) {
-            for (let start = 0; start + fftSize <= x.length; start += hop) {
+            if (x.length < fftSize) continue;
+            // Trim the oldest remainder so the final block includes the latest pair.
+            for (let start = (x.length - fftSize) % hop; start + fftSize <= x.length; start += hop) {
                 xScale = Math.max(xScale, blockScale(x, start, fftSize, fftRemoveDc));
                 yScale = Math.max(yScale, blockScale(y, start, fftSize, fftRemoveDc));
             }
@@ -80,7 +82,8 @@
         const xPower = new Float64Array(bins), yPower = new Float64Array(bins);
         const crossReal = new Float64Array(bins), crossImaginary = new Float64Array(bins);
         for (const { x, y } of segments) {
-            for (let start = 0; start + fftSize <= x.length; start += hop) {
+            if (x.length < fftSize) continue;
+            for (let start = (x.length - fftSize) % hop; start + fftSize <= x.length; start += hop) {
                 transformBlock(x, start, xScale || 1, fftRemoveDc, window, xReal, xImaginary);
                 transformBlock(y, start, yScale || 1, fftRemoveDc, window, yReal, yImaginary);
                 for (let i = 0; i < bins; i++) {

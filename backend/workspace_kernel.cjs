@@ -42,7 +42,11 @@ class InputFrames {
     streamByteAt(index) { return this.offset(index, sourceFields.streamStart); }
     getValue(channel, index) {
         const block = this.blockAt(index), field = block?.values.get(channel);
-        return field === undefined ? NaN : this.offset(index, field);
+        if (field === undefined) return NaN;
+        if (!block.numeric) return this.offset(index, field);
+        const { view, width, channels } = block.numeric;
+        const byte = ((this.first + index - block.first) * channels + field) * width;
+        return width === 4 ? view.getFloat32(byte, true) : view.getFloat64(byte, true);
     }
     getTimingValue(channel, index) {
         const block = this.blockAt(index);
@@ -86,13 +90,26 @@ class InputFrames {
         return lo ? this.streamByteAt(lo - 1) : 0;
     }
     append(batch, capacity) {
-        const { columns, markers, frames, first, keepFrom, rawPackets, schema, mappingKey, maxFields, exact } = batch;
-        const stride = sourceFields.length + columns.length + markers.length, rows = frames.length / stride, end = first + rows;
+        const { columns, markers, frames, first, keepFrom, rawPackets, schema, mappingKey, maxFields, exact,
+            captureRead, captureSlices } = batch;
+        const valueFields = captureRead ? 0 : columns.length;
+        const stride = sourceFields.length + valueFields + markers.length, rows = frames.length / stride, end = first + rows;
         if (!Number.isSafeInteger(rows) || !Number.isSafeInteger(first) || !Number.isSafeInteger(keepFrom) ||
             first < 0 || keepFrom < 0 || !Number.isSafeInteger(end) || !(frames instanceof Float64Array) ||
             rawPackets && (!Array.isArray(rawPackets) || rawPackets.length !== rows ||
                 rawPackets.some(packet => !(packet instanceof Uint8Array))))
             throw new RangeError('同步来源帧位置或列布局无效');
+        let numeric;
+        if (captureRead || captureSlices) {
+            const slice = captureSlices?.[0];
+            const width = batch.mode === 'PCM_Audio' ? 4 : batch.mode === 'Data_Array' ? 8 : 0;
+            if (!captureRead || captureSlices?.length !== 1 || rawPackets || !width || captureRead.end - captureRead.first !== rows ||
+                slice?.first !== 0 || slice.end !== rows || slice.channels !== columns.length || slice.width !== width ||
+                !(slice.bytes instanceof Uint8Array) || slice.bytes.byteLength !== rows * columns.length * width)
+                throw new RangeError('同步来源采集数值布局无效');
+            const { bytes, channels } = slice;
+            numeric = { width, channels, view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength) };
+        }
         if (rawPackets) {
             const schemaKey = JSON.stringify(schema);
             if (this.projector?.schemaKey !== schemaKey || this.projector.mappingKey !== mappingKey ||
@@ -102,9 +119,10 @@ class InputFrames {
         if (rows && !this.blocks.length) this.first = this.end = first;
         if (rows && end > this.end) {
             if (first > this.end) this.blocks = [];
-            const values = new Map(columns.map((channel, index) => [channel, sourceFields.length + index]));
-            const timings = new Map(markers.map((channel, index) => [channel, sourceFields.length + columns.length + index]));
-            this.blocks.push({ first, end, stride, frames, values, timings, rawPackets, exacts: new Map(exact) });
+            const valueOffset = numeric ? 0 : sourceFields.length;
+            const values = new Map(columns.map((channel, index) => [channel, valueOffset + index]));
+            const timings = new Map(markers.map((channel, index) => [channel, sourceFields.length + valueFields + index]));
+            this.blocks.push({ first, end, stride, frames, numeric, values, timings, rawPackets, exacts: new Map(exact) });
             this.end = end;
         }
         this.first = Math.min(this.end, Math.max(this.first, keepFrom, this.blocks[0]?.first ?? 0, this.end - capacity));
@@ -275,12 +293,15 @@ async function runWorkspace(task, context) {
         if (states.size >= 4 && !states.has(key)) throw new RangeError('同步工作区数量超出限制');
         const budget = Number.isFinite(memoryLimit) && memoryLimit > 0 ? memoryLimit : Number.POSITIVE_INFINITY;
         state = { revision, id: randomUUID(), lanes: new Map(), budget, lastControl: 0 };
-        state.workspace = new WorkspaceChannelCapture(settings, capacity, { memoryLimit: () => state.budget });
+        state.workspace = new WorkspaceChannelCapture(settings, capacity, {
+            memoryLimit: () => state.budget, sourceBacked: task.sourceBacked === true
+        });
         states.set(key, state);
     }
     const { workspace, lanes } = state;
     if (Number.isFinite(memoryLimit) && memoryLimit > 0) state.budget = memoryLimit;
     if (workspace.capacity !== capacity) workspace.resize(capacity);
+    workspace.changeGridForFuture(settings);
     if (Array.isArray(task.pauses)) workspace.pauses = task.pauses;
     if (task.pauseStarted != null) workspace.pauseStarted = task.pauseStarted;
     const inputs = task.sources?.map(batch => {

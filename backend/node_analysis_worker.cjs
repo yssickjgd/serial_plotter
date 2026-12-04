@@ -1,7 +1,7 @@
 'use strict';
 
-const { parentPort, workerData, isMarkedAsUntransferable } = require('node:worker_threads');
-const { analysisError } = require('./node_analysis.cjs');
+const { parentPort, workerData } = require('node:worker_threads');
+const { analysisError, transferableBuffers } = require('./node_analysis.cjs');
 const { replayArray } = require('./node_capture_array.cjs');
 const { runWorkspace } = require('./workspace_kernel.cjs');
 const { runProtocolSync } = require('./protocol_sync_kernel.cjs');
@@ -18,7 +18,7 @@ const {
 const workspace = new Map();
 const protocolStreams = createProtocolStreams(), raw = createRawReplay();
 
-async function workspaceSamples(references, partial = false) {
+async function workspaceSamples(references, partial = false, staleCode = 'wavelet-input-stale') {
     const { key, token, protocol = false, computed = false } = references[0] ?? {};
     if (typeof key !== 'string' || typeof token !== 'string' || typeof protocol !== 'boolean' || typeof computed !== 'boolean' ||
         protocol && computed) throw new TypeError('同步表输入引用无效');
@@ -31,21 +31,19 @@ async function workspaceSamples(references, partial = false) {
     } catch (error) {
         if (error.code !== 'stale-workspace-window') throw error;
         if (partial) return references.map(() => null);
-        throw analysisError(error.message, 'wavelet-input-stale');
+        throw analysisError(error.message, staleCode);
     }
 }
 
 const stft = createStftSubscriptions();
-const wavelet = createWaveletJobs(workerData.engine, workspaceSamples);
+const wavelet = createWaveletJobs(workerData.engine);
 
-async function spectrumInput(task) {
-    if (task.workspaceRead === undefined) return task;
-    const { key, token, ranges } = task.workspaceRead;
+async function spectrumInput({ workspaceRead, pair }) {
+    const { key, token, ranges } = workspaceRead;
     const { snapshots } = await runWorkspace({ key, token, ranges, operation: 'fft-snapshots' }, workspace);
-    const pair = task.kind === 'pairSpectrum';
     if (snapshots.length !== (pair ? 2 : 1) || snapshots.some(snapshot => snapshot == null))
         throw analysisError('同步表频谱窗口已变化', 'stale-workspace-window');
-    return pair ? { ...task, workspacePair: snapshots } : { ...task, workspaceSamples: snapshots[0] };
+    return pair ? { workspacePair: snapshots } : { workspaceSamples: snapshots[0] };
 }
 
 async function run(task) {
@@ -84,8 +82,9 @@ async function run(task) {
         case 'synchronized-csv-export': return synchronizeCsv(task);
         case 'numeric-text-export': return numericText(task);
         case 'wavelet-csv-export': return waveletCsv(task);
-        case 'fft': return fftJob(await spectrumInput(task));
-        case 'pairSpectrum': return spectrumJob(await spectrumInput(task));
+        case 'spectrum-input': return spectrumInput(task);
+        case 'fft': return fftJob(task);
+        case 'pairSpectrum': return spectrumJob(task);
         case 'histogram': return histogram(task);
         case 'trajectory': return trajectory(task);
         case 'signal-summary': return signalSummary(task.values);
@@ -94,6 +93,7 @@ async function run(task) {
         case 'spectrogram-open':
         case 'spectrogram-close':
         case 'spectrogram-read': return stft.run(task);
+        case 'wavelet-input': return workspaceSamples(task.references);
         case 'wavelet': return wavelet.direct(task);
         case 'wavelet-history': return wavelet.history(task.blocks);
         case 'legacy-wavelet': return wavelet.legacy(task);
@@ -101,24 +101,13 @@ async function run(task) {
     }
 }
 
-function transferables(value, arrays = new Set(), visited = new Set()) {
-    if (value == null || typeof value !== 'object' || visited.has(value)) return arrays;
-    visited.add(value);
-    if (ArrayBuffer.isView(value)) {
-        if (value.buffer instanceof ArrayBuffer && !isMarkedAsUntransferable(value.buffer)) arrays.add(value.buffer);
-    } else {
-        for (const item of Object.values(value)) transferables(item, arrays, visited);
-    }
-    return arrays;
-}
-
-// Stateful jobs share this queue so stream cursors and workspace tokens advance in request order.
+// Each worker preserves request order for the state and snapshots it owns.
 let queue = Promise.resolve();
 parentPort.on('message', ({ id, task, transferable }) => {
     queue = queue.then(async () => {
         try {
             const value = await run(task);
-            parentPort.postMessage({ id, value }, transferable ? Array.from(transferables(value)) : []);
+            parentPort.postMessage({ id, value }, transferable ? transferableBuffers(value) : []);
         } catch (error) {
             parentPort.postMessage({ id, error: { message: error.message, code: error.code } });
         }

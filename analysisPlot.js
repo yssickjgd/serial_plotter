@@ -82,7 +82,8 @@
     }
     function nativePairs(frames, pair, bounds, emit, limit = Infinity) {
         const xs = nativeChannelEvents(frames, pair.x), ys = nativeChannelEvents(frames, pair.y);
-        const endX = eventBound(xs, bounds.last ?? Infinity, true), endY = eventBound(ys, bounds.last ?? Infinity, true);
+        const endX = bounds.nativeEnds?.[0] ?? eventBound(xs, bounds.last ?? Infinity, true);
+        const endY = bounds.nativeEnds?.[1] ?? eventBound(ys, bounds.last ?? Infinity, true);
         let i = eventBound(xs, bounds.first ?? -Infinity), j = eventBound(ys, bounds.first ?? -Infinity);
         if (finite(limit)) {
             i = Math.max(i, rewindNativeEvents(xs, endX, limit));
@@ -101,11 +102,12 @@
             const time = eventTime(x), origin = x.origin;
             while (section < sections.length && sections[section].time <= time) { section++; gap = true; }
             if (!origin || !finite(x.value) || !finite(y.value)) { gap = true; previous = null; continue; }
-            if (nativeSampleDiscontinuity(previous, origin)) gap = true;
+            if (nativeSampleDiscontinuity(previous?.origin, origin) ||
+                previous && xs.denseSampleOrdinals && x.sampleOrdinal !== previous.sampleOrdinal + 1) gap = true;
             emit(x.value, y.value, time, gap, false);
             if (gap) { firstPacket = x; count = 0; }
             firstPacket ??= x; lastPacket = x; count++;
-            gap = false; previous = origin;
+            gap = false; previous = x;
         }
         return nativeEventRate(firstPacket, lastPacket, count);
     }
@@ -115,7 +117,7 @@
         [start, end] = gridRange(frames, start, end, bounds);
         const xs = frames.copyChannel?.(pair.x, start, end), ys = pair.y === pair.x ? xs : frames.copyChannel?.(pair.y, start, end);
         const events = [...new Set([pair.x, pair.y])].filter(c => native(frames, c)).map(channel => {
-            const list = frames.events.get(channel) ?? [];
+            const list = nativeChannelEvents(frames, channel);
             return { list, cursor: eventBound(list, frames.timestampAt(start)) };
         });
         const sections = gridOnly ? frames.segments : null;
@@ -150,7 +152,7 @@
         }
     }
 
-    function readSpectrumInput(frames, pair, start, end, bounds, preferredSize, overlap, windowPoints, historical, gridRate) {
+    function readSpectrumInput(frames, pair, start, end, bounds, preferredSize, overlap, windowPoints, gridRate) {
         const nativePair = sameNativePacket(frames, pair);
         const size = nativePair ? windowPoints : end - start;
         const xValues = new Float64Array(size), yValues = new Float64Array(size), segments = [];
@@ -159,8 +161,7 @@
             if (samples - first >= 2) segments.push({ x: xValues.subarray(first, samples), y: yValues.subarray(first, samples) });
             first = samples;
         };
-        const nativeBounds = nativePair ? { last: historical ? bounds.last : Infinity } : bounds;
-        const sourceRate = readPairs(frames, pair, start, end, nativeBounds, (x, y, time, gap, filled) => {
+        const sourceRate = readPairs(frames, pair, start, end, bounds, (x, y, time, gap, filled) => {
             if (gap) finish();
             xValues[samples] = x; yValues[samples++] = y;
             if (filled) recovered++;
@@ -174,12 +175,64 @@
         return { segments, pair, recovered, samples, fftSize, blocks, rate: nativePair ? sourceRate ?? 0 : gridRate };
     }
 
+    function latestNativePair(frames, pair, limit, searches) {
+        const xs = nativeChannelEvents(frames, pair.x), ys = nativeChannelEvents(frames, pair.y);
+        let i = xs.length - 1, j = ys.length - 1;
+        const firstX = xs.firstOrdinal ?? 0, firstY = ys.firstOrdinal ?? 0;
+        const tailX = firstX + i, tailY = firstY + j;
+        const cached = searches.get(pair);
+        const previous = cached?.xs === xs && cached.ys === ys ? cached : null;
+        const atOrBefore = (events, index, target) => {
+            const before = index - 1;
+            return before < 0 || compareEvents(events.at(before), target) <= 0 ? before :
+                boundary(before, offset => compareEvents(events.at(offset), target) <= 0) - 1;
+        };
+        while (i >= 0 && j >= 0) {
+            // The shared retained prefix was already inspected on the previous scan.
+            if (previous && firstX + i <= previous.tailX && firstY + j <= previous.tailY) {
+                i = previous.matchX - firstX; j = previous.matchY - firstY;
+                break;
+            }
+            const x = xs.at(i), y = ys.at(j);
+            const order = compareEvents(x, y);
+            if (order > 0) i = atOrBefore(xs, i, y);
+            else if (order < 0) j = atOrBefore(ys, j, x);
+            else if (x.origin && finite(x.value) && finite(y.value)) break;
+            else { i--; j--; }
+        }
+        const matched = i >= 0 && j >= 0;
+        searches.set(pair, { xs, ys, tailX, tailY, matchX: matched ? firstX + i : -Infinity,
+            matchY: matched ? firstY + j : -Infinity });
+        if (!matched) return { ordinal: -Infinity, count: 0, clock: '', bounds: { nativeEnds: [0, 0] } };
+        const x = xs.at(i), y = ys.at(j);
+        const count = Math.min(limit, x.sampleOrdinal - xs.at(0).sampleOrdinal + 1,
+            y.sampleOrdinal - ys.at(0).sampleOrdinal + 1);
+        const { epoch, generation, sampleRate, fixedSampleRate } = x.origin;
+        return { ordinal: x.sampleOrdinal, count, clock: [epoch, generation, fixedSampleRate ?? sampleRate].join('|'),
+            bounds: { nativeEnds: [i + 1, j + 1] } };
+    }
+
+    function commonGridEnd(frames, pair, end) {
+        // Held values do not advance a lane whose source has not reached this grid point.
+        if (!(frames.events instanceof Map)) return end;
+        let last = Infinity;
+        for (const channel of [pair.x, pair.y]) {
+            if (!native(frames, channel)) continue;
+            const events = nativeChannelEvents(frames, channel);
+            let index = events.length - 1;
+            while (index >= 0 && (!events.at(index).origin || !finite(events.at(index).value))) index--;
+            if (index < 0) return 0;
+            last = Math.min(last, eventTime(events.at(index)));
+        }
+        return boundary(end, i => frames.timestampAt(i) <= last + 1e-8);
+    }
+
     function runWorkspacePairSpectrum({ workspacePair, rate, options }, workspaceFftFrames) {
         const frames = workspaceFftFrames(workspacePair);
         // This path is reserved for pairs that do not come from the same packet.
         frames.channelSourceIds = [0, 1];
         const { segments, pair, ...info } = readSpectrumInput(frames, { x: 0, y: 1 }, 0, frames.length,
-            {}, options.fftSize, options.fftOverlap, frames.length, false, rate);
+            {}, options.fftSize, options.fftOverlap, frames.length, rate);
         return { ...info, ...pairSpectrum(segments, { ...options, fftSize: info.fftSize }) };
     }
 
@@ -257,7 +310,7 @@
             if (!validChannel(frames, channel)) return null;
             let source, value, base = 0, generation;
             if (native(frames, channel)) {
-                source = frames.events.get(channel);
+                source = nativeChannelEvents(frames, channel);
                 if (!source) return null;
                 start = eventBound(source, bounds.first); end = eventBound(source, bounds.last, true);
                 base = source.firstOrdinal;
@@ -691,7 +744,8 @@
         setPaused(paused) {
             const previousStft = this.showingStft;
             if (this.isPaused !== paused) {
-                this.cancelSpectrumRequest(); this.wavelet?.cancel(); this.cancelTrajectory();
+                if (this.spectral) this.resetSpectrum();
+                this.wavelet?.cancel(); this.cancelTrajectory(); this.spectrogram?.resetLive();
                 if (this.type === 'xy' && !this.spectral) this.dataKey = null;
             }
             this.isPaused = paused;
@@ -877,13 +931,15 @@
         }
         resetSpectrum() {
             this.cancelSpectrumRequest();
+            this.spectrumProgress = new Map(); this.spectrumCheckedKey = null;
+            this.spectrumNativeSearches = new Map();
             this.spectrumKey = null; this.dataKey = null; this.spectra = []; this.spectrumAxisSize = null;
             this.referenceBins = false;
         }
-        publishSpectra(results, key, rate) {
+        publishSpectra(results, key, rate, merge = false) {
             const s = this.settings;
             const previousSize = this.axisFftSize, previousRate = this.frequencyRate;
-            this.spectra = results.map(data => {
+            const spectra = results.map(data => {
                 const values = data[s.viewMode];
                 if (this.phaseSpectrum) {
                     let previous = NaN, offset = 0;
@@ -902,6 +958,11 @@
                 }
                 return { ...data, values };
             });
+            if (merge) {
+                const byPair = new Map(this.spectra.map(data => [data.pair, data]));
+                for (const spectrum of spectra) byPair.set(spectrum.pair, spectrum);
+                this.spectra = s.pairs.map(pair => byPair.get(pair)).filter(Boolean);
+            } else this.spectra = spectra;
             this.spectrumAxisSize = this.spectra.reduce((size, { fftSize, values }) =>
                 fftSize > size && values.some((value, bin) => (!this.logFrequency || bin > 0) && finite(value)) ? fftSize : size, 0) || null;
             const rates = this.spectra.filter(({ blocks }) => blocks >= 2).map(data => data.rate ?? rate);
@@ -922,19 +983,55 @@
             this.spectrumKey = key;
             this.dataKey = null;
         }
+        liveSpectrumWindow(pair) {
+            const { frames, spectrumWindowPoints: limit } = this;
+            if (![pair.x, pair.y].every(channel => validChannel(frames, channel)))
+                return { pair, start: 0, end: 0, bounds: {}, ordinal: -Infinity, count: 0, clock: '' };
+            if (sameNativePacket(frames, pair))
+                return { pair, start: 0, end: frames.length, ...latestNativePair(frames, pair, limit, this.spectrumNativeSearches) };
+
+            let end = commonGridEnd(frames, pair, frames.length);
+            const first = this.spectrumWindow(Math.max(0, end - limit), end).start;
+            while (end > first && (!finite(frames.getValue(pair.x, end - 1)) || !finite(frames.getValue(pair.y, end - 1))))
+                end--;
+            const { start, rate } = this.spectrumWindow(Math.max(0, end - limit), end);
+            const count = end > first ? end - start : 0;
+            return { pair, start: count ? start : end, end, bounds: timeBounds(frames, count ? start : end, end),
+                ordinal: count ? this.oldestOrdinal() + end - 1 : -Infinity, count, rate, clock: [frames.sampleRate, rate].join('|') };
+        }
         updateSpectra(start, end, bounds, rate, synchronous) {
             if (this.spectrumPool?.backend?.state === 'offline') return;
-            const key = [this.frames.version, start, end, bounds.first, bounds.last, rate].join('|');
-            if (this.spectrumKey === key) return;
+            const frames = this.frames, generation = frames.generation ?? frames.raw?.generation;
+            if (!this.spectrumProgress || this.spectrumFrameGeneration !== generation) {
+                this.resetSpectrum();
+                this.spectrumFrameGeneration = generation;
+            }
+            const version = frames.version, live = !this.isPaused && this.historyOrdinal == null;
+            const key = [version, start, end, bounds.first, bounds.last, rate].join('|');
+            if (this.spectrumCheckedKey === key) return;
             if (this.spectrumRequest && !synchronous) return;
             this.cancelSpectrumRequest();
-            const { fftWindow, fftOverlap, fftRemoveDc, pairs } = this.settings;
+            const { fftWindow, fftRemoveDc, pairs, fftOverlap, fftUpdateStepEnabled, fftUpdateOverlap } = this.settings;
             const preferredSize = this.fftSize;
-            const frames = this.frames;
             const allowSnapshots = !synchronous && this.spectrumPool?.historyModule;
             const useBackendRead = !synchronous && this.spectrumPool?.backend?.session &&
                 this.spectrumPool.backend.supportsAnalysis({ kind: 'workspace-sync' });
-            const inputs = pairs.filter(pair => pair.visible).map(pair => {
+            const windows = pairs.filter(pair => pair.visible).map(pair => live ? this.liveSpectrumWindow(pair) : {
+                pair, start, end, rate, bounds: sameNativePacket(frames, pair) ? { last: bounds.last } : bounds
+            }).filter(window => {
+                if (!live) return true;
+                const previous = this.spectrumProgress.get(window.pair);
+                if (!previous || previous.clock !== window.clock) return true;
+                if (!window.count) return previous.count > 0;
+                const hop = fftUpdateStepEnabled ? previous.count - Math.floor(previous.count * fftUpdateOverlap / 100) : 1;
+                return window.ordinal > previous.ordinal && window.ordinal - previous.ordinal >= hop;
+            });
+            if (!windows.length) {
+                this.spectrumCheckedKey = key;
+                if (!this.spectrumKey) this.publishSpectra([], key, rate);
+                return;
+            }
+            const inputs = windows.map(({ pair, start, end, bounds, rate }) => {
                 if ((allowSnapshots || useBackendRead) && !sameNativePacket(frames, pair)) {
                     const [first, last] = gridRange(frames, start, end, bounds);
                     const workspaceRead = useBackendRead && frames.backendFrequencyRead?.([pair.x, pair.y], first, last);
@@ -944,15 +1041,27 @@
                     if (x && y) return { pair, workspacePair: [x, y], fftSize: preferredSize, rate };
                 }
                 return readSpectrumInput(frames, pair, start, end, bounds,
-                    preferredSize, fftOverlap, this.spectrumWindowPoints, this.historyOrdinal != null, rate);
+                    preferredSize, fftOverlap, this.spectrumWindowPoints, rate);
             });
             const gainUnit = this.gainSpectrum ? (this.gainInDb ? this.settings.gainUnit : 'ratio') : null;
             const parameters = fftSize => ({ fftSize, fftWindow, fftOverlap, fftRemoveDc, gainUnit });
             const empty = info => ({ ...info, [this.settings.viewMode]: [] });
+            const publish = (results, validateClock = false) => {
+                this.spectrumCheckedKey = key;
+                if (live) {
+                    const current = results.filter((result, i) => {
+                        const window = windows[i];
+                        if (validateClock && this.liveSpectrumWindow(window.pair).clock !== window.clock) return false;
+                        this.spectrumProgress.set(window.pair, window);
+                        return true;
+                    });
+                    if (current.length) this.publishSpectra(current, key, rate, true);
+                } else this.publishSpectra(results, key, rate);
+            };
             if (!this.spectrumPool || synchronous || !inputs.some(input => input.workspacePair || input.workspaceRead || input.blocks >= 2)) {
                 const results = inputs.map(({ segments, ...info }) => info.blocks < 2 ? empty(info) :
                     { ...info, ...pairSpectrum(segments, parameters(info.fftSize)) });
-                this.publishSpectra(results, key, rate);
+                publish(results);
                 return;
             }
             // While this batch runs, the next animation frame will read the newest window.
@@ -962,7 +1071,7 @@
             const jobs = inputs.map(({ segments, workspacePair, workspaceRead, ...info }) => {
                 if (!workspacePair && !workspaceRead && info.blocks < 2) return empty(info);
                 try {
-                    return this.spectrumPool.runTask({ kind: 'pairSpectrum', segments, workspacePair, workspaceRead, rate,
+                    return this.spectrumPool.runTask({ kind: 'pairSpectrum', segments, workspacePair, workspaceRead, rate: info.rate,
                         view: this.settings.viewMode, options: parameters(info.fftSize) }, { signal: abort?.signal })
                         .then(result => ({ ...info, ...result }));
                 } catch (error) { return Promise.reject(error); }
@@ -970,12 +1079,12 @@
             Promise.all(jobs).then(results => {
                 if (this.spectrumRequest !== request) return;
                 this.spectrumRequest = null;
-                this.publishSpectra(results, key, rate);
+                if ((frames.generation ?? frames.raw?.generation) === generation) publish(results, true);
                 this.invalidateData();
             }, () => {
                 if (this.spectrumRequest !== request) return;
                 this.cancelSpectrumRequest();
-                if (this.spectrumPool?.backend?.session) this.spectrumKey = key;
+                if (this.spectrumPool?.backend?.session) this.spectrumCheckedKey = key;
                 else this.spectrumPool = null;
                 this.invalidateData();
             });
@@ -1036,7 +1145,9 @@
                 const [lo, hi] = extent(min, max);
                 return [xMin, xMax, this.gainInDb ? lo : Math.max(0, lo), hi];
             }
-            const [lo, hi] = min === max ? [min - .05, max + .05] : extent(min, max);
+            // Coherence can differ by a few rounding bits even for identical channels.
+            const nearlyConstant = max - min <= 64 * Number.EPSILON;
+            const [lo, hi] = nearlyConstant ? [min - .05, max + .05] : extent(min, max);
             return [xMin, xMax, Math.max(0, lo), Math.min(1, hi)];
         }
         histogramRange() {
@@ -1244,20 +1355,13 @@
             let range;
             this.yScale = 'linear';
             if (spectral) range = this.spectrumRange();
-            else if (xy) {
-                range = this.extentForXY();
-                if (this.zoom) {
-                    const expanded = s.equalAspect ? equalRanges(range, right - left, bottom - top) : range;
-                    range = [...(xZoom ?? (s.xAuto ? expanded : range).slice(0, 2)),
-                        ...(yZoom ?? (s.yAuto ? expanded : range).slice(2))];
-                }
-            } else range = cwt ? this.waveletRange() : this.histogramRange();
+            else if (xy) range = this.extentForXY();
+            else range = cwt ? this.waveletRange() : this.histogramRange();
             if (xy && !spectral && s.equalAspect) {
                 const expanded = equalRanges(range, right - left, bottom - top);
-                // An automatic axis can expand. For a fixed axis or a selected
-                // zoom rectangle reduce the plot's pixel area to retain its bounds.
+                // Fit the unzoomed ranges. Fixed axes keep their configured bounds.
                 for (const [axis, auto] of [[0, s.xAuto], [2, s.yAuto]]) {
-                    if (auto && !this.zoom || expanded[axis] === range[axis]) continue;
+                    if (auto || expanded[axis] === range[axis]) continue;
                     const span = fraction(range[axis + 1], expanded[axis], expanded[axis + 1]) -
                         fraction(range[axis], expanded[axis], expanded[axis + 1]);
                     if (axis === 0) { const margin = (right - left) * (1 - span) / 2; left += margin; right -= margin; }
@@ -1266,6 +1370,10 @@
                 }
                 range = expanded;
             }
+            // Apply the viewport after layout so zooming cannot resize the panel's
+            // plot area or move the mouse between the horizontal and vertical bands.
+            if (xy && !spectral && this.zoom)
+                range = [...(xZoom ?? range.slice(0, 2)), ...(yZoom ?? range.slice(2))];
             this.range = range;
             this.area = { top, left, right, bottom, width: right - left, height: bottom - top };
             const defs = node(svg, 'defs'), clip = node(defs, 'clipPath', { id: this.clipId });

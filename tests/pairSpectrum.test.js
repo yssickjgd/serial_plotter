@@ -98,6 +98,29 @@ test('complete FFT blocks stay within their runs', () => {
     assert.ok(coherence[toneBin] > 1 - 1e-12);
 });
 
+test('Welch selects the 5000-point window blocks ending at its newest sample', () => {
+    const x = Float64Array.from({ length: 5000 }, (_, i) => Math.cos(i / 7));
+    const y = Float64Array.from(x, (value, i) => value * (i < 4750 ? 1 : -2));
+    const options = { fftSize: 2048, fftOverlap: 50, gainUnit: 'ratio' };
+    const actual = pairSpectrum([{ x, y }], options);
+    const expected = pairSpectrum([904, 1928, 2952].map(start => ({
+        x: x.subarray(start, start + 2048), y: y.subarray(start, start + 2048)
+    })), options);
+    assert.equal(actual.blocks, 3);
+    assert.deepEqual(actual, expected);
+});
+
+test('Welch aligns each separated run to its own newest sample', () => {
+    const x = Float64Array.from({ length: 172 }, (_, i) => Math.sin(i / 3));
+    const y = Float64Array.from(x, (value, i) => value * (i < 45 ? 1 : -2));
+    const cut = i => ({ x: x.subarray(...i), y: y.subarray(...i) });
+    const options = { ...rectangular, fftOverlap: 50, gainUnit: 'ratio' };
+    const actual = pairSpectrum([cut([0, 65]), cut([65, 172])], options);
+    const expected = pairSpectrum([[1, 65], [76, 140], [108, 172]].map(cut), options);
+    assert.equal(actual.blocks, 3);
+    assert.deepEqual(actual, expected);
+});
+
 test('overlap changes the step between complete FFT blocks', () => {
     const x = tone(160);
     for (const [fftOverlap, expectedBlocks] of [[0, 2], [25, 3], [50, 4], [75, 7]]) {

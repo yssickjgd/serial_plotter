@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { runWorkspace } = require('../backend/workspace_kernel.cjs');
-const { applyWorkspaceDelta, WorkspaceSyncClient } = require('../workspaceProjection');
+const { applyWorkspaceDelta, sourceFields, WorkspaceSyncClient } = require('../workspaceProjection');
 const { WorkspaceChannelCapture } = require('../workspaceChannels');
 const { FrameBuffer } = require('../frameBuffer');
 const { CaptureHistory } = require('../captureHistory');
@@ -97,6 +97,79 @@ function connected(id, settings = {}) {
     } };
 }
 
+test('source-backed workspace shares retained raw values and transports no duplicate channel events', async () => {
+    const mappings = [mapping('primary', 1), mapping('serial-2', 2), mapping('serial-3', 3)];
+    const config = { mappings, sampleRate: 1000, holdMs: 8, waitMs: 0,
+        channelDefinitions: [{ type: 'formula', number: 4, expression: 'CH1 + CH2' }] };
+    const browser = new WorkspaceChannelCapture(config, 32, { sourceBacked: true });
+    const primary = connected('primary'), secondary = connected('serial-2'), audio = connected('serial-3');
+    for (let i = 0; i < 25; i++) {
+        primary.append(1000 + i, i);
+        secondary.append(1000 + i, 50 + i);
+    }
+    for (let i = 0; i < 640; i++) audio.append(1000 + i / 24, 100);
+    audio.connection.capture.dataEngine.audioInput = true;
+    const context = new Map(), wire = task => decodeAnalysisJob(encodeAnalysisJob(task));
+    const calls = [];
+    const sync = new WorkspaceSyncClient({
+        session: 'test', state: 'bound', supportsAnalysis: () => true,
+        async runAnalysis(task) {
+            const result = await runWorkspace(wire(task), context);
+            calls.push(result);
+            return wire(result);
+        }
+    });
+    await sync.collect(browser, [primary.connection, secondary.connection, audio.connection], 2000);
+    const frames = browser.numericSource.frames;
+    assert.equal(calls[0].delta.events.length, 0);
+    assert.equal(frames.events.size, 0);
+    assert.deepEqual(frames.liveTimeBounds(Infinity, [0, 1]), { first: 1000, last: 1024 });
+    assert.deepEqual(frames.rawTraceAt(1, 0, frames.length, { first: 1000, last: 1002 }).values, [50, 51, 52]);
+    assert.equal(frames.locateOrigin('primary', 1001).origin.byteOffset, 1);
+    assert.equal(frames.locateOrigin('primary', 1, true).origin.alignedTime, 1001);
+    assert.equal(frames.getValue(3, 1), 52);
+    assert.equal(frames.sourceHistories.get('serial-3').channels.size, 0, 'the unused audio channel is indexed only on demand');
+    const columns = [{ name: 'Primary' }, { name: 'Secondary' }, { name: 'Audio' }, { name: 'Sum' }];
+    const options = { timestamps: true, syncStates: true };
+    const expected = [...synchronizedCsvChunks(frames, columns, options)].join('');
+    let returned = '';
+    for await (const chunk of synchronizedCsvChunksInBackend(frames, columns, sync.backend, options)) returned += chunk;
+    assert.equal(returned, expected);
+    assert.ok(frames.rawEvents(2).length <= audio.connection.capture.dataEngine.arraySource.frames.length);
+
+    primary.append(1025, NaN);
+    primary.append(1026, 29, true);
+    await sync.collect(browser, [primary.connection, secondary.connection, audio.connection], 2001);
+    assert.equal(calls.at(-1).delta.reset, false);
+    assert.deepEqual(Array.from(frames.rawEvents(0)).slice(-2).map(event => event.value), [24, 29]);
+    assert.equal(frames.rawEvents(0).at(-1).origin.breakBefore, true);
+    assert.equal(frames.rawEvents(0).at(-1).sampleSection, frames.rawEvents(0).at(-2).sampleSection);
+});
+
+test('workspace requests capture columns by reference and retries retained samples after a stale read', async () => {
+    const browser = new WorkspaceChannelCapture({ mappings: [mapping('primary', 1)], waitMs: 0 }, 16, { sourceBacked: true });
+    const input = connected('primary'), source = input.connection.capture.dataEngine.arraySource;
+    for (let index = 0; index < 3; index++) input.append(1000 + index, 10 + index);
+    source.frames.waveletCaptureReads = [{ kind: 'array', stream: 'retained-array', epoch: 8, first: 0, end: 3, offset: 20 }];
+    const calls = [], context = new Map();
+    const sync = new WorkspaceSyncClient({
+        session: 'test', state: 'bound', workspaceCaptureReads: true, supportsAnalysis: () => true,
+        async runAnalysis(task) {
+            calls.push(task.sources[0]);
+            if (calls.length === 1)
+                throw Object.assign(new Error('stale capture'), { code: 'workspace-capture-stale' });
+            return runWorkspace(task, context);
+        }
+    });
+    await sync.collect(browser, [input.connection], 2000);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].captureRead, { stream: 'retained-array', epoch: 8, first: 20, end: 23 });
+    assert.equal(calls[0].frames.length, 3 * 5, 'only sample metadata travels from the frontend');
+    assert.equal(calls[1].captureRead, undefined);
+    assert.deepEqual([...calls[1].frames].filter((_, index) => index % 6 === 5), [10, 11, 12]);
+    assert.deepEqual([...browser.numericSource.frames.copyChannel(0)], [10, 11, 12]);
+});
+
 test('the paired projection does not resend input and keeps causal formula history when editing future rows', async () => {
     const context = new Map(), recorded = [], copy = value => decodeAnalysisJob(encodeAnalysisJob(value));
     const adapter = new WorkspaceSyncClient({
@@ -155,6 +228,98 @@ test('the paired workspace reaches the latest batch when 48 kHz PCM adds several
         assert.equal(mirrored.latestTrace, frames.timestampAt(frames.length - 1));
         assert.ok(mirrored.timestampAt(mirrored.length - 1) >= mirrored.latestTrace - step * 1.01);
         assert.equal(mirrored.getValue(1, mirrored.length - 1), mirrored.getValue(0, mirrored.length - 1) + 1);
+    }
+});
+
+test('mixed source-backed plots keep up with batched 1 kHz serial and 48 kHz PCM input', async () => {
+    const layout = [['primary', 25, 1000], ['serial-2', 25, 1000], ['serial-3', 2, 48000]];
+    const capacity = 600000, start = 10000;
+    const mappings = layout.flatMap(([id, channels], lane) => Array.from({ length: channels }, (_, index) => ({
+        ...mapping(id, lane * 25 + index + 1), number: index + 1, channelId: 'array:' + (index + 1)
+    })));
+    const timebases = Object.fromEntries(layout.slice(0, 2).map(([id, , rate]) => [id, { mode: 'fixed', sampleRate: rate }]));
+    const config = { mappings, timebases, sampleRate: 1000, waitMs: 500, holdMs: 1000,
+        channelDefinitions: [{ type: 'formula', number: 53, expression: 'CH00001 + CH00026' }] };
+    const inputs = layout.map(([id, columns, rate], index) => {
+        const audio = index === 2;
+        const source = { frames: new FrameBuffer(columns, capacity), generation: 1, sampleRate: { rate } };
+        return { settings: { id }, capture: { epoch: 1, dataEngine: {
+            mode: audio ? 'PCM_Audio' : 'Data_Array', audioInput: audio, globals: {},
+            [audio ? 'pcmSource' : 'arraySource']: source
+        } } };
+    });
+    const context = new Map(), wire = task => decodeAnalysisJob(encodeAnalysisJob(task));
+    const adapter = new WorkspaceSyncClient({ session: 'owner', state: 'bound', supportsAnalysis: () => true,
+        async runAnalysis(task) { return wire(await runWorkspace(wire(task), context)); } });
+    const workspace = new WorkspaceChannelCapture(config, capacity, { sourceBacked: true });
+    for (let batch = 0; batch < 8; batch++) {
+        for (const [index, input] of inputs.entries()) {
+            const [, columns, rate] = layout[index];
+            const { dataEngine } = input.capture, source = dataEngine.pcmSource ?? dataEngine.arraySource;
+            const count = rate / 10, first = batch * count, step = 1000 / rate;
+            if (dataEngine.pcmSource) {
+                const values = Array.from({ length: columns }, (_, channel) => new Float32Array(count).fill(channel + index + 1));
+                source.frames.appendAudio(values, start + first * step, step, first + 1);
+            } else {
+                const values = Array.from({ length: columns }, (_, channel) => channel + index + 1);
+                const receiveRows = index === 0 ? 1 : 10;
+                for (let row = 0; row < count; row++) {
+                    const receive = Math.floor(row / receiveRows) * receiveRows + receiveRows - 1;
+                    source.frames.append(values, undefined, '', first + row + 1, start + first + receive);
+                }
+            }
+        }
+        const cutoff = start + (batch + 1) * 100;
+        await adapter.collect(workspace, inputs, cutoff);
+        const frames = workspace.numericSource.frames;
+        for (const channel of [0, 25, 50]) {
+            const bounds = frames.liveTimeBounds(5000, [channel]);
+            assert.ok(bounds && cutoff - bounds.last <= 1,
+                `channel ${channel + 1} ends ${cutoff - bounds?.last} ms before the current replay position`);
+        }
+    }
+    const frames = workspace.numericSource.frames;
+    assert.equal(frames.timestampAt(frames.length - 1), start + 300, 'formulas retain the configured 500 ms wait');
+    assert.equal(frames.getValue(52, frames.length - 1), 3);
+});
+
+test('a paired upload splits wide lanes before exceeding the backend request size', async () => {
+    const width = 1024, rows = 6500, start = 10000;
+    const ids = ['primary', 'serial-2'];
+    const mappings = ids.flatMap((id, lane) => Array.from({ length: width }, (_, index) => ({
+        ...mapping(id, lane * width + index + 1), number: index + 1, channelId: 'array:' + (index + 1)
+    })));
+    const frames = { length: rows, frameOrdinalAt: index => index, orderAt: index => index + 1,
+        timestampAt: index => start + index, rawByteOffsetAt: () => 0, rawEndByteAt: () => 0,
+        getValue: (channel, index) => channel + index };
+    const inputs = ids.map(id => ({ settings: { id }, capture: { epoch: 1, dataEngine: {
+        mode: 'Data_Array', arraySource: { generation: 1, frames }, globals: {}
+    } } }));
+    const workspace = new WorkspaceChannelCapture({ mappings, holdMs: 0, waitMs: 0 }, rows, { sourceBacked: true });
+    const context = new Map(), uploaded = new Map();
+    let requests = 0;
+    const adapter = new WorkspaceSyncClient({ session: 'owner', state: 'bound', supportsAnalysis: () => true,
+        async runAnalysis(task) {
+            requests++;
+            assert.ok(task.sources.reduce((bytes, source) => bytes + source.frames.byteLength, 0) < 96 * 1048576,
+                'even when each lane fits, their combined input must fit the backend request budget');
+            const packet = encodeAnalysisJob(task);
+            assert.ok(packet.byteLength <= 96 * 1048576, 'the encoded request must fit the HTTP endpoint');
+            for (const { id, first, columns, markers, frames } of task.sources) {
+                assert.equal(first, uploaded.get(id) ?? 0);
+                uploaded.set(id, first + frames.length / (sourceFields.length + columns.length + markers.length));
+            }
+            return runWorkspace(decodeAnalysisJob(packet), context);
+        } });
+    let due;
+    do { due = await adapter.collect(workspace, inputs, start + rows); } while (due <= start + rows && requests < 10);
+    assert.equal(due, Infinity);
+    assert.ok(requests > 1);
+    assert.deepEqual([...uploaded.values()], [rows, rows]);
+    const projected = workspace.numericSource.frames;
+    for (const channel of [width - 1, 2 * width - 1]) {
+        assert.equal(projected.liveTimeBounds(Infinity, [channel]).last, start + rows - 1);
+        assert.equal(projected.rawEvents(channel).at(-1).value, width - 1 + rows - 1);
     }
 });
 
@@ -217,6 +382,24 @@ test('a synchronized timing edit applies to later frames while preserving the ea
     assert.deepEqual(raw.times, [20, 21, 27, 28]);
     assert.deepEqual(raw.values, [2, 3, 4, 5]);
     assert.ok(workspace.cursors.get('primary').timebaseChanged);
+});
+
+test('bound workspace keeps published timestamps, values and applied expiry after a prospective grid edit', async () => {
+    const context = new Map(), copy = value => decodeAnalysisJob(encodeAnalysisJob(value));
+    const adapter = new WorkspaceSyncClient({ session: 'owner', state: 'bound', supportsAnalysis: () => true,
+        async runAnalysis(task) { return copy(await runWorkspace(copy(task), context)); } });
+    const input = connected('primary'), inputs = [input.connection];
+    const workspace = new WorkspaceChannelCapture({ mappings: [mapping('primary', 1)], waitMs: 0 }, 32);
+    adapter.attach(workspace);
+    input.append(20, 2); input.append(22, 3);
+    await adapter.collect(workspace, inputs, 30);
+    const frames = workspace.numericSource.frames, cursor = frames.backendCursor;
+    workspace.changeGridForFuture({ ...workspace.settings, sampleRate: 500, holdMs: 1 });
+    input.append(26, 4);
+    await adapter.collect(workspace, inputs, 40);
+    assert.equal(frames.backendCursor.token, cursor.token);
+    assert.deepEqual(Array.from({ length: frames.length }, (_, index) => frames.timestampAt(index)), [20, 21, 22, 24, 26]);
+    assert.deepEqual(Array.from(frames.copyChannel(0)), [2, 2, 3, NaN, 4]);
 });
 
 test('paired source formulas execute in ordered batches and project results without browser evaluation', async () => {

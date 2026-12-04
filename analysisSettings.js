@@ -10,6 +10,9 @@
     const [maxWaveletTimeStride] = waveletTimeStrides(limits.maxPoints);
     const colors = limits.defaultChannelColors;
     const { maxFftOverlap } = limits;
+    const defaultFftOverlap = 50, defaultManualStftOverlap = 75;
+    const effectiveStftOverlap = ({ stftOverlap = defaultManualStftOverlap,
+        stftStepEnabled = stftOverlap !== defaultManualStftOverlap }) => stftStepEnabled ? stftOverlap : 0;
     function spectrumSegmentSize(windowPoints, overlap) {
         let size = 8;
         for (let next = 2 * size; next <= windowPoints; next *= 2) {
@@ -79,7 +82,9 @@
         freqXScale = 'hz-log', phaseUnit = 'radians', phaseUnwrap = true, phaseYAuto = true,
         phaseYMin = phaseUnit === 'radians' ? -Math.PI : -180, phaseYMax = phaseUnit === 'radians' ? Math.PI : 180,
         coherenceYAuto = false, coherenceYMin = 0, coherenceYMax = 1,
-        fftOverlap = 50, fftWindow = 'hann', fftRemoveDc = true, ...settings }, windowOptions) {
+        fftOverlap = defaultFftOverlap, fftStepEnabled = true,
+        fftUpdateOverlap = 50, fftUpdateStepEnabled = false,
+        fftWindow = 'hann', fftRemoveDc = true, ...settings }, windowOptions) {
         requireValue(Array.isArray(pairs) && pairs.length >= 1 && pairs.length <= limits.maxTotalChannels, 'XY 通道组数量无效');
         const groups = Array.from(pairs, (item, i) => {
             object(item);
@@ -95,6 +100,8 @@
         range(coherenceYMin, coherenceYMax, '相干度纵轴范围');
         requireValue(Number.isInteger(fftOverlap) && fftOverlap >= 0 && fftOverlap <= maxFftOverlap,
             '分段重叠率必须是 0 至 ' + maxFftOverlap + ' 的整数');
+        requireValue(Number.isInteger(fftUpdateOverlap) && fftUpdateOverlap >= 0 && fftUpdateOverlap <= maxFftOverlap,
+            '更新窗口重叠率必须是 0 至 ' + maxFftOverlap + ' 的整数');
         return { pairs: groups, viewMode: choice(viewMode, ['trajectory', 'gain', 'phase', 'coherence'], '绘图模式'),
             traceMode: choice(traceMode, ['line', 'points', 'both'], '轨迹样式'),
             equalAspect: flag(equalAspect), xAuto: flag(xAuto), yAuto: flag(yAuto), xMin, xMax, yMin, yMax,
@@ -106,7 +113,9 @@
             phaseUnit: choice(phaseUnit, ['degrees', 'radians'], '相位单位'), phaseUnwrap: flag(phaseUnwrap),
             phaseYAuto: flag(phaseYAuto), phaseYMin, phaseYMax,
             coherenceYAuto: flag(coherenceYAuto), coherenceYMin, coherenceYMax,
-            fftOverlap, computeWindowPoints: parseComputeWindowPoints(settings.computeWindowPoints ?? 0, windowOptions),
+            fftOverlap: flag(fftStepEnabled) ? fftOverlap : defaultFftOverlap,
+            fftUpdateOverlap, fftUpdateStepEnabled: flag(fftUpdateStepEnabled),
+            computeWindowPoints: parseComputeWindowPoints(settings.computeWindowPoints ?? 0, windowOptions),
             fftWindow: choice(fftWindow, fftWindows, 'FFT 窗函数'), fftRemoveDc: flag(fftRemoveDc) };
     }
     function normalizeHistogram({ channel: index = 0, color = '#ffffff', mode = 'fixed', scale = 'count', match = 'exact', tieBreak = 'lower', values = [0, 1],
@@ -162,7 +171,8 @@
         freezeXOnZoom = false, showEdgeHatching = true, removeDc = false, frequencyRows = 0, timeColumns = 0, timeStride = 0,
         pixelScaleMode = 'auto', pixelMin = 0, pixelMax = 1, pixelSignedMin = -1, pixelSignedMax = 1,
         yAuto = true, yMin = 1, yMax = 500, frequencyScale = !yAuto && yMin === 0 ? 'linear' : 'log',
-        stftOverlap = 75, stftWindow = 'hann', stftRemoveDc = true, stftPhaseReference = 'center',
+        stftOverlap = defaultManualStftOverlap, stftStepEnabled = stftOverlap !== defaultManualStftOverlap,
+        stftWindow = 'hann', stftRemoveDc = true, stftPhaseReference = 'center',
         stftYAuto = true, stftYMin = 1, stftYMax = 500, stftFrequencyScale = 'log',
         stftPixelScaleMode = 'auto', stftPixelMin, stftPixelMax, stftMagnitudeScale, ...settings }, windowOptions) {
         choice(basis, waveletBases.map(([value]) => value), '小波基');
@@ -205,7 +215,8 @@
             computeWindowPoints, frequencyRows, timeColumns, timeStride: timeColumns ? 0 : timeStride,
             pixelScaleMode: choice(pixelScaleMode, ['auto', 'manual'], '像素轴策略'), pixelMin, pixelMax, pixelSignedMin, pixelSignedMax,
             frequencyScale: choice(frequencyScale, ['linear', 'log'], '纵轴刻度'), yAuto: flag(yAuto), yMin, yMax,
-            stftWindowPoints, stftOverlap, stftWindow: choice(stftWindow, fftWindows, 'FFT 窗函数'), stftRemoveDc: flag(stftRemoveDc),
+            stftWindowPoints, stftOverlap, stftStepEnabled: flag(stftStepEnabled),
+            stftWindow: choice(stftWindow, fftWindows, 'FFT 窗函数'), stftRemoveDc: flag(stftRemoveDc),
             stftPhaseReference: choice(stftPhaseReference, stftPhaseReferences.map(([key]) => key), '相位参考'),
             stftFrequencyScale: choice(stftFrequencyScale, ['linear', 'log'], 'STFT 纵轴刻度'),
             stftYAuto: flag(stftYAuto), stftYMin, stftYMax,
@@ -221,6 +232,6 @@
     }
     S.AnalysisSettings = { normalize, equalEdges, spectrumSegmentSize, spectrumYRangeKey, maxFftOverlap, histogramYBounds,
         waveletBases, waveletViews, waveletCoefficientMode, waveletEdgeExtensions, isStftMode, isPhaseHeatmap,
-        stftPhaseReferences };
+        stftPhaseReferences, effectiveStftOverlap };
     if (typeof module !== 'undefined') module.exports = { AnalysisSettings: S.AnalysisSettings };
 })(globalThis);

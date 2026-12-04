@@ -216,6 +216,8 @@ test('serial source settings validate atomically and removing a disconnected sou
     config.serialSources.entries.push({ ...config.serialSources.entries[0] });
     assert.throws(() => f.app.applyConfig(config), /接收来源编号重复/);
     assert.equal(f.app.serialSources.get('serial-2'), source);
+    f.app.python.request = async () => ({ header: {} });
+    f.app.python.setState('bound');
     f.selectConnection('primary'); f.change('conn-type', 'udp'); saveSerialConfig(f);
     assert.ok(f.get('serial-source-add').closest('#serial-config-dialog'));
     assert.equal(f.get('serial-primary-bind').hidden, true);
@@ -479,6 +481,38 @@ test('global channel mapping packs two transports and exposes the same synchroni
     assert.equal(restored.app.workspaceChannels.dataEngine.globals.channelDefinitions[0].number, 3);
 });
 
+test('auto-mapping clears retained data from every source and starts with fresh samples', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    f.change('chk-header', false); f.change('chk-footer', false); f.change('data-type', 'uint8');
+    await f.app.engineView.apply();
+    addSerial(f);
+    f.selectConnection('serial-2', 'engine-parsing');
+    f.change('engine-mode', 'Data_Array'); f.change('chk-header', false); f.change('chk-footer', false);
+    f.change('data-type', 'uint8'); await f.app.engineView.apply();
+    f.click('serial-manager-close'); f.click('workspace-channel-auto-map');
+    const { service, workspaceChannels, serialSources, widgets } = f.app;
+    const secondary = serialSources.get('serial-2').capture;
+    const wave = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    service.receive(Uint8Array.of(23), { timestamp: 1000 });
+    secondary.receive(Uint8Array.of(9), { timestamp: 1000 });
+    await f.tick(20);
+    assert.equal(wave.source.frames.getValue(0, 0), 23);
+    assert.equal(wave.source.frames.getValue(1, 0), 9);
+
+    f.click('workspace-channel-auto-map');
+    assert.deepEqual([service.history.endByte, secondary.history.endByte, wave.source.frames.length], [0, 0, 0]);
+    assert.deepEqual(Array.from(workspaceChannels.mappings, entry => entry.sourceId), ['primary', 'serial-2']);
+    await f.tick(20);
+    assert.equal(wave.source.frames.length, 0, 'pending synchronization must not replay the cleared samples');
+
+    service.receive(Uint8Array.of(42), { timestamp: 2000 });
+    secondary.receive(Uint8Array.of(17), { timestamp: 2000 });
+    await f.tick(20);
+    assert.equal(wave.source.frames.timestampAt(0), 2000);
+    assert.equal(wave.source.frames.getValue(0, 0), 42);
+    assert.equal(wave.source.frames.getValue(1, 0), 17);
+});
+
 test('global waveforms receive aligned batches while painting is deferred and another widget is active', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     addSerial(f);
@@ -574,7 +608,7 @@ test('zoomed live workspace follows both native traces while the synchronous gri
     }
 });
 
-test('source timebase settings update retained samples atomically and survive configuration reload', async t => {
+test('source timebase edits retain history with parser rebuilding enabled and survive configuration reload', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     f.change('chk-header', false); f.change('chk-footer', false);
     f.change('data-type', 'uint8'); f.change('channels-count', '2');
@@ -588,6 +622,7 @@ test('source timebase settings update retained samples atomically and survive co
     assert.deepEqual(Array.from(previous.rawTraceAt(0, 0, previous.length).times), [1000, 1000, 1000]);
     const raw = [service.history.endByte, service.epoch, service.numericSource.frames.length];
     f.click('serial-manager-open'); f.selectConnection('primary');
+    assert.equal(f.get('rebuild-history').checked, true);
     f.change('channel-timebase-mode', 'fixed');
     f.change('channel-timebase-rate', '1000');
     const single = f.app.widgets.create({ type: 'wave' });
@@ -595,10 +630,10 @@ test('source timebase settings update retained samples atomically and survive co
     assert.equal(wave.source.frames, previous);
     await f.tick(100);
     const frames = wave.source.frames;
-    assert.notEqual(frames, previous);
+    assert.equal(frames, previous);
     const trace = frames.rawTraceAt(0, 0, frames.length);
-    assert.deepEqual(Array.from(trace.times), [998, 999, 1000]);
-    assert.equal(frames.getValue(0, 2), 13);
+    assert.deepEqual(Array.from(trace.times), [1000, 1000, 1000]);
+    assert.equal(frames.getValue(0, 0), 13);
     assert.equal(single.view.timeXUnit, 's');
     assert.equal(single.view.sampleRateHz, 1000);
     assert.deepEqual([service.history.endByte, service.epoch, service.numericSource.frames.length], raw);
@@ -682,26 +717,23 @@ test('cross-connection time navigation uses timestamps and applies a signed mill
     assert.equal(restored.get('serial-config-offset').value, '-999');
 });
 
-test('serial and multiple network sources connect, receive and send independently', async t => {
-    const f = bootApplication(); t.after(() => f.app.dispose());
-    const port = makePort(), sockets = [];
-    f.context.navigator.serial = { requestPort: async () => port, getPorts: async () => [port] };
-    f.context.WebSocket = class {
-        static OPEN = 1;
-        static CLOSING = 2;
-        constructor(url) {
-            this.readyState = 0; this.sent = [];
-            if (url.endsWith('/serial')) queueMicrotask(() => this.onerror());
-            else sockets.push(this);
-        }
-        send(value) { this.sent.push(value); }
-        close() { this.readyState = this.constructor.CLOSING; }
-        open() { this.readyState = this.constructor.OPEN; this.onopen(); }
-        receive(data) { this.onmessage({ data }); }
+test('one backend session isolates serial and network receive and send', async t => {
+    const f = bootApplication({ version: 3, global: { pythonSerialPath: 'COM3' }, widgets: [] });
+    t.after(() => f.app.dispose());
+    const requests = [];
+    const { python } = f.app;
+    let fail = false;
+    const receive = (source, event, bytes) => python.sources.get(source)
+        .receive({ stream: source, event, timestamp: Date.now() }, Uint8Array.from(bytes));
+    python.request = async (request, bytes) => {
+        requests.push(request);
+        if (request.cmd === 'open' && fail && request.source !== 'serial-3') throw new Error('offline');
+        if (request.cmd === 'send') receive(request.source, 'tx', bytes);
+        return { header: { stream: request.source } };
     };
+    python.setState('bound');
 
     f.click('serial-manager-open');
-    await chooseSerial(f);
     addSerial(f, { 'serial-config-name': 'TCP source', 'conn-type': 'tcp-client', 'net-port': '9001' });
     addSerial(f, { 'serial-config-name': 'UDP source', 'conn-type': 'udp', 'net-port': '9002', 'net-local': '9003' });
     assert.equal(f.get('serial-2-bind').hidden, true);
@@ -709,19 +741,15 @@ test('serial and multiple network sources connect, receive and send independentl
     f.click('serial-manager-close');
 
     f.click('btn-connect'); await f.tick(1);
-    assert.equal(sockets.length, 2);
-    for (const socket of sockets) socket.open();
-    assert.deepEqual(sockets.map(socket => JSON.parse(socket.sent[0])), [
-        { cmd: 'connect', mode: 'tcp-client', host: '127.0.0.1', port: 9001 },
-        { cmd: 'connect', mode: 'udp', host: '127.0.0.1', port: 9002, localPort: 9003 }
+    const opened = requests.filter(({ cmd }) => cmd === 'open');
+    assert.deepEqual(opened.map(({ source, settings }) => [source, settings.mode, settings.path ?? settings.port]), [
+        ['primary', 'serial', 'COM3'], ['serial-2', 'tcp-client', 9001], ['serial-3', 'udp', 9002]
     ]);
-    sockets[0].receive('{"event":"connected"}');
-    sockets[1].receive('{"event":"listening"}');
-    await f.tick(1);
+    assert.equal(opened[2].settings.localPort, 9003);
     assert.match(f.get('connection-status').textContent, /3\s*\/\s*3/);
-    port.receive([11]);
-    sockets[0].receive(Uint8Array.of(22, 23).buffer);
-    sockets[1].receive(Uint8Array.of(33, 34, 35).buffer);
+    receive('primary', 'bytes', [11]);
+    receive('serial-2', 'bytes', [22, 23]);
+    receive('serial-3', 'bytes', [33, 34, 35]);
     await f.tick(1);
     const tcp = f.app.serialSources.get('serial-2'), udp = f.app.serialSources.get('serial-3');
     assert.equal(f.app.service.history.endByte, 1);
@@ -730,15 +758,14 @@ test('serial and multiple network sources connect, receive and send independentl
 
     f.change('send-connection-source', 'serial-3'); f.change('send-input', 'AB');
     f.click('btn-send'); await f.tick(1);
-    assert.deepEqual([...sockets[1].sent[1]], [0xab]);
-    assert.equal(sockets[0].sent.length, 1);
+    assert.deepEqual(requests.filter(({ cmd }) => cmd === 'send').map(({ source }) => source), ['serial-3']);
     assert.equal(tcp.capture.txFrames.length, 0);
     assert.deepEqual([...udp.capture.txFrames.rawBytesAt(0)], [0xab]);
 
     f.click('serial-manager-open'); f.click('serial-3-connect'); await f.tick(1);
     assert.equal(udp.connected, false);
     assert.equal(tcp.connected, true);
-    assert.equal(port.closed, 0);
+    assert.equal(requests.some(({ cmd, source }) => cmd === 'close' && source === 'primary'), false);
     const config = f.app.getConfig();
     const restored = bootApplication(config); t.after(() => restored.app.dispose());
     assert.equal(restored.app.serialSources.get('serial-2').settings.mode, 'tcp-client');
@@ -763,14 +790,11 @@ test('serial and multiple network sources connect, receive and send independentl
 
     await f.tick(1);
     assert.equal(f.get('btn-connect').disabled, false);
-    delete f.context.navigator.serial;
+    fail = true;
     f.click('btn-connect'); await f.tick(1);
-    assert.equal(sockets.length, 4);
-    sockets[2].open(); sockets[3].open();
-    assert.deepEqual(JSON.parse(sockets[3].sent[0]), { cmd: 'connect', mode: 'tcp-server', port: 9004, localPort: 9004 });
-    sockets[2].receive('{"event":"error","msg":"offline"}');
-    sockets[3].receive('{"event":"listening"}');
-    await f.tick(1);
+    const retry = requests.find(({ cmd, settings }) => cmd === 'open' && settings.mode === 'tcp-server');
+    assert.equal(retry.settings.port, 9004);
+    assert.equal(retry.settings.localPort, 9004);
     assert.match(f.get('connection-status').textContent, /1\s*\/\s*3/);
     assert.match(f.get('serial-2-status').textContent, /offline/);
     assert.equal(udp.connected, true);
@@ -825,12 +849,13 @@ test('a secondary custom protocol decodes and exports its own fields without cha
     assert.equal(await f.app.exportWidgetData(), true);
     assert.match(await f.blobs.at(-1).text(), /temperature=1100/);
     f.click('workspace-channel-auto-map');
+    secondary.receive(Uint8Array.of(170, 1, 0xb0, 0x04), { timestamp: 2000 });
     await f.tick(30);
     const capture = f.app.workspaceChannels;
     const index = capture.mappings.findIndex(entry => entry.sourceId === 'serial-2');
     assert.ok(index >= 0);
     const frames = capture.numericSource.frames;
-    assert.equal(frames.getValue(index, 0), 1100);
+    assert.equal(frames.getValue(index, 0), 1200);
     assert.equal(frames.provenanceAt(index, 0).sourceId, 'serial-2');
     f.change('send-connection-source', 'serial-2');
     assert.equal(f.app.protocolSession.getProtocol(schema.id)?.id, schema.id);
@@ -852,7 +877,7 @@ test('adding a source immediately shows its parameters in the communication tab'
     assert.equal(f.get('serial-source-nav').querySelector('[aria-current="true"]').getAttribute('aria-controls'), 'serial-2-details');
 });
 
-test('all five connection modes apply and save immediately without committing other fields', async t => {
+test('Web trial modes apply and save immediately without committing other fields', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     f.click('serial-manager-open');
     for (const id of ['primary', 'serial-2']) {
@@ -860,23 +885,22 @@ test('all five connection modes apply and save immediately without committing ot
         const savedMode = () => id === 'primary' ? f.app.getConfig().global.connType : f.app.serialSources.get(id).settings.mode;
         const prefix = id === 'primary' ? 'serial-primary' : id;
         f.change('serial-baud', '1250000');
-        for (const mode of ['bridge-serial', 'tcp-client', 'tcp-server', 'udp', 'serial']) {
+        f.get('conn-type').options.filter(option => ['tcp-client', 'tcp-server', 'udp'].includes(option.value))
+            .forEach(option => assert.equal(option.disabled, true));
+        for (const mode of ['microphone', 'serial']) {
             f.change('conn-type', mode);
             assert.equal(savedMode(), mode);
             assert.equal(f.get(prefix + '-connect').disabled, false);
-            assert.equal(f.get(prefix + '-bind').hidden, !['serial', 'bridge-serial'].includes(mode));
+            assert.equal(f.get(prefix + '-bind').hidden, mode !== 'serial');
         }
         assert.equal(f.get('serial-baud').value, '1250000');
         assert.equal(id === 'primary' ? Number(f.app.getConfig().global.serialBaud) : f.app.serialSources.get(id).settings.baudRate, 115200);
     }
-    f.change('conn-type', 'bridge-serial');
+    f.change('conn-type', 'microphone');
     await f.app.flushConfig();
     const saved = JSON.parse(f.storage.get('serialplot_v3_config'));
-    assert.equal(saved.serialSources.entries[0].mode, 'bridge-serial');
+    assert.equal(saved.serialSources.entries[0].mode, 'microphone');
     assert.equal(saved.serialSources.entries[0].baudRate, 115200);
-    assert.match(f.get('serial-mode-help').textContent, /休眠/);
-    assert.match(f.get('serial-mode-help').textContent, /start-bridge\.bat/);
-    assert.match(f.get('serial-mode-help').textContent, /start-bridge\.sh/);
 });
 
 test('serial configuration is a draft until saved and connected ports keep their link settings', async t => {
@@ -908,7 +932,7 @@ test('serial configuration is a draft until saved and connected ports keep their
     assert.equal(dialog().open, true);
     assert.equal(f.get('serial-config-form').hidden, false);
     assert.equal(f.app.serialSources.size, 1);
-    assert.match(f.get('serial-config-status').textContent, /Bridge/);
+    assert.match(f.get('python-backend-status').textContent, /Web 试用版/);
     assert.equal(selections, 0);
     assert.match(f.get('serial-2-summary').textContent, /1,250,000.*8N1/);
 
@@ -1229,8 +1253,8 @@ test('pausing serial and microphone capture keeps the resumed global waveform on
     assert.equal(wave.view._drawState?.aligned.last, start + 22,
         'discarded microphone frames must not push both selected serial traces outside the live window');
     const frames = workspace.numericSource.frames;
-    assert.deepEqual(Array.from(frames.events.get(0), event => event.value), [20, 21, 22, 23]);
-    assert.deepEqual(Array.from(frames.events.get(1), event => event.value), [40, 41, 42, 43]);
+    assert.deepEqual(Array.from(frames.rawEvents(0), event => event.value), [20, 21, 22, 23]);
+    assert.deepEqual(Array.from(frames.rawEvents(1), event => event.value), [40, 41, 42, 43]);
     assert.deepEqual(Array.from(audio.capture.dataEngine.pcmSource.frames.copyChannel(0)), [1, 2]);
 });
 
@@ -1274,6 +1298,8 @@ test('the global wave keeps its five-second window while a new synchronization r
     };
     assertFullWindow(48000);
 
+    f.change('workspace-rebuild-sync-history', true);
+    assert.equal(f.get('history-rebuild-progress').hidden, true, 'switching the preference alone does not replay data');
     f.change('workspace-sample-rate', '1000');
     f.get('workspace-grid-settings').dispatchEvent({ type: 'pointerleave' });
     assert.equal(workspace.sampleRate, 1000);
@@ -1286,6 +1312,37 @@ test('the global wave keeps its five-second window while a new synchronization r
     workspace.finishAlignmentReplay(rebuilt);
     assert.equal(view.frames.sampleRate, 1000);
     assertFullWindow(1000);
+});
+
+test('sync grid parameter edits preserve published rows by default and save their rebuild preference', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    f.change('channels-count', '2');
+    await f.app.engineView.apply();
+    const { workspaceChannels: workspace } = f.app;
+    workspace.configure({ mappings: [
+        { sourceId: 'primary', channelId: 'raw:1', number: 1, name: 'A', color: '#ff0000' },
+        { sourceId: 'primary', channelId: 'raw:2', number: 2, name: 'B', color: '#00ff00' }
+    ], channelDefinitions: [{ number: 3, type: 'formula', expression: 'CH00001 + CH00002' }] });
+    workspace.ingest([{ time: 100, values: [[0, 1], [1, 2]], origin: {} },
+        { time: 102, values: [[0, 5]], origin: {} }]);
+    const frames = workspace.numericSource.frames, before = Array.from(frames.copyChannel(2));
+    assert.deepEqual(before, [3, 3, 7]);
+    assert.equal(f.get('workspace-rebuild-sync-history').checked, false);
+    f.change('workspace-sample-rate', '500');
+    f.change('workspace-hold-ms', '1');
+    f.get('workspace-grid-settings').dispatchEvent({ type: 'pointerleave' });
+    assert.equal(workspace.numericSource.frames, frames);
+    assert.equal(f.get('history-rebuild-progress').hidden, true);
+    workspace.ingest([{ time: 106, values: [[0, 9], [1, 3]], origin: {} }]);
+    assert.deepEqual(Array.from({ length: frames.length }, (_, index) => frames.timestampAt(index)), [100, 101, 102, 104, 106]);
+    assert.deepEqual(Array.from(frames.copyChannel(1)), [2, 2, 2, NaN, 3]);
+    assert.deepEqual(Array.from(frames.copyChannel(2)).slice(0, before.length), before);
+
+    f.change('workspace-rebuild-sync-history', true);
+    f.get('workspace-grid-settings').dispatchEvent({ type: 'pointerleave' });
+    assert.equal(f.app.getConfig().workspaceChannels.rebuildSyncHistory, true);
+    const restored = bootApplication(f.app.getConfig()); t.after(() => restored.app.dispose());
+    assert.equal(restored.get('workspace-rebuild-sync-history').checked, true);
 });
 
 function changeVisibility(f, hidden) {
@@ -1362,7 +1419,7 @@ test('visible-only capture skips hidden data for both sources and resumes with f
         const frames = capture.numericSource.frames;
         assert.equal(frames.length, initialFrames[index] + 1);
         assert.equal(frames.getValue(0, frames.length - 1), 130 + index);
-        const events = f.wave.source.frames.events.get(index);
+        const events = f.wave.source.frames.rawEvents(index);
         assert.equal(events.at(-1).value, 130 + index, 'the global waveform resumes at the new sample');
         assert.equal(events.at(-1).origin.alignedTime, now - 1500, 'only the interval after the grace period is folded');
         assert.equal(Array.from(events).some(entry => entry.value === 222), false);
@@ -1456,109 +1513,11 @@ test('source alignment reports unread frames evicted before the cursor caught up
     const workspace = f.app.workspaceChannels;
     assert.equal(workspace.cursors.get('primary').evictedUnread, 1600);
     assert.equal(workspace.cursors.get('serial-2').evictedUnread, 1600);
-    for (const list of workspace.numericSource.frames.events.values())
+    for (const channel of [0, 1]) {
+        const list = workspace.numericSource.frames.rawEvents(channel);
         assert.ok(Array.from(list).some(event => event.origin?.breakBefore), 'the retained suffix starts a new trace segment');
+    }
     assert.match(f.get('sidebar-timebase-state').textContent, /1[,， ]?600/);
     assert.match(f.get('channel-timebase-state').textContent, /1[,， ]?600/);
     assert.equal(workspace.numericSource.frames.liveTimeBounds(1000).last, f.start + 2700);
-});
-
-test('explicit Bridge mode binds and connects two independent serial sources', async t => {
-    const f = bootApplication();
-    t.after(() => f.app.dispose());
-    const ports = ['COM3', 'COM518'].map((path, index) => ({ path, label: path, identity: String(index + 1).repeat(64) }));
-    const opened = [];
-    let nativePrompts = 0, bridgeStatus = { serial: true };
-    const webPort = makePort();
-    f.context.navigator.serial = { getPorts: async () => [webPort], requestPort: async () => { nativePrompts++; return webPort; } };
-    f.S.BridgeSerialEngine = class {
-        backend = 'bridge';
-        static async probe() { return bridgeStatus; }
-        static async ports(token) { assert.equal(token, 'test-access'); return ports; }
-        onData(callback) { this.callback = callback; }
-        onStatusChange(callback) { this.status = callback; }
-        async connect(settings, binding, token) {
-            assert.equal(token, 'test-access');
-            if (!bridgeStatus?.serial) throw new Error('Bridge 串口不可用');
-            this.binding = binding;
-            opened.push([binding.path, settings.baudRate]);
-            this.status(true);
-        }
-        async disconnect() { this.status(false); }
-        async send() {}
-        dispose() {}
-    };
-    f.click('serial-manager-open'); await f.tick();
-    assert.match(f.get('serial-config-status').textContent, /Bridge 已运行/);
-    await chooseSerial(f);
-    assert.equal(nativePrompts, 1, 'Web mode uses the browser even when Bridge is running');
-    f.click('serial-primary-connect'); await waitForConnectionButton(f, 'serial-primary-connect');
-    f.change('conn-type', 'bridge-serial');
-    assert.equal(f.get('serial-primary-bind').disabled, false);
-    assert.equal(f.app.getConfig().global.connType, 'bridge-serial', f.get('engine-status').textContent);
-    addSerial(f, { 'conn-type': 'bridge-serial', 'serial-baud': '1250000' });
-    async function bind(id, path) {
-        f.selectConnection(id);
-        f.click(id === 'primary' ? 'serial-primary-bind' : id + '-bind');
-        await f.tick();
-        const chooser = f.get('bridge-serial-binding');
-        assert.equal(chooser.tagName, 'DIALOG');
-        assert.equal(chooser.open, true);
-        assert.equal(chooser.closest('#serial-config-dialog'), null);
-        assert.equal(f.get('serial-config-status').parentElement, f.get('serial-config-form'));
-        f.change('bridge-serial-token', 'test-access');
-        f.get('bridge-serial-token').dispatchEvent({ type: 'keydown', key: 'Enter' });
-        await f.tick();
-        assert.equal(f.get('bridge-serial-connect').disabled, true);
-        f.change('bridge-serial-port', path);
-        f.click('bridge-serial-connect'); await f.tick();
-        assert.equal(chooser.open, false);
-    }
-    f.selectConnection('primary');
-    f.click('serial-primary-bind');
-    f.get('bridge-serial-binding').dispatchEvent({ type: 'cancel' });
-    assert.equal(f.get('bridge-serial-binding').open, false);
-    assert.equal(f.get('serial-config-dialog').open, true);
-    await bind('primary', 'COM3');
-    await bind('serial-2', 'COM518');
-    assert.equal(nativePrompts, 1);
-    assert.deepEqual(opened, [['COM3', 115200], ['COM518', 1250000]]);
-    const config = f.app.getConfig();
-    assert.deepEqual(Array.from(config.serialSources.bridgeBindings, binding => [binding.id, binding.path]),
-        [['primary', 'COM3'], ['serial-2', 'COM518']]);
-    assert.equal(JSON.stringify(config).includes('test-access'), false);
-    assert.match(f.get('serial-2-summary').textContent, /Bridge.*COM518/);
-    const secondary = f.app.serialSources.get('serial-2');
-    secondary.adapter.callback(Uint8Array.of(5, 18));
-    assert.equal(secondary.capture.history.endByte, 2);
-    assert.equal(f.app.service.history.endByte, 0);
-    assert.equal(await f.app.sendController.sendBytes(Uint8Array.of(0x5a)), true);
-    assert.equal(f.app.service.stats.txBytes, 1);
-    f.click('serial-2-connect'); await f.tick();
-    assert.equal(secondary.connected, false);
-    assert.match(f.get('serial-primary-status').textContent, /已连接/);
-    f.change('conn-type', 'udp');
-    assert.equal(f.S.WidgetConfig.validateWorkspaceConfig(f.app.getConfig()).serialSources.bridgeBindings[1].path, 'COM518');
-    f.change('conn-type', 'bridge-serial');
-    assert.equal(f.get('serial-2-bind').textContent, '重新绑定');
-    f.click('btn-connect'); await f.tick();
-    assert.equal(secondary.connected, true);
-    assert.equal(opened.at(-1)[0], 'COM518');
-    assert.equal(config.global.connType, 'bridge-serial');
-    assert.equal(config.serialSources.entries[0].mode, 'bridge-serial');
-    assert.equal(f.S.WidgetConfig.validateWorkspaceConfig(config).serialSources.bridgeBindings.length, 2);
-    f.click('serial-manager-close');
-    bridgeStatus = { serial: false };
-    f.click('serial-manager-open'); await f.tick();
-    assert.match(f.get('serial-config-status').textContent, /仅提供 TCP \/ UDP/);
-    f.click('serial-manager-close');
-    bridgeStatus = null;
-    f.click('serial-manager-open'); await f.tick();
-    assert.match(f.get('serial-config-status').textContent, /Bridge 未响应/);
-    f.click('serial-2-connect'); await f.tick();
-    f.click('serial-2-connect'); await f.tick();
-    assert.match(f.get('serial-2-status').textContent, /Bridge 串口不可用/);
-    assert.equal(secondary.connected, false);
-    f.click('serial-2-bind'); await f.tick();
-    assert.equal(nativePrompts, 1, 'Bridge mode never opens the Web Serial chooser');
 });

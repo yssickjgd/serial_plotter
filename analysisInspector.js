@@ -305,32 +305,43 @@
             }
             this.xyAxisRange(yAxis, '纵轴', settingsApi.spectrumYRangeKey(settings));
 
+            const welch = this.group(this.display, 'Welch配置');
+            welch.classList.add('welch-config');
+            this.overlapField(welch, 'fftUpdateStepEnabled', 'fftUpdateOverlap', null, {
+                label: '整窗更新重叠率',
+                disabledHint: '收到新的配对数据且计算空闲时，使用最新整窗。',
+                enabledHint: '从上次提交的窗口末端起，新增配对点数达到整窗点数减去重叠点数时，使用最新整窗。'
+            });
+
             const fft = this.group(this.display, 'FFT 设置');
-            const overlap = this.overlapField(fft, 'fftOverlap');
-            const field = overlap.parentElement.parentElement;
-            const overlapHint = this.element('p', 'hint-text',
-                '相邻 FFT 窗口复用的样本比例，两路使用相同的分段位置。重叠率须低于 100%，分段窗口才能向前移动。为控制实时计算开销，本程序上限为 ' + settingsApi.maxFftOverlap + '%。');
-            overlapHint.id = 'xy-fftOverlap-hint';
-            field.append(overlapHint);
-            overlap.setAttribute('aria-describedby', overlapHint.id);
-            field.querySelector('#xy-fftOverlap-slider').setAttribute('aria-describedby', overlapHint.id);
+            this.overlapSlider(fft, 'fftOverlap', {
+                label: 'FFT 分段重叠率',
+                enabledHint: '同一整窗内相邻 FFT 分段复用的采样点比例，按单段的采样点数计算。'
+            });
             this.waveformProperty(fft, 'fftWindow', 'plot-fft-window');
             this.property(fft, 'fftRemoveDc', '频域去直流', 'checkbox');
             const points = resolveComputeWindowPoints(this.options.windowPoints ?? 0, settings.computeWindowPoints);
             const size = settingsApi.spectrumSegmentSize(points, settings.fftOverlap);
             const segment = this.options.windowPoints ? '每段最多 ' + size + ' 点。' : '';
             fft.append(this.element('p', 'hint-text',
-                '每段长度按计算窗口采样点数和重叠率自动计算。' + segment + '样本不足时自动缩短，至少需凑齐 2 个完整分段。'));
+                '每段长度按计算窗口采样点数和分段重叠率自动计算。' + segment + '样本不足时自动缩短，至少需凑齐 2 个完整分段。'));
         }
-        overlapField(parent, key) {
+        overlapField(parent, stepKey, key, effectiveOverlap, options = {}) {
+            this.property(parent, stepKey, '按重叠率步进', 'checkbox');
+            if (this.settings[stepKey]) this.overlapSlider(parent, key, options);
+            else parent.append(this.element('p', 'hint-text',
+                options.disabledHint ?? '自动使用 ' + effectiveOverlap + '% 重叠。'));
+        }
+        overlapSlider(parent, key, { label = '分段重叠率',
+            enabledHint = '相邻窗口复用的样本比例。重叠率须低于 100%，以便窗口向前移动。' } = {}) {
             const id = this.widget.type + '-' + key;
             const apply = value => { if (value !== this.settings[key]) this.update({ [key]: value }); };
-            const overlap = this.field(parent, id, '分段重叠率（%）', 'number', this.settings[key], apply);
+            const overlap = this.field(parent, id, label + '（%）', 'number', this.settings[key], apply);
             overlap.min = '0'; overlap.max = String(settingsApi.maxFftOverlap); overlap.step = '1';
             const slider = this.element('input');
             slider.type = 'range'; slider.id = id + '-slider';
             slider.min = overlap.min; slider.max = overlap.max; slider.step = overlap.step; slider.value = overlap.value;
-            slider.setAttribute('aria-label', '分段重叠率滑块（%）');
+            slider.setAttribute('aria-label', label + '滑块（%）');
             const field = overlap.parentElement, row = this.element('div', 'range-number-controls');
             row.append(slider, overlap); field.append(row);
             slider.addEventListener('input', () => { overlap.value = slider.value; });
@@ -339,7 +350,11 @@
                 const value = readNumericInput(overlap);
                 if (Number.isInteger(value) && value >= 0 && value <= settingsApi.maxFftOverlap) slider.value = overlap.value;
             });
-            return overlap;
+            const hint = this.element('p', 'hint-text', enabledHint + '上限为 ' + settingsApi.maxFftOverlap + '%。');
+            hint.id = id + '-hint';
+            field.append(hint);
+            overlap.setAttribute('aria-describedby', hint.id);
+            slider.setAttribute('aria-describedby', hint.id);
         }
         wavelet(content) {
             const settings = this.settings;
@@ -386,7 +401,10 @@
                 (phase ? '色相表示相位。' : '') + '亮度按原始幅值线性映射。'));
             else if (phase) pixels.append(this.element('p', 'hint-text', '色相表示相位。像素轴按幅度调整亮度。'));
             const fft = this.group(this.display, 'STFT 设置');
-            this.overlapField(fft, 'stftOverlap');
+            this.overlapField(fft, 'stftStepEnabled', 'stftOverlap', settingsApi.effectiveStftOverlap(settings), {
+                disabledHint: '收到新样点且计算空闲时，使用最新完整窗口。',
+                enabledHint: '新增点数达到窗口点数减去重叠点数时，使用最新完整窗口。'
+            });
             this.waveformProperty(fft, 'stftWindow', 'plot-fft-window');
             this.property(fft, 'stftRemoveDc', '频域去直流', 'checkbox');
             if (phase) this.property(fft, 'stftPhaseReference', '相位参考', settingsApi.stftPhaseReferences);

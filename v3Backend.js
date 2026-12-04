@@ -3,18 +3,13 @@
     const HEADER_LIMIT = 65536;
     let textEncoder, textDecoder;
 
-    function usesPythonWorkspace(location) {
-        return ['file:', 'http:', 'https:'].includes(location?.protocol) &&
-            !['legacy', 'v2'].includes(new URLSearchParams(location.search).get('engine'));
-    }
-
     function pythonWorkspaceAddress(value) {
         let address;
         try { address = new URL(value); } catch { /* Report the same local-address error below. */ }
         if (address?.protocol !== 'http:' || !['127.0.0.1', '[::1]', 'localhost'].includes(address.hostname) ||
             address.username || address.password)
-            throw new Error('请输入终端显示的本机 本地后端地址');
-        return new URL('/?engine=v3&login=1', address.origin);
+            throw new Error('请输入终端显示的本地后端地址');
+        return new URL('/?engine=v3', address.origin);
     }
 
     function encodeV3Packet(header, bytes, { align = false } = {}) {
@@ -202,6 +197,7 @@
                 this.protocolKernel = reply.protocolKernel === true;
                 this.rawFollowKernel = reply.rawFollowKernel === true;
                 this.strictCaptureProjection = reply.strictCaptureProjection === true;
+                this.workspaceCaptureReads = reply.workspaceCaptureReads === true;
                 this.captureArchive = Boolean(reply.captureReplay);
                 this.captureRetention = reply.captureReplay?.retention === true;
                 this.captureFeed = reply.captureReplay?.feed === true;
@@ -804,7 +800,7 @@
     }
 
     const exports = { PythonBackendClient, PythonSource, PythonWaveletBackend, decodeV3Packet, encodeV3Packet,
-        decodeAnalysisJob, encodeAnalysisJob, usesPythonWorkspace, pythonWorkspaceAddress };
+        decodeAnalysisJob, encodeAnalysisJob, pythonWorkspaceAddress };
     Object.assign(root.SerialPlotter ??= {}, exports);
     if (typeof module !== 'undefined') module.exports = exports;
 })(globalThis);

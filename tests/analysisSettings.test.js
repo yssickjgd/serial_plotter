@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { AnalysisSettings: { normalize, equalEdges, spectrumSegmentSize } } = require('../analysisSettings');
+const { AnalysisSettings: { normalize, equalEdges, spectrumSegmentSize, effectiveStftOverlap } } = require('../analysisSettings');
 const { bootArrayApplication } = require('./helpers/widgetAppHarness');
 
 test('wavelet families and compatible coefficient views persist in workspace settings', () => {
@@ -199,6 +199,54 @@ test('XY derives a stable power-of-two segment length from window samples and ov
     assert.equal(spectrumSegmentSize(3072, 50), 2048);
     assert.equal(spectrumSegmentSize(3072, 0), 1024);
     assert.equal(spectrumSegmentSize(65536, 75), 32768);
+});
+test('legacy Lissajous Welch settings and independent update overlap survive workspace import and export', t => {
+    const f = bootArrayApplication(); t.after(() => f.app.dispose());
+    const widget = f.app.widgets.create({ type: 'xy', settings: {
+        viewMode: 'phase', fftOverlap: 0, fftWindow: 'hamming', fftRemoveDc: false
+    } });
+    const settingsIn = config => config.widgets.find(item => item.id === widget.id).settings;
+    const workspace = () => JSON.parse(JSON.stringify(f.app.getConfig()));
+    const read = () => f.app.widgets.widgets.get(widget.id).settings;
+    const legacy = workspace();
+    for (const key of ['fftStepEnabled', 'fftUpdateStepEnabled', 'fftUpdateOverlap']) delete settingsIn(legacy)[key];
+    f.app.applyConfig(legacy);
+    assert.deepEqual([read().fftOverlap, read().fftWindow, read().fftRemoveDc,
+        read().fftUpdateStepEnabled, read().fftUpdateOverlap], [0, 'hamming', false, false, 50]);
+    const keys = ['fftOverlap', 'fftUpdateStepEnabled', 'fftUpdateOverlap'];
+    for (const [enabled, segment, update, expected] of [[false, 75, 0, 50], [true, 0, 75, 0], [true, 75, 0, 75]]) {
+        const custom = workspace();
+        Object.assign(settingsIn(custom), { fftStepEnabled: enabled, fftOverlap: segment,
+            fftUpdateStepEnabled: true, fftUpdateOverlap: update });
+        f.app.applyConfig(custom);
+        const exported = workspace();
+        assert.equal(Object.hasOwn(settingsIn(exported), 'fftStepEnabled'), false);
+        f.app.applyConfig(exported);
+        assert.deepEqual(keys.map(key => read()[key]), [expected, true, update]);
+    }
+    for (const invalid of [{ fftUpdateOverlap: -1 }, { fftUpdateOverlap: 76 }, { fftUpdateOverlap: 0.5 },
+        { fftUpdateOverlap: '50' }, { fftUpdateStepEnabled: 'false' }]) {
+        assert.throws(() => normalize('xy', invalid));
+    }
+});
+test('Lissajous validates the retired switch when importing older settings', () => {
+    assert.throws(() => normalize('xy', { fftStepEnabled: 'false' }), /Boolean/);
+});
+test('STFT keeps the manual overlap while disabled and restores legacy explicit values', () => {
+    const defaults = normalize('wavelet', {});
+    assert.equal(effectiveStftOverlap(defaults), 0);
+    assert.equal(defaults.stftOverlap, 75);
+    const legacyDefault = normalize('wavelet', { stftOverlap: 75 });
+    assert.equal(legacyDefault.stftStepEnabled, false);
+    assert.equal(effectiveStftOverlap(legacyDefault), 0);
+
+    const custom = normalize('wavelet', { stftOverlap: 40 });
+    assert.equal(custom.stftStepEnabled, true);
+    assert.equal(effectiveStftOverlap(custom), 40);
+    const disabled = normalize('wavelet', { ...custom, stftStepEnabled: false });
+    assert.equal(disabled.stftOverlap, 40);
+    assert.equal(effectiveStftOverlap(disabled), 0);
+    assert.equal(effectiveStftOverlap(normalize('wavelet', { ...disabled, stftStepEnabled: true })), 40);
 });
 test('equal edges span opposite extremes without overflow and reject collapsed interior bins', () => {
     assert.deepEqual(equalEdges(-Number.MAX_VALUE, Number.MAX_VALUE, 2), [-Number.MAX_VALUE, 0, Number.MAX_VALUE]);

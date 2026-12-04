@@ -39,10 +39,10 @@
 | `workspaceTools.js` / `monitorSearch.js` / `frameNavigation.js` | 当前激活控件的定位、异步搜索及原始字节区间跨视图映射 |
 | `exportSettingsView.js` / `csvExport.js` / `captureExport.js` | 数据来源与格式独立的导出选项、通道选择及分块文件写入 |
 | `exportParsing.js` / `textEncoder.js` | 导出副本的流式数值/文本断帧、独立运算状态、分批字符编码与严格输出校验 |
-| `serialEngine.js` / `netEngine.js` / `sendController.js` | 通讯、连接收尾、全局发送和定时发送生命周期 |
+| `serialEngine.js` / `sendController.js` | 通讯、连接收尾、全局发送和定时发送生命周期 |
 | `commandLibrary.js` / `commandRunner.js` / `commandSendView.js` | 可持久化的多层指令树、发送前校验、顺序执行与取消，以及一键发送编辑界面；共用 SendController 串行写入与 TX 记录 |
 | `configValidation.js` / `configView.js` / `configStore.js` | 兼容旧配置字段及通用校验和保存工具 |
-| `bridge.js` / `bridgeSession.js` | 本地 WebSocket 至 TCP/UDP 的二进制数据转发 |
+| `backend/node_service.cjs` / `backend/node_transport.cjs` | 本地会话、串口、TCP、UDP 和音频通信 |
 
 ## 采集与共享
 

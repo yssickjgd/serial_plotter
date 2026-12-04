@@ -2,9 +2,13 @@ const dgram = require('node:dgram');
 const { lookup } = require('node:dns/promises');
 const { once } = require('node:events');
 const net = require('node:net');
-const { serialDriver } = require('../serialBridge.js');
 
 const TCP_CONNECT_TIMEOUT_MS = 10_000;
+
+function serialDriver() {
+    try { return require('serialport').SerialPort; }
+    catch { return null; }
+}
 
 function integer(value, name, min, max) {
     const parsed = typeof value === 'number' || (typeof value === 'string' && /^[+-]?\d+$/.test(value.trim()))

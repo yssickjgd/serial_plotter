@@ -31,8 +31,9 @@ test('Node analysis uses all requested worker slots above twelve', async t => {
     const { run } = backend(t, { workers: 15 });
     const fft = { kind: 'fft', values: Float64Array.of(1, 0, -1, 0), windowType: 'rectangular' };
     const stft = { kind: 'spectrogram-open', sourceKey: 'worker-budget', windowPoints: 4, sampleRate: 16 };
-    await Promise.all([run(stft), run({ ...fft, kind: 'wavelet', basis: 'morlet', rate: 16,
-        values: new Float64Array(16), frequencyRows: 2 }), ...Array.from({ length: 13 }, () => run(fft))]);
+    await Promise.all([run({ kind: 'workspace-sync', operation: 'dispose', key: 'worker-budget' }),
+        run(stft), run({ ...fft, kind: 'wavelet', basis: 'morlet', rate: 16,
+            values: new Float64Array(16), frequencyRows: 2 }), ...Array.from({ length: 12 }, () => run(fft))]);
     assert.equal(workerIds.size, 15);
 });
 
@@ -73,7 +74,7 @@ test('Node STFT retains shared columns while keeping independent cursors', async
 });
 
 test('Node STFT calculates a 48 kHz window independently of a queued wavelet job', async t => {
-    const { run, getEngine } = backend(t, { workers: 2 });
+    const { run, getEngine } = backend(t, { workers: 3 });
     await getEngine();
     const { subscriptionId } = await run({ kind: 'spectrogram-open', sourceKey: 'pcm', windowPoints: 8192, sampleRate: 48000 });
     const values = Float64Array.from({ length: 16384 }, (_, index) => Math.sin(index / 10));
@@ -84,6 +85,51 @@ test('Node STFT calculates a 48 kHz window independently of a queued wavelet job
     assert.equal(await Promise.race([wavelet.then(() => 'wavelet'), spectrogram.then(() => 'STFT')]), 'STFT');
     assert.equal((await spectrogram).columns.length, 5);
     await wavelet;
+});
+
+test('Node STFT returns an exact live column without shifting the workspace history grid', async t => {
+    const { run } = backend(t, { workers: 2 });
+    const values = Float64Array.of(1, 0, -1, 0, 1, 0, -1, 0, 1);
+    await run({ kind: 'workspace-sync', operation: 'computed', key: 'samples', revision: 1, first: 0,
+        rawChannels: 1, capacity: 12, names: [], definitions: [], columns: [values] });
+    const { subscriptionId } = await run({ kind: 'spectrogram-open', sourceKey: 'computed', windowPoints: 4,
+        sampleRate: 64, overlapPercent: 0, windowType: 'rectangular', removeDc: false });
+    const read = fields => run({ kind: 'spectrogram-read', subscriptionId, ...fields });
+    const reference = { first: 5, latestFirst: 5,
+        workspaceRead: { key: 'samples', token: '1', computed: true, channel: 0, first: 5, end: 9 } };
+    const live = await read(reference);
+    assert.deepEqual(live.columns.map(column => column.first), [5]);
+    assert.equal(live.columns[0].magnitude[1], 1);
+    assert.ok(Math.abs(live.columns[0].phase[1] - Math.PI / 2) < 1e-6);
+    const history = await read({ first: 0, values });
+    assert.deepEqual(history.columns.map(column => column.first), [0, 4]);
+    assert.equal(history.nextFirst, 8);
+    const gap = await read({ first: 9, latestFirst: 9, values: values.slice(0, 4), cuts: [2] });
+    assert.equal(gap.columns[0].first, 9);
+    assert.ok(gap.columns[0].magnitude.every(Number.isNaN));
+    assert.ok(gap.columns[0].phase.every(Number.isNaN));
+    await run({ kind: 'workspace-sync', operation: 'computed-dispose', key: 'samples' });
+    await assert.rejects(read(reference), { code: 'spectrogram-input-stale' });
+});
+
+test('Node STFT distinguishes a trimmed live workspace window from a retained gap', async t => {
+    const { run } = backend(t, { workers: 2 });
+    const values = Float64Array.of(1, 0, -1, 0, 1, 0, NaN, 0);
+    await run({ kind: 'workspace-sync', operation: 'computed', key: 'samples', revision: 1, first: 0,
+        rawChannels: 1, capacity: 4, names: [], definitions: [], columns: [values] });
+    const { subscriptionId } = await run({ kind: 'spectrogram-open', sourceKey: 'computed', windowPoints: 4,
+        sampleRate: 64, overlapPercent: 75, windowType: 'rectangular', removeDc: false });
+    const read = (first, fields, clip) => run({ kind: 'spectrogram-read', subscriptionId, first, ...fields,
+        workspaceRead: { key: 'samples', token: '1', computed: true, channel: 0, first, end: first + 4, ...clip } });
+
+    await assert.rejects(read(1, { latestFirst: 1 }), { code: 'spectrogram-input-stale' });
+    await assert.rejects(read(1, { latestFirst: 1 }, { clipFirst: 4, clipEnd: 5 }), { code: 'spectrogram-input-stale' });
+    const historical = await read(1, { requestFirst: 1, requestEnd: 2 });
+    assert.equal(historical.columns[0].first, 1);
+    assert.ok(historical.columns[0].magnitude.every(Number.isNaN));
+    const live = await read(4, { latestFirst: 4 });
+    assert.equal(live.columns[0].first, 4);
+    assert.ok(live.columns[0].magnitude.every(Number.isNaN));
 });
 
 test('Node STFT rejects an evicted capture prefix and preserves retained interior gaps', async t => {
@@ -199,7 +245,7 @@ test('Node worker pool releases all outstanding jobs when the session resets', a
 });
 
 test('Node FFT completes independently of a queued wavelet job', async t => {
-    const { run, getEngine } = backend(t, { workers: 2 });
+    const { run, getEngine } = backend(t, { workers: 3 });
     const fft = { kind: 'fft', windowType: 'rectangular', values: Float64Array.of(1, 0, -1, 0) };
     await Promise.all([run(fft), getEngine()]);
     const values = Float64Array.from({ length: 16384 }, (_, index) => Math.sin(index / 10));
@@ -233,4 +279,28 @@ test('Node STFT removes DC without rounding away samples on a large offset', asy
     const { columns: [column] } = await run({ kind: 'spectrogram-read', subscriptionId, first: 0, values });
     assert.equal(column.magnitude[0], 0);
     assert.ok(Math.abs(column.magnitude[1] - Math.sqrt(8)) < 1e-6);
+});
+
+test('Node Welch anchors direct and workspace spectra at the newest sample of each run', async t => {
+    const { pairSpectrum } = require('../pairSpectrum');
+    const { run } = backend(t);
+    const x = Float64Array.from({ length: 5000 }, (_, i) => Math.sin(i / 7));
+    const y = Float64Array.from(x, (value, i) => value * (i < 4620 ? 1 : -2));
+    const options = { fftSize: 2048, fftOverlap: 50, gainUnit: 'ratio' };
+    const anchored = starts => pairSpectrum(starts.map(start => ({
+        x: x.subarray(start, start + 2048), y: y.subarray(start, start + 2048)
+    })), options);
+    const direct = await run({ kind: 'pairSpectrum', segments: [{ x, y }], options });
+    assert.deepEqual(direct, anchored([904, 1928, 2952]));
+
+    const snapshot = values => ({
+        head: 0, length: values.length, segments: [{ first: 0, time: 0, step: 1 }],
+        method: 'nearest', expiry: 1, waitMs: 0,
+        events: Array.from(values, (value, i) => ({
+            timestamp: i, traceTime: i, value, sealedThrough: -Infinity, origin: { breakBefore: i === 2050 }
+        }))
+    });
+    const result = await run({ kind: 'pairSpectrum', workspacePair: [snapshot(x), snapshot(y)], options, rate: 1000 });
+    assert.deepEqual([result.recovered, result.samples, result.fftSize, result.rate, result.blocks], [0, 5000, 2048, 1000, 2]);
+    assert.deepEqual(result, { recovered: 0, samples: 5000, fftSize: 2048, rate: 1000, ...anchored([2, 2952]) });
 });

@@ -18,7 +18,7 @@ test('index loads classic scripts with an explicit application namespace', () =>
     }
     const exports = context.SerialPlotter;
     for (const name of ['Limits', 'ByteUtils', 'FrameBuffer', 'Plotter',
-        'DataParser', 'SerialEngine', 'NetEngine', 'MonitorView',
+        'DataParser', 'SerialEngine', 'PythonBackendClient', 'MonitorView',
         'ConfigStore', 'SendController', 'exportFrameCsv',
         'collectConfigFromView', 'applyConfigToView']) {
         assert.ok(exports[name], `${name} is missing from the browser namespace`);

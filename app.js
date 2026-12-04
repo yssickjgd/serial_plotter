@@ -217,6 +217,7 @@ async function startSerialPlotterApplication() {
     const dataEngine = new S.DataEngine(service, initial.dataEngine, globals, { onProgress: showProgress });
     workspaceChannels = new S.WorkspaceChannelCapture(initial.workspaceChannels, Number(globals.maxPoints), {
         memoryLimit: () => captureQuota(globals, connectionSources.size + 1),
+        sourceBacked: true,
         resolveFrame(origin) {
             const capture = origin.sourceId === 'primary' ? service : connectionSources.get(origin.sourceId)?.capture;
             if (!capture || capture.epoch !== origin.epoch) return null;
@@ -368,7 +369,7 @@ async function startSerialPlotterApplication() {
             }
             if (remote) {
                 workspaceSync.attach?.(capture);
-                next = await workspaceSync.collect(capture, inputs, cutoff, { limit: 4096, boundaries: drain?.targets });
+                next = await workspaceSync.collect(capture, inputs, cutoff, { boundaries: drain?.targets });
                 if (disposed || python.state !== 'bound' || replay && alignmentReplay?.capture !== replay) return;
             } else {
                 // Drain more than one bounded batch when there is backlog, then yield to receive and paint.
@@ -412,24 +413,11 @@ async function startSerialPlotterApplication() {
             publishWorkspaceChange();
         }
     }
-    const serialAdapter = new S.SerialEngine(), netAdapter = new S.NetEngine();
+    const serialAdapter = new S.SerialEngine();
     const portBindings = new S.SerialPortBindings(initial.serialSources.bindings);
-    const bridgeBindings = new Map();
-    const bridgeTokenKey = 'serialplot_bridge_access';
-    let bridgeToken = '', bridgeBindingSource = null, bridgePorts = [], bridgeListRevision = 0;
-    const bridgeBindingDialog = el('bridge-serial-binding');
-    let bridgeAuthorization = null;
-    const bridgeRevokedMessage = 'Bridge 已由另一个页面接管，当前页面保留已采集数据。';
-    const bridgeWorkspace = new S.BridgeWorkspace(() => {
-        rememberBridgeToken('');
-        if (connectionView.dialog.open) status('serial-config-status', bridgeRevokedMessage);
-        syncConnection();
-    });
-    let bridgeStatusTimer = null, bridgeStatusRevision = 0;
     const { isSerialConnectionMode } = S.WidgetConfig;
     const microphoneHub = new S.MicrophoneHub();
-    const v3Mode = S.usesPythonWorkspace(globalThis.location);
-    python = v3Mode ? new S.PythonBackendClient({ onState: pythonStatusChanged }) : null;
+    python = new S.PythonBackendClient({ onState: pythonStatusChanged });
     const workspaceSync = python && S.WorkspaceSyncClient ? new S.WorkspaceSyncClient(python) : null;
     workspaceSync?.attach(workspaceChannels);
     if (python) python.onCaptureReplay = progress => {
@@ -448,30 +436,25 @@ async function startSerialPlotterApplication() {
     if (python) S.pythonWaveletBackend = pythonWavelet;
     const pythonSessionKey = 'serialplot_python_v3_session';
     let pythonAvailable = false, pythonBindingSource = null, pythonSessionBusy = false;
+    let startupBackendProbe = null;
     const unavailableTransport = { onStatusChange() {}, async disconnect() {} };
-    if (python) {
-        const modeSelect = el('conn-type');
-        [...modeSelect.options].find(option => option.value === 'bridge-serial')?.remove();
-        modeSelect.setAttribute('aria-describedby', 'python-backend-status');
-    }
-    try { bridgeToken = window.sessionStorage?.getItem(bridgeTokenKey) ?? ''; } catch { /* Storage may be unavailable for file pages. */ }
     const primaryFields = { mode: 'connType', name: 'serialName', baudRate: 'serialBaud', dataBits: 'serialData',
         stopBits: 'serialStop', parity: 'serialParity', host: 'netHost', port: 'netPort', localPort: 'netLocalPort' };
-    function v3ConnectionSettings(settings) {
-        if (!python || !isSerialConnectionMode(settings.mode)) return settings;
+    function currentConnectionSettings(settings, legacyPaths) {
+        if (!isSerialConnectionMode(settings.mode)) return settings;
         return { ...settings, mode: 'serial',
-            pythonSerialPath: settings.pythonSerialPath || bridgeBindings.get(settings.id)?.path || '' };
+            pythonSerialPath: settings.pythonSerialPath || legacyPaths?.get(settings.id) || '' };
     }
-    function primaryConnectionSettings() {
+    function primaryConnectionSettings(legacyPaths) {
         const settings = Object.fromEntries(Object.entries(primaryFields).map(([key, globalKey]) => [key, globals[globalKey]]));
         // Older configurations could keep a separate local port in TCP server mode.
         if (settings.mode === 'tcp-server' && settings.localPort) settings.port = settings.localPort;
-        return v3ConnectionSettings({ id: 'primary', ...settings, ...(isSerialConnectionMode(settings.mode) && {
+        return currentConnectionSettings({ id: 'primary', ...settings, ...(isSerialConnectionMode(settings.mode) && {
             pythonSerialPath: globals.pythonSerialPath
         }), ...(settings.mode === 'microphone' && {
             microphoneDeviceId: globals.microphoneDeviceId, microphoneChannels: Number(globals.microphoneChannels),
             audioKind: globals.audioKind, audioDeviceId: globals.audioDeviceId
-        }) });
+        }) }, legacyPaths);
     }
     const primarySource = { adapter: createTransport(globals.connType, true), capture: service,
         connected: false, pending: false, error: '', bindingMessage: '', settings: primaryConnectionSettings() };
@@ -583,7 +566,6 @@ async function startSerialPlotterApplication() {
         if (previous.mode === timing.mode && (timing.mode !== 'fixed' || previous.sampleRate === timing.sampleRate)) return;
         for (const source of capture.sources) {
             if (source.kind !== 'numeric' || source === capture.dataEngine.syncSource) continue;
-            if (capture.rebuildHistory) { sourcePlotTimelines.delete(source); continue; }
             if (!source.frames?.length || !source.frames.frameOrdinalAt || source.rebuilding) continue;
             const saved = sourcePlotTimelines.get(source);
             const timeline = saved?.valid ? saved : new S.SourcePlotTimeline(source, previous, projectVisibleReceiveTime);
@@ -617,8 +599,9 @@ async function startSerialPlotterApplication() {
         try {
             const { id, saved, previous, timing, originalSettings, nextSettings, oldMethod, method } =
                 prepared ?? prepareAlignment(panel, source);
-            if (JSON.stringify(previous) === JSON.stringify(timing) && method === (oldMethod ?? 'hold') &&
-                originalSettings.timeOffsetMs === nextSettings.timeOffsetMs) {
+            const timingChanged = JSON.stringify(previous) !== JSON.stringify(timing);
+            const offsetChanged = originalSettings.timeOffsetMs !== nextSettings.timeOffsetMs;
+            if (!timingChanged && !offsetChanged && method === (oldMethod ?? 'hold')) {
                 if (el(panel.feedbackId).classList.contains('is-error')) setTimingFeedback(panel);
                 return true;
             }
@@ -626,9 +609,9 @@ async function startSerialPlotterApplication() {
             workspaceChannels.methods[id] = method;
             workspaceChannels.timebases[id] = timing;
             try {
-                if (source.capture.rebuildHistory) realignWorkspaceChannels(id);
+                if (!timingChanged && source.capture.rebuildHistory) realignWorkspaceChannels(id);
                 else {
-                    if (JSON.stringify(previous) !== JSON.stringify(timing) || originalSettings.timeOffsetMs !== nextSettings.timeOffsetMs) {
+                    if (timingChanged || offsetChanged) {
                         const staged = alignmentReplay?.capture;
                         if (staged) {
                             const prior = S.normalizeSourceTimebase(staged.timebases[id]);
@@ -739,8 +722,6 @@ async function startSerialPlotterApplication() {
             saveSoon();
         },
         onDialogChange(open) {
-            watchBridgeStatus(open);
-            if (!open) closeBridgeBinding();
             if (open && engineView && connectionView.selectedSource) engineView.setEngine(connectionView.selectedSource.capture.dataEngine);
             if (open && connectionView.selectedSource?.settings.mode === 'microphone') void refreshMicrophones(false);
             const slot = open ? el('dialog-task-slot') : workspaceTaskSlot;
@@ -769,14 +750,16 @@ async function startSerialPlotterApplication() {
                 !window.confirm('删除「' + source.settings.name + '」及其接收记录？')) return;
             try {
                 const mappings = workspaceChannels.mappings.filter(entry => entry.sourceId !== source.settings.id);
-                if (mappings.length !== workspaceChannels.mappings.length) applyWorkspaceMappings(mappings);
+                if (mappings.length !== workspaceChannels.mappings.length) {
+                    applyWorkspaceMappings(mappings);
+                    scheduleWorkspaceReplay();
+                }
             } catch (error) { source.error = error.message; connectionView.refresh(source); return; }
             delete workspaceChannels.methods[source.settings.id];
             dialogAlignment.drafts.delete(source.settings.id);
             dropConnectionSource(source); applyCaptureQuotas(); refreshConnectionChoices(); syncConnection(); saveSoon();
         },
         onSelect(source) {
-            closeBridgeBinding();
             renderAlignmentTimebase(dialogAlignment, source);
             if (connectionView.dialog.open) engineView?.setEngine(source.capture.dataEngine);
             renderPythonControls();
@@ -882,7 +865,6 @@ async function startSerialPlotterApplication() {
             connectionView.syncDialog();
             return;
         }
-        closeBridgeBinding();
         const mode = select.value, settings = { ...source.settings, mode };
         const { netHost, netPort, netLocalPort } = S.WidgetConfig.GLOBAL_DEFAULTS;
         if (mode === 'microphone' && source === primarySource) {
@@ -975,10 +957,8 @@ async function startSerialPlotterApplication() {
     function createTransport(mode, isPrimary = false, id = 'primary') {
         if (python?.state === 'bound') return new S.PythonSource(python, id);
         if (mode === 'microphone') return new S.MicrophoneEngine(microphoneHub);
-        if (mode === 'bridge-serial' && !python) return new S.BridgeSerialEngine();
         if (isSerialConnectionMode(mode)) return isPrimary ? serialAdapter : new S.SerialEngine();
-        if (python) return unavailableTransport;
-        return isPrimary ? netAdapter : new S.NetEngine();
+        return unavailableTransport;
     }
     function createConnectionSource(settings, limit) {
         const adapter = createTransport(settings.mode, false, settings.id);
@@ -1032,6 +1012,7 @@ async function startSerialPlotterApplication() {
         el('workspace-sample-rate').value = String(workspaceChannels.sampleRate);
         el('workspace-wait-ms').value = String(workspaceChannels.waitMs);
         el('workspace-hold-ms').value = String(workspaceChannels.holdMs);
+        el('workspace-rebuild-sync-history').checked = workspaceChannels.rebuildSyncHistory;
         el('workspace-channel-panel').hidden = !workspaceChannels.mappings.length;
         workspaceChannelView.refresh();
     }
@@ -1048,10 +1029,13 @@ async function startSerialPlotterApplication() {
         }));
         applyCaptureQuotas(); renderWorkspaceChannels(); widgets.rebindEngineSources(workspaceChannels);
         if (widgets.active) widgets.activate(widgets.active.id);
-        scheduleWorkspaceReplay(); saveSoon();
+        saveSoon();
     }
 
-    listen(el('workspace-channel-auto-map'), 'click', () => {
+    listen(el('workspace-channel-auto-map'), 'click', async () => {
+        const button = el('workspace-channel-auto-map');
+        if (button.disabled) return;
+        button.disabled = true;
         try {
             const mappings = [], legacy = [];
             for (const { settings, capture } of orderedConnections()) {
@@ -1067,10 +1051,13 @@ async function startSerialPlotterApplication() {
             if (!mappings.length) throw new Error('请先配置至少一路数值来源，例如设备麦克风、数组或自定义帧');
             applyWorkspaceMappings(mappings, legacy);
             el('workspace-channel-status').classList.remove('is-error');
-            status('workspace-channel-status', '已映射 ' + mappings.length + ' 路原始通道');
+            const mapped = '已映射 ' + mappings.length + ' 路原始通道';
+            status('workspace-channel-status', mapped + '，正在清空采集缓冲');
+            const cleared = await clearCaptureBuffers();
+            status('workspace-channel-status', mapped + '，' + cleared);
         } catch (error) {
             el('workspace-channel-status').classList.add('is-error'); status('workspace-channel-status', error.message);
-        }
+        } finally { button.disabled = false; }
     });
     S.bindAutoApply(el('workspace-grid-settings'), () => {
         const rate = el('workspace-sample-rate').value, hold = el('workspace-hold-ms').value;
@@ -1078,12 +1065,21 @@ async function startSerialPlotterApplication() {
             if (!rate.trim() || !hold.trim()) throw new Error('请输入同步采样率和样点有效期');
             const wait = el('workspace-wait-ms').value;
             if (!wait.trim()) throw new Error('请输入最多等待时间');
-            const settings = { ...workspaceChannels.settings, sampleRate: Number(rate), holdMs: Number(hold), waitMs: Number(wait) };
-            if (settings.sampleRate === workspaceChannels.sampleRate && settings.holdMs === workspaceChannels.holdMs &&
-                settings.waitMs === workspaceChannels.waitMs) return;
-            if (workspaceChannels.mappings.length) restartAlignmentReplay(settings);
-            else workspaceChannels.configure(settings);
-            Object.assign(workspaceChannels, { sampleRate: settings.sampleRate, holdMs: settings.holdMs, waitMs: settings.waitMs });
+            const { sampleRate, holdMs, waitMs, rebuildSyncHistory } = S.normalizeWorkspaceChannels({
+                ...workspaceChannels.settings, sampleRate: Number(rate), holdMs: Number(hold), waitMs: Number(wait),
+                rebuildSyncHistory: el('workspace-rebuild-sync-history').checked
+            });
+            const gridChanged = sampleRate !== workspaceChannels.sampleRate || holdMs !== workspaceChannels.holdMs ||
+                waitMs !== workspaceChannels.waitMs;
+            if (!gridChanged && rebuildSyncHistory === workspaceChannels.rebuildSyncHistory) return;
+            const grid = { sampleRate, holdMs, waitMs, rebuildSyncHistory };
+            if (gridChanged && rebuildSyncHistory && workspaceChannels.mappings.length) {
+                restartAlignmentReplay({ ...workspaceChannels.settings, ...grid });
+                Object.assign(workspaceChannels, grid);
+            } else if (gridChanged) {
+                cancelAlignmentReplay();
+                workspaceChannels.changeGridForFuture(grid);
+            } else workspaceChannels.rebuildSyncHistory = rebuildSyncHistory;
             scheduleSourceUi();
             status('workspace-grid-state', '同步表设置已应用'); el('workspace-grid-state').classList.remove('is-error'); saveSoon();
         } catch (error) {
@@ -1145,13 +1141,13 @@ async function startSerialPlotterApplication() {
                 if (info?.gap) {
                     source.capture.endStream();
                     source.bindingMessage = adapter instanceof S.PythonSource ? '后端 · 上一段数据有缺口' :
-                        'Bridge · ' + source.bridgePath + ' · 上一段数据有缺口';
+                        '上一段数据有缺口';
                 }
                 source.connected = true;
             } else if (info?.detached) {
                 source.connected = false;
                 source.bindingMessage = adapter instanceof S.PythonSource ? '后端 · 会话掉线' :
-                    'Bridge · ' + source.bridgePath + ' · 网页订阅中断';
+                    '网页订阅中断';
             } else endConnectionStream(source);
             source.error = error?.message ?? '';
             syncConnection(); scheduleSourceUi();
@@ -1174,13 +1170,10 @@ async function startSerialPlotterApplication() {
         if (settings.mode !== previous.mode && (serial || isSerialConnectionMode(previous.mode) || microphoneChanged)) {
             const wasConnected = source.connected;
             if (wasConnected) endConnectionStream(source);
-            if (bridgeBindingSource === source) closeBridgeBinding();
-            source.bindingMessage = ''; source.bridgePath = '';
+            source.bindingMessage = '';
             source.adapter = createTransport(settings.mode, source === primarySource, settings.id);
             watchTransport(source, source.adapter);
-            if (adapter === serialAdapter || adapter === netAdapter) void adapter.disconnect();
-            else if (previous.mode === 'bridge-serial' && wasConnected)
-                void adapter.disconnect().catch(report).finally(() => releaseTransport(adapter));
+            if (adapter === serialAdapter) void adapter.disconnect();
             else releaseTransport(adapter);
         } else {
             const keys = settings.mode === 'microphone' ? ['microphoneDeviceId', 'audioKind', 'audioDeviceId'] : serial ? ['baudRate', 'dataBits', 'stopBits', 'parity']
@@ -1212,217 +1205,11 @@ async function startSerialPlotterApplication() {
     function openBoundSerialPort(adapter, { baudRate, dataBits, stopBits, parity }, port) {
         return adapter.connect({ baudRate: Number(baudRate), dataBits: Number(dataBits), stopBits: Number(stopBits), parity }, port);
     }
-    function watchBridgeStatus(open) {
-        clearInterval(bridgeStatusTimer);
-        const revision = ++bridgeStatusRevision;
-        if (!open || python) return;
-        status('serial-config-status', '正在检测 Bridge…');
-        const update = async () => {
-            const result = await S.BridgeSerialEngine.probe();
-            if (revision !== bridgeStatusRevision || disposed) return;
-            const message = bridgeWorkspace.revoked && result ? bridgeRevokedMessage : result
-                ? (result.serial ? 'Bridge 已运行' : 'Bridge 已运行，仅提供 TCP / UDP')
-                : 'Bridge 未响应。使用 Bridge 模式前请启动 bridge.js。';
-            const hint = el('serial-config-status');
-            if (hint.textContent !== message) hint.textContent = message;
-        };
-        void update();
-        bridgeStatusTimer = setInterval(update, 2500);
-    }
-    function closeBridgeBinding() {
-        bridgeBindingSource = null;
-        const authorization = bridgeAuthorization;
-        bridgeAuthorization = null;
-        authorization?.reject(Object.assign(new Error('已取消 Bridge 授权'), { name: 'AbortError' }));
-        bridgeListRevision++;
-        bridgePorts = [];
-        if (bridgeBindingDialog.open) bridgeBindingDialog.close();
-        el('bridge-serial-token').value = '';
-    }
-    function showBridgeBinding(source) {
-        if (!connectionView.dialog.open || connectionView.selectedSource !== source || bridgeBindingDialog.open) return;
-        bridgeBindingSource = source;
-        el('bridge-serial-token').value = bridgeToken;
-        resetBridgePortList();
-        status('bridge-serial-binding-title', '绑定 Bridge 串口');
-        status('bridge-serial-source', source.settings.name);
-        el('bridge-serial-list').textContent = '列出端口';
-        el('bridge-serial-connect').hidden = false;
-        status('bridge-serial-status', '请输入 Bridge 终端显示的串口访问码。');
-        lockBridgeBinding(false);
-        bridgeBindingDialog.showModal();
-        if (bridgeToken) void listBridgePorts();
-        else el('bridge-serial-token').focus();
-    }
-    function rememberBridgeToken(token) {
-        bridgeToken = token;
-        try {
-            if (token) window.sessionStorage?.setItem(bridgeTokenKey, token);
-            else window.sessionStorage?.removeItem(bridgeTokenKey);
-        } catch { /* Storage is optional for local files. */ }
-    }
-    async function obtainBridgeWorkspace(interactive = true) {
-        if (bridgeWorkspace.key) return bridgeWorkspace.key;
-        const capability = await S.BridgeSerialEngine.probe();
-        if (!capability?.exclusive) return null;
-        if (bridgeToken) {
-            try { return await bridgeWorkspace.claim(S.BridgeSerialEngine.url, bridgeToken); }
-            catch (error) {
-                if (!interactive || error.code !== 'invalid-access-code') throw error;
-                rememberBridgeToken('');
-            }
-        }
-        if (!interactive) throw new Error('请输入 Bridge 访问码');
-        if (bridgeBindingDialog.open) throw new Error('请先完成当前的 Bridge 授权');
-        return new Promise((resolve, reject) => {
-            bridgeAuthorization = { resolve, reject };
-            resetBridgePortList();
-            status('bridge-serial-binding-title', '授权 Bridge');
-            status('bridge-serial-source', '');
-            status('bridge-serial-status', '请输入 Bridge 终端显示的访问码。');
-            el('bridge-serial-token').value = '';
-            el('bridge-serial-list').textContent = '授权并连接';
-            el('bridge-serial-connect').hidden = true;
-            lockBridgeBinding(false);
-            bridgeBindingDialog.showModal();
-            el('bridge-serial-token').focus();
-        });
-    }
-    async function submitBridgeAuthorization() {
-        const authorization = bridgeAuthorization;
-        const button = el('bridge-serial-list'), token = el('bridge-serial-token').value.trim();
-        if (!authorization || button.disabled) return;
-        if (!token) { status('bridge-serial-status', '请输入 Bridge 访问码。'); return; }
-        lockBridgeBinding(true);
-        try {
-            const key = await bridgeWorkspace.claim(S.BridgeSerialEngine.url, token);
-            if (bridgeAuthorization !== authorization) return;
-            rememberBridgeToken(token);
-            bridgeAuthorization = null;
-            closeBridgeBinding();
-            authorization.resolve(key);
-        } catch (error) {
-            if (bridgeAuthorization === authorization) status('bridge-serial-status', error.message);
-        } finally {
-            if (bridgeAuthorization === authorization) lockBridgeBinding(false);
-        }
-    }
-    function resetBridgePortList() {
-        bridgeListRevision++;
-        bridgePorts = [];
-        el('bridge-serial-port').replaceChildren();
-        el('bridge-serial-port-wrap').hidden = true;
-        syncBridgePortSelection();
-    }
-    function syncBridgePortSelection() {
-        const path = el('bridge-serial-port').value;
-        el('bridge-serial-connect').disabled = !bridgePorts.some(port => port.path === path) || Boolean(bridgeBindingSource?.pending);
-    }
-    function lockBridgeBinding(locked) {
-        for (const id of ['bridge-serial-token', 'bridge-serial-list', 'bridge-serial-port', 'bridge-serial-cancel'])
-            el(id).disabled = locked;
-        syncBridgePortSelection();
-    }
-    async function listBridgePorts() {
-        const source = bridgeBindingSource, token = el('bridge-serial-token').value.trim();
-        const button = el('bridge-serial-list'), select = el('bridge-serial-port');
-        if (!source || button.disabled) return;
-        resetBridgePortList();
-        const revision = bridgeListRevision;
-        button.disabled = true;
-        try {
-            if (!token) throw new Error('请输入 Bridge 访问码');
-            const ports = await S.BridgeSerialEngine.ports(token);
-            if (bridgeListRevision !== revision) return;
-            rememberBridgeToken(token);
-            bridgePorts = ports;
-            select.replaceChildren(...bridgePorts.map(port => {
-                const option = document.createElement('option');
-                option.value = port.path; option.textContent = port.label;
-                return option;
-            }));
-            const existing = bridgeBindings.get(source.settings.id);
-            select.value = bridgePorts.some(port => port.path === existing?.path && port.identity === existing.identity) ? existing.path : '';
-            el('bridge-serial-port-wrap').hidden = !ports.length;
-            status('bridge-serial-status', ports.length ? '请选择此来源对应的端口。' : 'Bridge 没有检测到可用串口。');
-            syncBridgePortSelection();
-            if (ports.length) select.focus();
-        } catch (error) {
-            if (bridgeListRevision === revision) status('bridge-serial-status', error.message);
-        } finally {
-            if (bridgeListRevision === revision) button.disabled = false;
-        }
-    }
-    async function openBridgeSerial(source, binding, workspaceKey) {
-        if (!bridgeToken) throw new Error('请在通讯配置中输入 Bridge 访问码并绑定端口');
-        const adapter = source.adapter;
-        source.bridgePath = binding.path;
-        source.bindingMessage = 'Bridge · ' + binding.path;
-        const { baudRate, dataBits, stopBits, parity } = source.settings;
-        return adapter.connect({ baudRate: Number(baudRate), dataBits: Number(dataBits), stopBits: Number(stopBits), parity }, binding, bridgeToken, workspaceKey);
-    }
-    async function confirmBridgeBinding() {
-        const source = bridgeBindingSource, path = el('bridge-serial-port').value;
-        const chosen = bridgePorts.find(port => port.path === path);
-        if (!source || source.settings.mode !== 'bridge-serial' || !chosen || source.connected || source.pending || connectionBusy) return;
-        const id = source.settings.id;
-        if ([...bridgeBindings.values()].some(binding => binding.id !== id && binding.path === path)) {
-            status('bridge-serial-status', '此端口已绑定到另一来源。');
-            return;
-        }
-        const revision = importRevision;
-        connectionBusy = source.pending = true; source.error = ''; syncConnection();
-        lockBridgeBinding(true);
-        try {
-            const binding = { id, path, identity: chosen.identity };
-            const workspaceKey = await obtainBridgeWorkspace(false);
-            if (!isCurrentConnection(source, revision)) return;
-            await openBridgeSerial(source, binding, workspaceKey);
-            if (!isCurrentConnection(source, revision)) return;
-            bridgeBindings.set(id, binding);
-            saveSoon();
-            if (bridgeBindingSource === source) closeBridgeBinding();
-        } catch (error) {
-            if (isCurrentConnection(source, revision)) {
-                source.error = 'Bridge 串口连接失败：' + error.message;
-                if (bridgeBindingSource === source) status('bridge-serial-status', error.message);
-            }
-        } finally {
-            connectionBusy = source.pending = false;
-            if (bridgeBindingSource === source) lockBridgeBinding(false);
-            if (!disposed) { syncConnection(); scheduleSourceUi(); }
-        }
-    }
     listen(el('conn-type'), 'change', applyConnectionMode);
-    const submitBridgeCode = () => { void (bridgeAuthorization ? submitBridgeAuthorization() : listBridgePorts()); };
-    listen(el('bridge-serial-list'), 'click', submitBridgeCode);
-    listen(el('bridge-serial-connect'), 'click', () => { void confirmBridgeBinding(); });
-    listen(el('bridge-serial-cancel'), 'click', closeBridgeBinding);
-    listen(bridgeBindingDialog, 'cancel', event => {
-        event.preventDefault();
-        if (!bridgeBindingSource?.pending && !el('bridge-serial-token').disabled) closeBridgeBinding();
-    });
-    listen(el('bridge-serial-token'), 'input', () => {
-        resetBridgePortList();
-        el('bridge-serial-list').disabled = false;
-        status('bridge-serial-status', '请输入 Bridge 终端显示的串口访问码。');
-    });
-    listen(el('bridge-serial-token'), 'keydown', event => {
-        if (event.key !== 'Enter' || event.isComposing) return;
-        event.preventDefault();
-        submitBridgeCode();
-    });
-    listen(el('bridge-serial-port'), 'change', syncBridgePortSelection);
-    listen(el('bridge-serial-port'), 'keydown', event => {
-        if (event.key !== 'Enter') return;
-        event.preventDefault();
-        void confirmBridgeBinding();
-    });
     async function bindSerialPort(source) {
         if (connectionBusy || !isSerialConnectionMode(source.settings.mode) || source.connected || source.pending ||
             source.connectionUnavailable || disposed) return;
         if (source.adapter instanceof S.PythonSource) { await showPythonSerialBinding(source); return; }
-        if (source.settings.mode === 'bridge-serial' && !python) { showBridgeBinding(source); return; }
         const revision = importRevision, id = source.settings.id;
         let bound = false;
         connectionBusy = source.pending = true;
@@ -1481,11 +1268,9 @@ async function startSerialPlotterApplication() {
         for (const source of selected) { source.pending = true; source.error = ''; }
         syncConnection();
         try {
-            const hasWebSerial = connect && selected.some(source => (python ? isSerialConnectionMode(source.settings.mode) : source.settings.mode === 'serial') &&
+            const hasWebSerial = connect && selected.some(source => isSerialConnectionMode(source.settings.mode) &&
                 !(source.adapter instanceof S.PythonSource));
             const grants = hasWebSerial ? authorizedPorts().then(ports => ({ ports }), error => ({ error })) : null;
-            let bridgeKey;
-            const getBridgeKey = () => bridgeKey ??= obtainBridgeWorkspace();
             await Promise.all(selected.map(async source => {
                 if (!isCurrentConnection(source, revision)) return;
                 const { adapter, settings } = source;
@@ -1496,7 +1281,7 @@ async function startSerialPlotterApplication() {
                         return;
                     }
                     if (python?.state === 'offline') throw new Error('本地后端已掉线，请恢复绑定或确认切到浏览器');
-                    if (python && python.state !== 'bound' && !browserTransportSupported(settings))
+                    if (python.state !== 'bound' && !browserTransportSupported(settings))
                         throw new Error('此来源需要已绑定的 本地后端');
                     const configureAudio = info => configureSourceAudio(source, info, revision);
                     if (adapter instanceof S.PythonSource) {
@@ -1513,19 +1298,7 @@ async function startSerialPlotterApplication() {
                         await adapter.connect(settings.microphoneDeviceId, configureAudio);
                         return;
                     }
-                    if (!isSerialConnectionMode(settings.mode)) {
-                        const options = networkOptions(settings), key = await getBridgeKey();
-                        if (isCurrentConnection(source, revision)) await adapter.connect(options, key);
-                        return;
-                    }
                     const { id } = settings;
-                    if (settings.mode === 'bridge-serial' && !python) {
-                        const binding = bridgeBindings.get(id);
-                        if (!binding) throw new Error('请在通讯配置中绑定 Bridge 串口');
-                        const key = await getBridgeKey();
-                        if (isCurrentConnection(source, revision)) await openBridgeSerial(source, binding, key);
-                        return;
-                    }
                     const { ports, error } = await grants;
                     if (!isCurrentConnection(source, revision)) return;
                     if (error) throw error;
@@ -1548,16 +1321,15 @@ async function startSerialPlotterApplication() {
     }
     function dropConnectionSource(source) {
         const { id } = source.settings;
-        connectionSources.delete(id); portBindings.remove(id); bridgeBindings.delete(id); connectionView.remove(id);
+        connectionSources.delete(id); portBindings.remove(id); connectionView.remove(id);
         delete workspaceChannels.timebases[id];
         void source.adapter.forgetCapture?.().catch(report);
         source.capture.dispose(); releaseTransport(source.adapter);
     }
     function installConnectionSources(config) {
-        bridgeBindings.clear();
-        for (const binding of config.bridgeBindings ?? []) bridgeBindings.set(binding.id, binding);
-        const primary = primaryConnectionSettings();
-        if (python && isSerialConnectionMode(globals.connType)) {
+        const legacyPaths = new Map((config.bridgeBindings ?? []).map(({ id, path }) => [id, path]));
+        const primary = primaryConnectionSettings(legacyPaths);
+        if (isSerialConnectionMode(globals.connType)) {
             globals.connType = primary.mode;
             globals.pythonSerialPath = primary.pythonSerialPath;
         }
@@ -1567,7 +1339,7 @@ async function startSerialPlotterApplication() {
         const limit = captureQuota(globals, ids.size);
         for (const source of connectionSources.values()) if (!ids.has(source.settings.id)) dropConnectionSource(source);
         for (const entry of config.entries) {
-            const settings = v3ConnectionSettings(entry);
+            const settings = currentConnectionSettings(entry, legacyPaths);
             const source = connectionSources.get(settings.id);
             if (!source) createConnectionSource(settings, limit);
             else {
@@ -2086,7 +1858,7 @@ async function startSerialPlotterApplication() {
     function syncConnection() {
         const sources = allConnections(), connected = sources.filter(source => source.connected).length;
         el('connection-indicator').classList.toggle('connected', connected > 0);
-        const canConnect = source => !python || python.state === 'bound' ||
+        const canConnect = source => python.state === 'bound' ||
             python.state === 'browser' && browserTransportSupported(source.settings);
         el('btn-connect').disabled = connectionBusy || !sources.some(source => !source.connected && canConnect(source));
         el('serial-disconnect-all').disabled = connectionBusy || connected === 0;
@@ -2095,22 +1867,19 @@ async function startSerialPlotterApplication() {
             const { id, mode } = source.settings;
             source.controlsLocked = connectionBusy;
             source.connectionUnavailable = !canConnect(source);
-            source.v3Transport = python ? source.adapter instanceof S.PythonSource ? '本地后端' :
-                canConnect(source) ? '浏览器' : '需要 本地后端' : null;
+            source.v3Transport = source.adapter instanceof S.PythonSource ? '本地后端' :
+                canConnect(source) ? '浏览器' : '需要本地后端';
             source.hasBinding = source.adapter instanceof S.PythonSource ? Boolean(source.settings.pythonSerialPath) :
-                mode === 'bridge-serial' && !python ? bridgeBindings.has(id) :
                 isSerialConnectionMode(mode) && (portBindings.ports.has(id) || portBindings.hints.has(id));
             source.needsConfirmation = !(source.adapter instanceof S.PythonSource) &&
-                (python ? isSerialConnectionMode(mode) : mode === 'serial') && !portBindings.ports.has(id) && portBindings.hints.get(id)?.ambiguous;
-            if (source.adapter instanceof S.PythonSource) source.bridgePath = source.settings.pythonSerialPath ?? '';
-            else if (mode === 'bridge-serial') source.bridgePath = bridgeBindings.get(id)?.path ?? source.bridgePath;
+                isSerialConnectionMode(mode) && !portBindings.ports.has(id) && portBindings.hints.get(id)?.ambiguous;
             connectionView.refresh(source);
         }
         const serialOffline = sources.filter(source => !source.connected && isSerialConnectionMode(source.settings.mode));
         const needsBinding = serialOffline.some(source => !source.hasBinding || source.needsConfirmation || source.bindingMessage.includes('重新确认'));
         const failed = sources.find(source => !source.connected && source.error);
         const offline = serialOffline.some(source => source.bindingMessage.includes('不在线'));
-        const detail = connectionBusy ? ' · 正在处理…' : bridgeWorkspace.revoked ? ' · ' + bridgeRevokedMessage
+        const detail = connectionBusy ? ' · 正在处理…'
             : failed ? ' · ' + failed.settings.name + '：' + failed.error
             : needsBinding ? ' · 请在配置中绑定端口' : offline ? ' · 请在配置中查看端口状态' : '';
         status('connection-status', '已连接 ' + connected + ' / ' + sources.length + detail);
@@ -2139,23 +1908,17 @@ async function startSerialPlotterApplication() {
             browser ? 'Web 试用版支持原生串口和麦克风输入。TCP、UDP 和设备输出需登录后端。' :
                 '后端已掉线。恢复后端连接，或从标题行退出后使用 Web 采集。';
         status('python-backend-status', banner);
-        for (const option of el('conn-type').options) {
+        for (const option of el('conn-type').options)
             option.disabled = !online && !browserTransportSupported({ mode: option.value });
-            const original = option.dataset.originalLabel ??= option.textContent;
-            const label = option.value === 'serial' ? '原生串口' :
-                option.value === 'microphone' ? '音频通道' : original.replace('Bridge-', '');
-            if (option.textContent !== label) option.textContent = label;
-        }
         const source = connectionView.selectedSource, kind = el('audio-kind');
         el('audio-kind-wrap').hidden = source?.settings.mode !== 'microphone';
-        el('audio-device-label').textContent = '音频设备';
         kind.value = source?.settings.audioKind ?? 'input';
         kind.disabled = !source || source.connected || source.pending || connectionBusy;
         for (const option of kind.options) if (option.value === 'output') option.disabled = !online;
         if (source?.settings.mode === 'microphone' && !online && (python.state === 'offline' || kind.value === 'output'))
             el('microphone-device').disabled = el('microphone-devices-refresh').disabled = true;
     }
-    async function probePythonBackend() {
+    async function probePythonBackend({ startup = false } = {}) {
         const { protocol, hostname } = globalThis.location;
         if (disposed || python.state === 'bound' || protocol !== 'http:' ||
             !['127.0.0.1', '[::1]', 'localhost'].includes(hostname)) return;
@@ -2163,8 +1926,17 @@ async function startSerialPlotterApplication() {
             const response = await fetch('/api/v3/health', { cache: 'no-store', signal: AbortSignal.timeout(1800) });
             const health = response.ok ? await response.json() : null;
             pythonAvailable = health?.protocol === 3;
-            if (!disposed && !pythonSessionBusy && pythonAvailable && python.state === 'offline' && !python.socket && health.instance === python.instance)
-                await python.bind(globalThis.location.origin).catch(() => {});
+            if (!disposed && !pythonSessionBusy && pythonAvailable && python.state === 'offline' && !python.socket) {
+                let expired = startup && typeof health.instance === 'string' && health.instance !== python.instance;
+                if (health.instance === python.instance) {
+                    try { await python.bind(globalThis.location.origin); }
+                    catch (error) { expired = startup && error.code === 'access-code'; }
+                }
+                if (expired && !disposed && python.state === 'offline') {
+                    Object.assign(python, { session: null, instance: null, clearedAt: undefined });
+                    python.setState('browser');
+                }
+            }
         } catch { pythonAvailable = false; }
         if (!disposed) renderPythonControls();
     }
@@ -2292,7 +2064,11 @@ async function startSerialPlotterApplication() {
     });
     listen(el('backend-session-action'), 'click', async () => {
         if (!python || pythonSessionBusy) return;
-        if (python.state === 'browser') { if (!connectionBusy) showPythonLogin(); return; }
+        if (python.state === 'browser') {
+            if (startupBackendProbe) await startupBackendProbe;
+            if (!connectionBusy) showPythonLogin();
+            return;
+        }
         if (!window.confirm('退出后会断开 本地后端的通讯来源，并切到 Web 试用版。是否退出？')) return;
         pythonSessionBusy = true;
         renderPythonControls();
@@ -2409,7 +2185,7 @@ async function startSerialPlotterApplication() {
         return target?.connected && target.settings.mode !== 'microphone' ? target.adapter : null;
     }
     function captureForTransport(transport = primarySource.adapter) {
-        if (transport === primarySource.adapter || transport === serialAdapter || transport === netAdapter) return service;
+        if (transport === primarySource.adapter || transport === serialAdapter) return service;
         return [...connectionSources.values()].find(source => source.adapter === transport)?.capture;
     }
     function appendTxRecord(capture, bytes, timestamp) {
@@ -2461,7 +2237,6 @@ async function startSerialPlotterApplication() {
             const button = el(`send-tab-${name}`), active = name === tab;
             button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1;
         }
-        el('send-resizer').setAttribute('aria-controls', 'global-send');
         workspace.refresh();
         for (const id of widgets.widgets.keys()) widgets.resize(id);
         if (save) saveSoon();
@@ -2603,11 +2378,14 @@ async function startSerialPlotterApplication() {
         if (key === 'p') setPaused(!service.paused);
         else el('btn-clear').click();
     });
-    listen(el('btn-clear'), 'click', () => {
+    async function clearCaptureBuffers() {
+        replayWorkspace = false;
+        const backendOffline = python?.state === 'offline';
+        let backendClear;
         if (python?.session) {
             python.clearedAt = service.wallNow();
             rememberPythonSession();
-            void python.clearCaptureHistory().catch(report);
+            backendClear = python.clearCaptureHistory();
         }
         service.clear();
         for (const { capture } of connectionSources.values()) capture.clear();
@@ -2622,7 +2400,10 @@ async function startSerialPlotterApplication() {
         cancelAlignmentReplay(); showProgress();
         setTaskProgress('export');
         tools.syncPaused(); updateStats(); syncExportAvailability();
-    });
+        await backendClear;
+        return backendOffline ? '已清空本页采集缓冲，后端已掉线' : '已清空采集缓冲';
+    }
+    listen(el('btn-clear'), 'click', () => { void clearCaptureBuffers().catch(report); });
     function updateMemoryStatus() {
         const state = service.memoryUsage();
         for (const { capture } of connectionSources.values()) {
@@ -2701,7 +2482,6 @@ async function startSerialPlotterApplication() {
             workspace: workspace.serialize(), nextNumber: widgets.nextNumber, uiLayout: { ...uiLayout },
             dataEngine: dataEngine.serialize(), workspaceChannels: workspaceChannels.settings, serialSources: { nextNumber: nextConnectionSourceNumber, bindings: portBindings.snapshot(),
                 ...connectionView.navigationSettings(),
-                bridgeBindings: [...bridgeBindings.values()],
                 entries: [...connectionSources.values()].map(({ settings, capture }) => {
                     const engine = capture.dataEngine;
                     const { channelsCount, channelNames, channelColors, channelDefinitions, rebuildHistory } = engine.globals;
@@ -2872,36 +2652,70 @@ async function startSerialPlotterApplication() {
     let panelDrag = null;
     const resizeViews = () => { workspace.refresh(); for (const id of widgets.widgets.keys()) widgets.resize(id); };
     syncSidebarLayout();
-    const sendSizeTarget = () => el('global-send');
-    const sendMinimum = (target = sendSizeTarget()) => parseFloat(window.getComputedStyle?.(target).minHeight) || 160;
+    const sender = el('global-send');
+    const sendResizer = el('send-resizer'), workspaceSendResizer = el('workspace-send-resizer');
+    const sendResizers = [workspaceSendResizer, sendResizer];
+    const lowerPanels = [
+        ['searchOpen', el('workspace-toggle-search'), el('navigation-panel')],
+        ['sendOpen', el('workspace-toggle-send'), sender]
+    ];
+    const sendMinimum = () => parseFloat(window.getComputedStyle?.(sender)?.minHeight) || 160;
     function setPanelSize(drag, size) {
         if (drag.variable) drag.panel.style.setProperty(drag.variable, Math.min(700, Math.max(240, size)) + 'px');
         else {
-            const input = drag.panel ?? sendSizeTarget(), area = el('monitor-workspace'), main = el('main-display');
+            const area = el('monitor-workspace'), main = el('main-display');
             const css = window.getComputedStyle?.(main);
             const padding = (parseFloat(css?.paddingTop) || 0) + (parseFloat(css?.paddingBottom) || 0);
+            const verticalMargin = node => {
+                const style = window.getComputedStyle?.(node);
+                return (parseFloat(style?.marginTop) || 0) + (parseFloat(style?.marginBottom) || 0);
+            };
             const outerHeight = node => {
                 if (node.hidden) return 0;
-                const style = window.getComputedStyle?.(node);
-                return node.getBoundingClientRect().height + (parseFloat(style?.marginTop) || 0) + (parseFloat(style?.marginBottom) || 0);
+                return node.getBoundingClientRect().height + verticalMargin(node);
             };
-            const fixedHeight = [...main.children].filter(node => node !== area && node !== el('global-send'))
+            const fixedHeight = [...main.children].filter(node => node !== area && node !== sender)
                 .reduce((height, node) => height + outerHeight(node), 0);
-            const sendMargin = outerHeight(input) - input.getBoundingClientRect().height;
             const minimumWorkspace = Math.max(150, el('workspace-toolbar').offsetHeight +
                 (el('workspace-help').hidden ? 0 : el('workspace-help').offsetHeight) + 122);
-            const max = Math.max(drag.minimum, main.clientHeight - padding - fixedHeight - sendMargin - minimumWorkspace);
-            input.style.height = Math.max(drag.minimum, Math.min(max, size)) + 'px';
+            const max = Math.max(drag.minimum, main.clientHeight - padding - fixedHeight - verticalMargin(sender) - minimumWorkspace);
+            const height = Math.max(drag.minimum, Math.min(max, size));
+            sender.style.height = height + 'px';
+            for (const handle of sendResizers) {
+                handle.setAttribute('aria-valuemin', String(drag.minimum));
+                handle.setAttribute('aria-valuemax', String(max));
+                handle.setAttribute('aria-valuenow', String(height));
+            }
         }
         resizeViews();
     }
+    function syncSendHeight() {
+        if (sender.hidden) resizeViews();
+        else setPanelSize({ minimum: sendMinimum() }, uiLayout.sendHeight);
+    }
+    function syncLowerPanels() {
+        for (const [key, button, panel] of lowerPanels) {
+            panel.hidden = !uiLayout[key];
+            button.setAttribute('aria-pressed', String(uiLayout[key]));
+        }
+        workspaceSendResizer.hidden = !uiLayout.searchOpen || !uiLayout.sendOpen;
+        sendResizer.hidden = !uiLayout.sendOpen;
+        syncSendHeight();
+    }
+    for (const [key, button] of lowerPanels) listen(button, 'click', () => {
+        if (panelDrag && !panelDrag.variable) endPanelResize(null, true);
+        uiLayout[key] = !uiLayout[key];
+        syncLowerPanels();
+        saveSoon();
+    });
     function applyUiLayout(layout) {
+        endPanelResize(null, true);
         Object.assign(uiLayout, layout);
         preferredSidebarOpen.left = layout.leftOpen; preferredSidebarOpen.right = layout.rightOpen;
         el('sidebar').style.setProperty('--sidebar-w', layout.leftWidth + 'px');
         el('channel-sidebar').style.setProperty('--channel-sidebar-w', layout.rightWidth + 'px');
         syncSidebarLayout(true);
-        setPanelSize({ minimum: sendMinimum() }, layout.sendHeight);
+        syncLowerPanels();
     }
     function endPanelResize(event, cancelled = false) {
         const drag = panelDrag;
@@ -2914,22 +2728,21 @@ async function startSerialPlotterApplication() {
         if (!cancelled) {
             if (drag.variable) uiLayout[drag.variable === '--sidebar-w' ? 'leftWidth' : 'rightWidth'] =
                 parseFloat(drag.panel.style.getPropertyValue?.(drag.variable) || drag.panel.style[drag.variable]);
-            else uiLayout.sendHeight = parseFloat(sendSizeTarget().style.height);
+            else uiLayout.sendHeight = parseFloat(sender.style.height);
             saveSoon();
         }
     }
-    for (const [handleId, panelId, sign, variable] of [
-        ['h-resizer', 'sidebar', 1, '--sidebar-w'], ['right-resizer', 'channel-sidebar', -1, '--channel-sidebar-w'],
-        ['send-resizer', 'global-send', -1, null]
+    for (const [handle, panel, sign, variable] of [
+        [el('h-resizer'), el('sidebar'), 1, '--sidebar-w'],
+        [el('right-resizer'), el('channel-sidebar'), -1, '--channel-sidebar-w'],
+        ...sendResizers.map(handle => [handle, sender, -1, null])
     ]) {
-        const handle = el(handleId), panel = el(panelId);
         listen(handle, 'pointerdown', event => {
-            if (event.button !== 0 || panelDrag) return;
+            if (event.button !== 0 || panelDrag || handle.hidden) return;
             event.preventDefault();
-            const target = variable ? panel : sendSizeTarget();
-            panelDrag = { handle, panel: target, sign, variable, pointerId: event.pointerId,
+            panelDrag = { handle, panel, sign, variable, pointerId: event.pointerId,
                 start: variable ? event.clientX : event.clientY,
-                size: target.getBoundingClientRect()[variable ? 'width' : 'height'], minimum: variable ? 240 : sendMinimum(target),
+                size: panel.getBoundingClientRect()[variable ? 'width' : 'height'], minimum: variable ? 240 : sendMinimum(),
                 cursor: document.body.style.cursor, userSelect: document.body.style.userSelect };
             Object.assign(document.body.style, { cursor: variable ? 'ew-resize' : 'ns-resize', userSelect: 'none' });
             try { handle.setPointerCapture?.(event.pointerId); } catch { /* Document listeners still finish the drag. */ }
@@ -2946,18 +2759,18 @@ async function startSerialPlotterApplication() {
     listen(document, 'keydown', event => {
         if (event.key === 'Escape' && panelDrag) { event.preventDefault(); endPanelResize(null, true); }
     });
-    listen(el('send-resizer'), 'keydown', event => {
-        if (!['ArrowUp', 'ArrowDown', 'Home'].includes(event.key) || panelDrag) return;
+    for (const handle of sendResizers) listen(handle, 'keydown', event => {
+        if (!['ArrowUp', 'ArrowDown', 'Home'].includes(event.key) || panelDrag || handle.hidden) return;
         event.preventDefault();
         const minimum = sendMinimum();
-        setPanelSize({ minimum }, event.key === 'Home' ? minimum : sendSizeTarget().getBoundingClientRect().height +
+        setPanelSize({ minimum }, event.key === 'Home' ? minimum : sender.getBoundingClientRect().height +
             (event.key === 'ArrowUp' ? 20 : -20));
-        uiLayout.sendHeight = parseFloat(sendSizeTarget().style.height); saveSoon();
+        uiLayout.sendHeight = parseFloat(sender.style.height); saveSoon();
     });
     listen(window, 'blur', () => endPanelResize(null, true));
     listen(window, 'resize', () => {
         syncSidebarLayout();
-        setPanelSize({ minimum: sendMinimum() }, uiLayout.sendHeight);
+        syncSendHeight();
     });
     // Cancel native number stepping and move the enclosing scrollable area without disturbing focus.
     listen(document, 'wheel', event => {
@@ -3005,14 +2818,12 @@ async function startSerialPlotterApplication() {
         workspaceChannelView.dispose(); workspaceChannels.dispose();
         clearInterval(statsTimer); regularProtocolView.dispose(); commandRunner.dispose(); commandView.dispose(); sendController.stop(); sendController.dispose?.(); exportView.dispose(); widgetExportView.dispose();
         engineView.dispose(); tools.dispose(); widgets.dispose(); workspace.dispose();
-        closeBridgeBinding();
-        bridgeWorkspace.dispose();
         python?.socket?.close();
         connectionView.dispose();
         for (const source of connectionSources.values()) dropConnectionSource(source);
         service.dispose();
         for (const cleanup of cleanups.splice(0)) cleanup();
-        for (const adapter of new Set([serialAdapter, netAdapter, primarySource.adapter])) releaseTransport(adapter);
+        for (const adapter of new Set([serialAdapter, primarySource.adapter])) releaseTransport(adapter);
         return workspaceStorage.dispose();
     }
     function recoverWorkspaceView(layout) {
@@ -3042,7 +2853,7 @@ async function startSerialPlotterApplication() {
     installWidgets(initial); restoring = false; setTaskProgress('config-restore'); updateStats();
     if (recoveredView) saveSoon();
     const statsTimer = setInterval(updateStats, 1000);
-    S.application = { service, widgets, workspace, tools, serialAdapter, serialSources: connectionSources, netAdapter, sendController,
+    S.application = { service, widgets, workspace, tools, serialAdapter, serialSources: connectionSources, sendController,
         protocolSession, regularProtocolView, commandLibrary, commandRunner, commandView, getConfig, applyConfig, dispose, exportData, exportWidgetData, updateStats, python,
         dataEngine, engineView, workspaceChannels, workspaceStorage, saveNow, saveSoon, flushConfig };
     listen(window, 'pagehide', () => {
@@ -3061,8 +2872,9 @@ async function startSerialPlotterApplication() {
                 python.setState('offline');
             }
         } catch { /* A missing session leaves the page in Web mode. */ }
-        void probePythonBackend().then(() => {
-            if (pythonAvailable && new URLSearchParams(globalThis.location.search).get('login') === '1') showPythonLogin();
+        startupBackendProbe = probePythonBackend({ startup: true }).then(() => {
+            startupBackendProbe = null;
+            showPythonLogin();
         });
         const timer = setInterval(probePythonBackend, 3000);
         cleanups.push(() => clearInterval(timer));

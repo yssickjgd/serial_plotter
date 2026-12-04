@@ -541,6 +541,7 @@ body {
 }
 .scope-badge { color: #315b7a; background: #e8f1f8; padding: 2px 5px; border-radius: 2px; font-size: var(--ui-note-size); font-weight: 600; letter-spacing: 0; text-transform: none; white-space: nowrap; }
 .section-title { flex-wrap: wrap; }
+.welch-config > .section-title { text-transform: none; }
 .channel-scope-note { display: flex; flex-direction: column; gap: 3px; }
 
 .row {
@@ -891,9 +892,8 @@ input.channel-name-input {
     border: 1px solid #354351;
     font-size: 0.7rem;
 }
-.workspace-label { color: #dce6ef; font-weight: 700; white-space: nowrap; }
 .workspace-toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0; }
-.workspace-panel-controls { margin-right: auto; }
+.workspace-panel-controls { margin-right: auto; flex-wrap: wrap; }
 .workspace-toolbar-group + .workspace-toolbar-group { border-left: 1px solid #445364; padding-left: 9px; }
 .workspace-help {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -903,7 +903,7 @@ input.channel-name-input {
 .workspace-help button { flex: 0 0 auto; border: 0; background: transparent; color: #a9d4f3; font: inherit; cursor: pointer; }
 .workspace-help button:hover { text-decoration: underline; }
 #workspace-help-toggle { white-space: nowrap; }
-#workspace-toggle-left[aria-expanded="false"], #workspace-toggle-right[aria-expanded="false"] { color: #8fbfe8; border-color: #6aa3d3; }
+.workspace-panel-controls :is([aria-expanded="false"], [aria-pressed="false"]) { color: #8fbfe8; border-color: #6aa3d3; }
 .app-container.left-collapsed > .sidebar, .app-container.right-collapsed > .channel-sidebar {
     width: 0; min-width: 0; max-width: 0; border-width: 0; visibility: hidden; pointer-events: none;
 }
@@ -956,8 +956,6 @@ input.channel-name-input {
 .serial-source-controls > .serial-source-binding { flex: 1 1 auto; min-width: 0; }
 .serial-source-actions { justify-content: flex-end; min-width: 0; margin-inline-start: auto; }
 .serial-source-actions > .btn { min-width: 6em; min-height: var(--ui-control-height); }
-.serial-mode-help { display: grid; gap: 3px; overflow-wrap: anywhere; }
-.serial-mode-help .hint-text { margin: 0; }
 #engine-communication .engine-pane-body > .hint-text { margin: var(--ui-section-gap) 0 0; }
 .serial-config-header > .serial-config-actions { margin-inline-start: auto; }
 .serial-config-header > .serial-config-actions > button { white-space: nowrap; }
@@ -999,20 +997,18 @@ input.channel-name-input {
 @media (max-width: 410px) {
     .serial-config-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-.bridge-serial-dialog {
+.backend-dialog {
     position: fixed; inset: 0; margin: auto; box-sizing: border-box;
     width: min(420px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; padding: 16px;
     border: 1px solid var(--border); border-radius: 6px; background: var(--sidebar-bg); color: var(--text); font-family: var(--ui-font);
 }
-.bridge-serial-dialog[open] { display: grid; gap: 8px; }
-.bridge-serial-dialog::backdrop { background: #07111d80; }
-.bridge-serial-dialog h2 { margin: 0; font-size: var(--ui-section-size); }
-.bridge-serial-dialog .hint-text { margin: 0; overflow-wrap: anywhere; }
-.bridge-serial-access { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
-.bridge-serial-access .btn { white-space: nowrap; }
-.bridge-serial-dialog select[size] { height: auto; }
-.bridge-serial-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.bridge-serial-actions .btn { width: auto; }
+.backend-dialog[open] { display: grid; gap: 8px; }
+.backend-dialog::backdrop { background: #07111d80; }
+.backend-dialog h2 { margin: 0; font-size: var(--ui-section-size); }
+.backend-dialog .hint-text { margin: 0; overflow-wrap: anywhere; }
+.backend-dialog select[size] { height: auto; }
+.backend-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.backend-dialog-actions .btn { width: auto; }
 .backend-login-form { display: grid; gap: 9px; }
 .backend-login-form .input-group { min-width: 0; }
 .backend-login-form .is-error { color: #9b2736; }
@@ -1627,6 +1623,7 @@ canvas {
     container: monitor / inline-size;
     margin-top: 6px;
 }
+#workspace-send-resizer:not([hidden]) + .navigation-panel { margin-top: 0; }
 
 .navigation-panel .monitor-tool-row:last-child { border-bottom: 0; }
 

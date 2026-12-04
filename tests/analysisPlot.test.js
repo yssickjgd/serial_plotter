@@ -231,6 +231,31 @@ test('phase difference unwraps to the nearest cycle across undefined bins withou
     }
 });
 
+test('coherence auto range keeps roundoff in identical-channel spectra from filling the plot', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    let state = 34567;
+    const frames = framesWith(Array.from({ length: 2048 }, () => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        const value = state / 2 ** 32 - .5;
+        return [value, value];
+    }));
+    const view = new AnalysisPlot(svg, 'xy', frames, {
+        viewMode: 'coherence', freqXScale: 'hz-linear', coherenceYAuto: true, computeWindowPoints: 2048
+    }, 2048, () => ({ rate: 48000 }));
+    t.after(() => view.dispose());
+    view.renderNow(true);
+
+    const values = Array.from(view.spectra[0].values).filter(Number.isFinite);
+    const lower = Math.min(...values), upper = Math.max(...values);
+    assert.ok(lower < upper && upper - lower <= 1e-14, 'the fixture includes roundoff around unit coherence');
+    assert.ok(view.range[2] <= .95);
+    assert.equal(view.range[3], 1);
+    assert.ok(Math.abs(view.py(lower) - view.py(upper)) < .1);
+    const yLabels = svg.querySelectorAll('text').filter(label => Number(label.getAttribute('x')) > view.area.right);
+    assert.ok(new Set(yLabels.map(label => label.textContent)).size > 1);
+});
+
 test('spectrum wheels use the right Y scale and preserve fixed bounds when zooming X', t => {
     const env = bootArrayApplication(); t.after(() => env.app.dispose());
     const frames = framesWith([[0, 0], [1, 1]]);
@@ -481,6 +506,124 @@ test('live XY spectra keep one job in flight and skip superseded input windows',
     assert.match(view.exportSvg(), / rad<\/text>/);
     assert.ok(view.spectra[0].blocks >= 2);
 });
+
+test('stepped Lissajous spectra advance from the submitted 5000-point window to the latest eligible pair', async t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const frames = framesWith(Array.from({ length: 5000 }, (_, i) => [i, -i]), 5000);
+    const jobs = [];
+    const pool = { runTask(task) { return new Promise(resolve => jobs.push({ task, resolve })); } };
+    const view = new AnalysisPlot(svg, 'xy', frames, { viewMode: 'coherence', fftOverlap: 0,
+        fftUpdateStepEnabled: true, fftUpdateOverlap: 75 }, 5000, () => ({ rate: 1000 }), pool);
+    t.after(() => view.dispose());
+    const append = (first, end) => {
+        for (let i = first; i < end; i++) frames.append([i, -i], new Uint8Array(0), '', i, i);
+        view.renderNow();
+    };
+    view.renderNow();
+    assert.equal(jobs[0].task.options.fftOverlap, 0, 'the legacy overlap still belongs to Welch');
+    jobs[0].resolve({ blocks: 2, coherence: Float64Array.of(.25) });
+    await new Promise(setImmediate);
+    append(5000, 6249);
+    assert.equal(jobs.length, 1);
+    assert.equal(view.spectra[0].values[0], .25);
+    append(6249, 6250);
+    assert.equal(jobs.length, 2);
+    assert.equal(jobs[1].task.segments[0].x.at(-1), 6249);
+    append(6250, 7780);
+    assert.equal(jobs.length, 2);
+    jobs[1].resolve({ blocks: 2, coherence: Float64Array.of(.5) });
+    await new Promise(setImmediate);
+    view.renderNow();
+    assert.equal(jobs.length, 3);
+    assert.equal(jobs[2].task.segments[0].x.at(-1), 7779);
+    assert.equal(jobs[2].task.segments[0].x.length, 5000);
+});
+
+test('live Lissajous pairs step independently using native or mutually available grid points', async t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const capture = new WorkspaceChannelCapture({ mappings: [
+        { sourceId: 'primary', channelId: 'raw:1', number: 1, name: 'x', color: '#ff0000' },
+        { sourceId: 'primary', channelId: 'raw:2', number: 2, name: 'y', color: '#00ff00' },
+        { sourceId: 'serial-2', channelId: 'raw:1', number: 1, name: 'z', color: '#0000ff' }
+    ], sampleRate: 1000, methods: { primary: 'nearest', 'serial-2': 'nearest' }, holdMs: 500, waitMs: 0 }, 128);
+    t.after(() => capture.dispose());
+    const packet = (i, slow) => ({
+        time: slow ? i : i / 2, values: slow ? [[2, i * 10]] : [[0, i], [1, -i]],
+        origin: { epoch: 1, generation: 0, order: i, fixedSampleRate: slow ? 1000 : 2000 }
+    });
+    const initial = [];
+    for (let i = 0; i < 32; i++) {
+        initial.push(packet(2 * i, false), packet(i, true));
+        if (i < 31) initial.push(packet(2 * i + 1, false));
+    }
+    capture.ingest(initial);
+    const jobs = [];
+    const pool = { runTask(task) { return new Promise(resolve => jobs.push({ task, resolve })); } };
+    const view = new AnalysisPlot(svg, 'xy', capture.numericSource.frames, { viewMode: 'coherence',
+        pairs: [{ x: 0, y: 1 }, { x: 0, y: 2 }], fftUpdateStepEnabled: true, fftUpdateOverlap: 75 },
+        32, () => ({ rate: 1000 }), pool);
+    t.after(() => view.dispose());
+    const result = value => ({ blocks: 3, coherence: Float64Array.of(value) });
+    view.renderNow();
+    assert.equal(jobs.length, 2);
+    jobs[0].resolve(result(.25)); jobs[1].resolve(result(.75));
+    await new Promise(setImmediate);
+    capture.ingest(Array.from({ length: 8 }, (_, i) => packet(i + 63, false)));
+    view.renderNow();
+    assert.equal(jobs.length, 3, 'held values and fast native samples cannot advance the slower pair');
+    assert.equal(jobs[2].task.segments.at(-1).y.at(-1), -70, 'eight native samples reach the hop in four grid ticks');
+    jobs[2].resolve(result(.5));
+    await new Promise(setImmediate);
+    assert.deepEqual(view.spectra.map(spectrum => spectrum.values[0]), [.5, .75]);
+    capture.ingest([packet(80, false), packet(40, true)]);
+    view.renderNow();
+    assert.equal(jobs.length, 4, 'the slower pair advances when both lanes have reached the corresponding grid point');
+    assert.equal(jobs[3].task.segments.at(-1).y.at(-1), 400);
+});
+
+test('a Lissajous result from before a frame-buffer clear cannot be published', async t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const frames = framesWith(Array.from({ length: 32 }, (_, i) => [i, -i]));
+    let complete;
+    const pool = { runTask() { return new Promise(resolve => { complete = resolve; }); } };
+    const view = new AnalysisPlot(svg, 'xy', frames, { viewMode: 'coherence',
+        fftUpdateStepEnabled: true, fftUpdateOverlap: 75 }, 32, () => ({ rate: 1000 }), pool);
+    t.after(() => view.dispose());
+    view.renderNow();
+    frames.clear();
+    complete({ blocks: 3, coherence: Float64Array.of(1) });
+    await new Promise(setImmediate);
+    assert.equal(view.spectra.some(spectrum => spectrum.values[0] === 1), false);
+});
+
+test('Lissajous history uses the selected window and resumed live stepping starts at the latest pair', async t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const frames = framesWith(Array.from({ length: 64 }, (_, i) => [i, -i]), 128);
+    const jobs = [];
+    const pool = { runTask(task) {
+        jobs.push(task);
+        return Promise.resolve({ blocks: 3, coherence: Float64Array.of(.5) });
+    } };
+    const view = new AnalysisPlot(svg, 'xy', frames, { viewMode: 'coherence',
+        fftUpdateStepEnabled: true, fftUpdateOverlap: 75 }, 32, () => ({ rate: 1000 }), pool);
+    t.after(() => view.dispose());
+    view.renderNow();
+    await new Promise(setImmediate);
+    frames.append([64, -64]); view.renderNow();
+    assert.equal(jobs.length, 1);
+    view.setPaused(true);
+    view.jumpToFrame(46); view.renderNow();
+    await new Promise(setImmediate);
+    view.followLatest();
+    view.setPaused(false); view.renderNow();
+    await new Promise(setImmediate);
+    assert.deepEqual(jobs.map(task => task.segments.at(-1).x.at(-1)), [63, 46, 64]);
+});
+
 function points(frames, pair, start = 0, end = frames.length, bounds = { first: -Infinity, last: Infinity }) {
     const out = []; readPairs(frames, pair, start, end, bounds, (...row) => out.push(row)); return out;
 }
@@ -695,6 +838,49 @@ test('same-packet spectra apply presentation and calculation limits to source sa
     assert.equal(view.spectra[0].samples, 12);
 });
 
+test('unpaired native packets leave the latest retained Lissajous spectrum available', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const frames = new SynchronizedFrames(2, 128, { sampleRate: 1000 });
+    for (let i = 0; i < 20; i++) {
+        const values = i < 12 ? [[0, Math.sin(i)], [1, Math.cos(i)]] : [[0, Math.sin(i)]];
+        frames.ingest(i, values, { order: i, sampleRate: 1000 });
+    }
+    const view = new AnalysisPlot(svg, 'xy', frames, { viewMode: 'coherence', computeWindowPoints: 8 },
+        128, () => ({ rate: 1000 }));
+    t.after(() => view.dispose());
+    view.renderNow(true);
+    assert.equal(view.spectra[0].samples, 8);
+    const previous = view.spectra[0];
+    for (let i = 20; i < 32; i++) frames.ingest(i, [[0, Math.sin(i)]], { order: i, sampleRate: 1000 });
+    view.renderNow(true);
+    assert.equal(view.spectra[0], previous);
+    frames.ingest(32, [[0, Math.sin(32)], [1, Math.cos(32)]], { order: 32, sampleRate: 1000 });
+    view.renderNow(true);
+    assert.equal(view.spectra[0].samples, 1, 'a new matched packet advances to its own calculation window');
+});
+
+test('source-backed dense missing samples split native Welch runs', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const { CaptureHistory } = require('../captureHistory');
+    const capture = new WorkspaceChannelCapture({ mappings: [1, 2].map(number => ({
+        sourceId: 'primary', channelId: 'raw:' + number, number, name: 'CH' + number, color: '#123abc'
+    })), timebases: { primary: { mode: 'fixed', sampleRate: 1000 } } }, 64, { sourceBacked: true });
+    t.after(() => capture.dispose());
+    const raw = framesWith(Array.from({ length: 7 }, (_, i) => i === 3 ? [NaN, NaN] : [Math.sin(i), Math.cos(i)]), 64);
+    capture.collect([{ settings: { id: 'primary' }, capture: { epoch: 1, history: new CaptureHistory(),
+        dataEngine: { mode: 'Data_Array', arraySource: { frames: raw, generation: 1 }, globals: {} } } }], 200);
+    const frames = capture.numericSource.frames;
+    assert.deepEqual([...frames.rawEvents(0)].map(event => event.sampleOrdinal), [1, 2, 3, 5, 6, 7]);
+    const view = new AnalysisPlot(svg, 'xy', frames, { viewMode: 'coherence', fftOverlap: 0 }, 8);
+    t.after(() => view.dispose());
+    view.renderNow(true);
+    assert.equal(view.spectra[0].samples, 6);
+    assert.equal(view.spectra[0].fftSize, 2, 'two three-point runs cannot supply a four-point segment');
+    assert.equal(view.spectra[0].blocks, 2);
+});
+
 test('direct PCM trajectory retains matching sample pairs across an explicit discontinuity', () => {
     const frames = new FrameBuffer(2, 5);
     frames.appendAudio([Float32Array.of(1, 2, 3), Float32Array.of(11, 12, 13)], 100, 1, 1);
@@ -859,28 +1045,43 @@ test('dense overlapping XY orbits keep their original contour without introducin
         assert.ok(Math.hypot((a.x + b.x) / 2, (a.y + b.y) / 2) > .91);
     }
 });
-test('XY trajectory keeps unit aspect and fixed Y when zooming X in the plot or its tick band', t => {
+test('XY trajectory wheels keep the equal-aspect base layout and only zoom the selected axis', t => {
     const env = bootArrayApplication(); t.after(() => env.app.dispose());
     const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     const view = new AnalysisPlot(svg, 'xy', framesWith([[0, 1], [1, 2], [2, 2]]),
         { xAuto: false, xMin: -5, xMax: 5, yAuto: false, yMin: 0, yMax: 4 }, 3);
     t.after(() => view.dispose());
     view.renderNow();
+    const area = { ...view.area }, centerY = area.top + area.height / 2;
+    assert.ok(Math.abs(area.width / area.height - 10 / 4) < 1e-9);
     const wheel = (clientX, clientY, deltaY = -1) => {
         svg.dispatchEvent({ type: 'wheel', clientX, clientY, deltaY });
         view.renderNow();
+        assert.deepEqual(view.area, area, 'axis zoom must keep the plotted area at its original size');
     };
-    wheel(view.area.left + view.area.width / 2, view.area.top + view.area.height / 2);
-    assert.deepEqual(view.range, [-4, 4, 0, 4]);
-    wheel(view.area.left + view.area.width / 2, view.area.bottom + 8);
-    assert.deepEqual(view.range, [-3.2, 3.2, 0, 4]);
-    wheel(view.area.right + 10, view.area.top + view.area.height / 2);
-    assert.deepEqual(view.range.slice(0, 2), [-3.2, 3.2]);
-    assert.ok(view.range[2] > 0 && view.range[3] < 4);
-    const expected = (view.range[1] - view.range[0]) / (view.range[3] - view.range[2]);
-    assert.ok(Math.abs(view.area.width / view.area.height - expected) < 1e-9);
-    wheel(view.area.right + 10, view.area.top + view.area.height / 2, 1);
-    assert.deepEqual(view.range, [-3.2, 3.2, 0, 4]);
+    const anchorX = area.right - area.width * .08, [anchor] = view.coords(anchorX, centerY);
+    for (let i = 0; i < 8; i++) {
+        const [left, right] = view.range;
+        wheel(anchorX, centerY);
+        assert.deepEqual(view.range.slice(2), [0, 4]);
+        assert.ok(Math.abs((view.range[1] - view.range[0]) / (right - left) - .8) < 1e-9);
+        assert.ok(Math.abs(view.px(anchor) - anchorX) < 1e-9);
+    }
+    const centerX = area.left + area.width / 2;
+    const beforeTickWheel = view.range[1] - view.range[0];
+    wheel(centerX, area.bottom + 8);
+    assert.ok(view.range[1] - view.range[0] < beforeTickWheel);
+    assert.deepEqual(view.range.slice(2), [0, 4]);
+    const xRange = view.range.slice(0, 2);
+    wheel(area.right + 10, centerY);
+    assert.deepEqual(view.range.slice(0, 2), xRange);
+    const [low, high] = view.range.slice(2);
+    assert.ok(Math.abs(low - .4) < 1e-9 && Math.abs(high - 3.6) < 1e-9);
+    wheel(area.right + 10, centerY, 1);
+    assert.deepEqual(view.range, [...xRange, 0, 4]);
+    view.resetZoom(); view.renderNow();
+    assert.deepEqual(view.area, area);
+    assert.deepEqual(view.range, [-5, 5, 0, 4]);
 });
 
 test('interactive SVG retains XY zoom, inspects a paused history window and clears stale ranges and counts', () => {

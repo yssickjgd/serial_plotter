@@ -63,7 +63,8 @@
 
     function normalizeWorkspaceChannels(input = {}) {
         if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('全局通道配置无效');
-        const { mappings = [], channelDefinitions = [], channelNames = [], channelColors = [], sampleRate = 1000, holdMs = 50, waitMs = 20, methods = {}, timebases = {} } = input;
+        const { mappings = [], channelDefinitions = [], channelNames = [], channelColors = [], sampleRate = 1000,
+            holdMs = 50, waitMs = 20, rebuildSyncHistory = false, methods = {}, timebases = {} } = input;
         if (!Array.isArray(mappings) || !Array.isArray(channelDefinitions) || mappings.length + channelDefinitions.length > MAX ||
             (!mappings.length && channelDefinitions.length) || !Array.isArray(channelNames) || !Array.isArray(channelColors))
             throw new Error('全局通道目录无效或超过 65535 路');
@@ -72,6 +73,7 @@
         if (!Number.isSafeInteger(holdMs) || holdMs < 0 || holdMs > 86400000)
             throw new Error('样点有效期需为 0–86400000 毫秒的整数');
         if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 60000) throw new Error('等待后点需为 0–60000 毫秒的整数');
+        if (typeof rebuildSyncHistory !== 'boolean') throw new Error('同步表重建历史设置无效');
         if (!methods || typeof methods !== 'object' || Array.isArray(methods) ||
             Object.entries(methods).some(([id, method]) => !sourceIdPattern.test(id) || !sampleMethods.includes(method)))
             throw new Error('同步取值方式无效');
@@ -100,7 +102,8 @@
             if (!sourceIdPattern.test(id)) throw new Error('来源时间基准编号无效');
             return [id, S.normalizeSourceTimebase(settings)];
         }));
-        return { mappings: entries, channelDefinitions: engine.definitions, channelNames: names, channelColors: colors, sampleRate, holdMs, waitMs, methods: { ...methods }, timebases: clocks };
+        return { mappings: entries, channelDefinitions: engine.definitions, channelNames: names, channelColors: colors,
+            sampleRate, holdMs, waitMs, rebuildSyncHistory, methods: { ...methods }, timebases: clocks };
     }
 
     function planWorkspaceChannels(previous, mappings, legacy = []) {
@@ -144,25 +147,209 @@
         return { globals, numberMap };
     }
 
+    class SourceChannelEvents {
+        constructor(lane, channel) {
+            this.lane = lane;
+            this.channel = channel;
+            this.next = lane.firstOrdinal;
+            this.skipped = [];
+            this.skippedFirst = 0;
+            this.discardedInvalid = 0;
+        }
+
+        prune() {
+            const { lane, skipped } = this;
+            const first = lane.firstOrdinal;
+            while (this.skippedFirst < skipped.length && skipped[this.skippedFirst] < first) this.skippedFirst++;
+            if (this.skippedFirst >= 1024 && this.skippedFirst * 2 >= skipped.length) {
+                skipped.splice(0, this.skippedFirst);
+                this.discardedInvalid += this.skippedFirst;
+                this.skippedFirst = 0;
+            }
+        }
+
+        get firstOrdinal() {
+            this.prune();
+            return this.lane.firstOrdinal - this.discardedInvalid - this.skippedFirst;
+        }
+
+        get denseSampleOrdinals() { return true; }
+
+        get length() {
+            this.prune();
+            const { lane, skipped } = this;
+            const { firstOrdinal: first, nextOrdinal: end } = lane;
+            for (let ordinal = Math.max(first, this.next); ordinal < end; ordinal++) {
+                const event = lane.at(ordinal - first);
+                if (event.origin && !event.origin.breakBefore && !Number.isFinite(lane.valueAt(this.channel, event)))
+                    skipped.push(ordinal);
+            }
+            this.next = end;
+            return end - first - (skipped.length - this.skippedFirst);
+        }
+
+        at(offset) {
+            const count = this.length;
+            if (offset < 0) offset += count;
+            if (!(offset >= 0 && offset < count)) return undefined;
+            const { lane, skipped, skippedFirst } = this;
+            const target = lane.firstOrdinal + offset;
+            let low = skippedFirst, high = skipped.length;
+            while (low < high) {
+                const mid = (low + high) >>> 1;
+                if (skipped[mid] - (mid - skippedFirst) <= target) low = mid + 1; else high = mid;
+            }
+            const event = lane.at(offset + low - skippedFirst);
+            return { ...event, value: lane.valueAt(this.channel, event) };
+        }
+
+        *[Symbol.iterator]() {
+            const end = this.length;
+            for (let index = 0; index < end; index++) yield this.at(index);
+        }
+    }
+
+    class WorkspaceSourceHistory extends S.EventHistory {
+        constructor(source) {
+            super();
+            this.source = source;
+            this.generation = source.generation;
+            this.frames = source.frames;
+            this.channels = new Map();
+        }
+
+        get estimatedMemoryBytes() {
+            let bytes = this.length * 128;
+            for (const channel of this.channels.values()) bytes += channel.skipped.length * 8;
+            return bytes;
+        }
+
+        push(event) {
+            const before = this.at(-1)?.sampleSection, after = event.sampleSection;
+            if (before && after && before.first === after.first && before.time === after.time && before.fixedRate === after.fixedRate)
+                event.sampleSection = before;
+            super.push(event);
+        }
+
+        trim(budget = Infinity) {
+            const { frames } = this;
+            const first = frames.frameOrdinalAt(0);
+            if (this.generation !== this.source.generation || frames !== this.source.frames || !Number.isFinite(first)) {
+                this.discardFirst(this.length);
+                this.channels.clear();
+                return;
+            }
+            let low = 0, high = this.length;
+            while (low < high) {
+                const mid = (low + high) >>> 1;
+                if (this.at(mid).frameIndex < first) low = mid + 1; else high = mid;
+            }
+            if (this.discardFirst(Math.max(low, this.length - Math.max(1, Math.floor(budget / 128)))))
+                for (const events of this.channels.values()) events.prune();
+            if (budget !== Infinity) while (this.length > 1 && this.estimatedMemoryBytes > budget) {
+                this.discardFirst(Math.ceil(this.length / 4));
+                for (const events of this.channels.values()) events.prune();
+            }
+        }
+
+        valueAt(channel, event) {
+            if (!event.origin || this.generation !== this.source.generation || this.frames !== this.source.frames) return NaN;
+            const frames = this.frames;
+            const index = event.frameIndex - frames.frameOrdinalAt(0);
+            return Number.isSafeInteger(index) && index >= 0 && index < frames.length ? frames.getValue(channel, index) : NaN;
+        }
+
+        channelEvents(channel) {
+            let events = this.channels.get(channel);
+            if (!events) {
+                events = new SourceChannelEvents(this, channel);
+                this.channels.set(channel, events);
+            }
+            return events;
+        }
+    }
+
     class WorkspaceSynchronizedFrames extends S.SynchronizedFrames {
         get retainedByteLength() { return 0; }
         get multipleSources() { return true; }
+
+        get estimatedMemoryBytes() {
+            return super.estimatedMemoryBytes + this.sourceHistoryBytes;
+        }
+
+        // Dense channels keep their values in the original source ring. Only
+        // clocks and stream boundaries are indexed in the synchronized view.
+        get sourceHistoryBytes() {
+            let bytes = 0;
+            for (const history of this.sourceHistories.values()) bytes += history.estimatedMemoryBytes;
+            return bytes;
+        }
+
+        sourceHistory(id, source) {
+            let history = this.sourceHistories.get(id);
+            if (history?.source !== source || history.generation !== source.generation || history.frames !== source.frames) {
+                history = new WorkspaceSourceHistory(source);
+                this.sourceHistories.set(id, history);
+            }
+            return history;
+        }
+
+        rawEvents(channel) {
+            const mapping = this.rawMappings?.[channel];
+            return this.sourceHistories.get(mapping?.sourceId)?.channelEvents(mapping.number - 1) ?? this.events.get(channel);
+        }
+
+        recordSource(time, ref, origin, traceTime) {
+            this.earliestTrace = Math.min(this.earliestTrace, traceTime);
+            this.latestTrace = Math.max(this.latestTrace, traceTime);
+            this.latestNativeTime = Math.max(this.latestNativeTime, traceTime);
+            const lane = this.sourceHistory(ref.id, ref.source);
+            const previous = lane.at(-1);
+            let sampleSection = previous?.sampleSection;
+            const sampleOrdinal = origin ? ref.frameIndex + 1 : previous?.sampleOrdinal ?? ref.frameIndex;
+            if (origin && (!sampleSection || sampleSection.fixedRate !== origin.fixedSampleRate)) {
+                const first = sampleOrdinal - 1;
+                const rate = sampleSection?.fixedRate || previous?.origin?.sampleRate || origin.sampleRate;
+                sampleSection = { first, time: sampleSection && rate > 0 ? sampleSection.time + (first - sampleSection.first) / rate : 0,
+                    fixedRate: origin.fixedSampleRate };
+            }
+            lane.push({ frameIndex: ref.frameIndex, timestamp: time, traceTime, sealedThrough: this.lastTimestamp,
+                origin, sampleOrdinal, sampleSection });
+        }
 
         get hasPendingTrace() { return !this.length && this.active != null && Number.isFinite(this.earliestTrace); }
 
         timeBounds(start, end, extend = true) {
             if (this.hasPendingTrace) return { first: this.earliestTrace, last: this.latestTrace };
             const first = start === 0 && !this.head ? Math.min(this.earliestTrace ?? Infinity, this.timestampAt(start)) : this.timestampAt(start), tick = this.timestampAt(end - 1);
-            const last = extend && end === this.length ? Math.max(tick, this.origins.at(-1)?.timestamp ?? tick) : tick;
+            const last = extend && end === this.length ? Math.max(tick, this.latestNativeTime) : tick;
             return { first, last };
         }
 
-        liveTimeBounds(count) {
-            const last = this.latestTrace;
+        liveTimeBounds(count, channels) {
+            const selected = this.sourceTimeBounds(channels);
+            const last = selected?.last ?? this.latestTrace;
             if (!Number.isFinite(last)) return null;
-            const earliest = this.head ? this.timestampAt(0) : this.earliestTrace;
+            const earliest = selected?.first ?? (this.head ? this.timestampAt(0) : this.earliestTrace);
             const duration = (Math.max(2, count) - 1) * 1000 / this.sampleRate;
             return { first: Math.max(earliest, last - duration), last };
+        }
+
+        sourceTimeBounds(channels) {
+            if (!channels?.length || !this.sourceHistories.size) return null;
+            let first = Infinity, last = -Infinity;
+            for (const channel of channels) {
+                const source = this.rawMappings[channel]?.sourceId;
+                const events = this.sourceHistories.get(source) ?? this.events.get(channel);
+                if (events?.length) {
+                    first = Math.min(first, sampleTime(events.at(0)));
+                    last = Math.max(last, sampleTime(events.at(-1)));
+                } else if (channel >= this.rawChannelCount && this.columns.has(channel) && this.length) {
+                    first = Math.min(first, this.timestampAt(0));
+                    last = Math.max(last, this.timestampAt(this.length - 1));
+                }
+            }
+            return Number.isFinite(last) ? { first, last } : null;
         }
 
         indexAtTimeBoundary(time, includeEqual = false) {
@@ -177,6 +364,19 @@
 
         orderAt(index) { return index >= 0 && index < this.length ? this.head + index + 1 : NaN; }
         indexAtOrAfterOrder(order) { return Math.min(this.length - 1, Math.max(0, Math.ceil(order - this.head - 1))); }
+
+        _origin(index) {
+            const time = this.timestampAt(index);
+            let nearest = super._origin(index), nearestTime = nearest.alignedTime ?? nearest.timestamp ?? -Infinity;
+            for (const history of this.sourceHistories.values()) {
+                let offset = eventBoundary(history, time, history.length, true) - 1;
+                while (offset >= 0 && !history.at(offset).origin) offset--;
+                const event = history.at(offset);
+                if (!event?.origin || sampleTime(event) < nearestTime) continue;
+                nearest = event.origin; nearestTime = sampleTime(event);
+            }
+            return nearest;
+        }
 
         originIndex(sourceId) {
             if (this.originIndexes?.version !== this.version) {
@@ -195,6 +395,26 @@
         }
 
         locateOrigin(sourceId, value, byByte = false) {
+            const history = this.sourceHistories.get(sourceId);
+            if (history && Number.isFinite(value)) {
+                const frames = history.frames, first = frames.frameOrdinalAt(0);
+                const key = entry => byByte ? entry.origin?.byteOffset ?? frames.rawByteOffsetAt(entry.frameIndex - first)
+                    : sampleTime(entry);
+                let low = 0, high = history.length;
+                while (low < high) {
+                    const mid = (low + high) >>> 1;
+                    const stamp = key(history.at(mid));
+                    if (stamp < value || byByte && stamp === value) low = mid + 1; else high = mid;
+                }
+                let previous = low - 1, next = low;
+                while (previous >= 0 && !history.at(previous).origin) previous--;
+                while (next < history.length && !history.at(next).origin) next++;
+                const left = previous < 0 ? null : history.at(previous), right = history.at(next);
+                if (byByte) return left && key(left) <= value && value < left.origin.endByte ? left : null;
+                if (!right) return left && key(left) === value ? left : null;
+                if (!left) return key(right) === value ? right : null;
+                return key(right) - value < value - key(left) ? right : left;
+            }
             const lane = this.originIndex(sourceId);
             if (!lane || !Number.isFinite(value)) return null;
             const key = entry => byByte ? entry.origin.byteOffset : (entry.origin.alignedTime ?? entry.timestamp);
@@ -223,13 +443,13 @@
 
         // A late observation can appear on its original curve without revising published grid values.
         _estimate(channel, time, includeLate = false, cursor, deadline = Infinity) {
-            const list = this.events.get(channel);
+            const list = this.rawEvents?.(channel) ?? this.events.get(channel);
             if (!list?.length) return null;
             const available = includeLate || list.at(-1).sealedThrough < time ? list.length
                 : eventBoundary(list, time, list.length, false, cursor?.available);
             const low = eventBoundary(list, time, available, true, cursor?.index);
             if (cursor) { cursor.available = available; cursor.index = low; }
-            const ttl = this.expiry[channel] * 1000;
+            const ttl = this._samplingRule(time)?.holdMs ?? this.expiry[channel] * 1000;
             const usable = i => {
                 if (i < 0 || i >= available) return null;
                 const point = list.at(i), delta = sampleTime(point) - time;
@@ -288,10 +508,11 @@
 
         _historyEvent(channel, time, cursor) {
             const committed = this._estimate(channel, time, false, cursor);
-            if (committed || !(this.events.get(channel)?.at(-1)?.sealedThrough >= time)) return committed;
+            if (committed || !((this.rawEvents?.(channel) ?? this.events.get(channel))?.at(-1)?.sealedThrough >= time)) return committed;
             // An RX batch can be timestamped on time but reach the page late.
             // Repair missing historical raw samples while retaining committed formula inputs.
-            return this._estimate(channel, time, true, undefined, time + this.waitMs);
+            const waitMs = this._samplingRule(time)?.waitMs ?? this.waitMs;
+            return this._estimate(channel, time, true, undefined, time + waitMs);
         }
 
         getValue(channel, index) {
@@ -310,12 +531,13 @@
         }
 
         fftSnapshot(channel, start, end, packed = false) {
-            const events = this.events.get(channel) ?? [];
+            const events = this.rawEvents(channel) ?? [];
             const first = Math.max(0, start), length = Math.max(0, Math.min(end, this.length) - first);
             // A sparse source is cheaper to send as events than as expanded synchronized samples.
             if (channel < 0 || channel >= this.rawChannelCount || length < 16384 ||
                 events.length > Math.min(32768, length / 8)) return null;
             return { length, head: this.head + first, segments: this.segments.map(({ first, time, step }) => ({ first, time, step })),
+                samplingRules: this.samplingRules,
                 method: this.sampleMethods?.[channel], expiry: this.expiry[channel], waitMs: this.waitMs,
                 events: packed ? packFftEvents(events) : Array.from(events, ({ timestamp, traceTime, value, sealedThrough, origin }) => ({
                     timestamp, traceTime, value, sealedThrough,
@@ -327,7 +549,7 @@
             const length = Math.max(0, Math.min(end, this.length) - start);
             if (!this.backendWorkspaceKey || !this.backendCursor?.token || start < 0 || length < 16384 ||
                 channels.some(channel => channel < 0 || channel >= this.rawChannelCount ||
-                    (this.events.get(channel)?.length ?? 0) > Math.min(32768, length / 8))) return null;
+                    (this.rawEvents(channel)?.length ?? 0) > Math.min(32768, length / 8))) return null;
             return { key: this.backendWorkspaceKey, token: this.backendCursor.token,
                 ranges: channels.map(channel => ({ channel, start: this.head + start,
                     end: this.head + start + length })) };
@@ -337,6 +559,48 @@
             super.clear();
             this.earliestTrace = Infinity; this.latestTrace = -Infinity;
             this.rawTraceSnapshots = null;
+            this.sourceHistories = new Map();
+            this.samplingRules = this.gridRule ? [{ time: -Infinity, ...this.gridRule }] : [];
+        }
+
+        _samplingRule(time) {
+            const rules = this.samplingRules;
+            const latest = rules?.at(-1);
+            if (!latest || time >= latest.time) return latest;
+            let low = 0, high = rules.length;
+            while (low < high) {
+                const mid = (low + high) >>> 1;
+                if (rules[mid].time <= time) low = mid + 1;
+                else high = mid;
+            }
+            return rules[low - 1];
+        }
+
+        updateGrid(sampleRate, holdMs, waitMs) {
+            const { active, lastTimestamp, samplingRules } = this;
+            if (sampleRate !== this.sampleRate) {
+                if (active?.count === 0) this.segments.pop();
+                this.stop();
+                this.sampleRate = sampleRate;
+                if (active) this.start(Math.max(active.time, lastTimestamp + 1000 / sampleRate));
+            }
+            const cutover = this.active ? this.active.time + this.active.count * this.active.step
+                : lastTimestamp + .001;
+            while (samplingRules.length && samplingRules.at(-1).time > lastTimestamp) samplingRules.pop();
+            this.gridRule = { holdMs, waitMs };
+            this.waitMs = waitMs;
+            this.samplingRules.push({ time: Number.isFinite(lastTimestamp) ? cutover : -Infinity, ...this.gridRule });
+            this.version++;
+        }
+
+        discardOldest(count) {
+            super.discardOldest(count);
+            const first = this.timestampAt(0);
+            const rules = this.samplingRules;
+            if (!rules?.length || !Number.isFinite(first)) return;
+            let drop = 0;
+            while (drop + 1 < rules.length && rules[drop + 1].time <= first) drop++;
+            if (drop) rules.splice(0, drop);
         }
 
         recordValues(time, values, origin, traceTime = time) {
@@ -371,11 +635,11 @@
         }
 
         _readRawTrace(channel, first, last) {
-            const entries = this.events.get(channel) ?? [];
+            const entries = this.rawEvents(channel) ?? [];
             let low = 0, high = entries.length;
             while (low < high) { const mid = (low + high) >>> 1; if (sampleTime(entries.at(mid)) < first) low = mid + 1; else high = mid; }
             const start = low, end = eventBoundary(entries, last, entries.length, true, start);
-            const times = new Array(end - start), values = new Array(end - start), expiry = this.expiry[channel] * 1000;
+            const times = new Array(end - start), values = new Array(end - start);
             let recoveredIndices, syntheticStart = false, length = 0;
             const append = (time, value) => {
                 times[length] = time; values[length++] = value;
@@ -385,13 +649,16 @@
                 if (Number.isFinite(value)) (recoveredIndices ??= new Set()).add(length);
                 append(time, value);
             };
-            const breaks = (left, right) => right.origin?.breakBefore || expiry > 0 && sampleTime(right) - sampleTime(left) >= expiry;
+            const breaks = (left, right, time) => {
+                const expiry = this._samplingRule(time)?.holdMs ?? this.expiry[channel] * 1000;
+                return right.origin?.breakBefore || expiry > 0 && sampleTime(right) - sampleTime(left) >= expiry;
+            };
             const boundary = (left, right, time) => {
                 if (!left || !right || time <= sampleTime(left) || time >= sampleTime(right) ||
                     right.origin?.breakBefore || !Number.isFinite(left.value) || !Number.isFinite(right.value)) return false;
                 let value;
                 if (right.origin?.missingBefore) value = this._estimate(channel, time, true)?.value;
-                else if (!breaks(left, right)) value = left.value + (right.value - left.value) *
+                else if (!breaks(left, right, time)) value = left.value + (right.value - left.value) *
                     (time - sampleTime(left)) / (sampleTime(right) - sampleTime(left));
                 if (!Number.isFinite(value)) return false;
                 append(time, value);
@@ -423,13 +690,12 @@
             };
             let previous = start ? entries.at(start - 1) : undefined;
             if (!entries.at(start)?.origin?.missingBefore) syntheticStart = boundary(previous, entries.at(start), first);
-            let previousTime = previous ? sampleTime(previous) : NaN;
             for (let i = start; i < end; i++) {
                 const entry = entries.at(i), time = sampleTime(entry), origin = entry.origin;
                 const repaired = origin?.missingBefore && fillMissing(previous, entry);
-                if (!repaired && length && (origin?.breakBefore || expiry > 0 && time - previousTime >= expiry)) append(time, NaN);
+                if (!repaired && length && breaks(previous, entry, time)) append(time, NaN);
                 append(time, entry.value);
-                previousTime = time; previous = entry;
+                previous = entry;
             }
             fillMissing(previous, entries.at(end));
             const syntheticEnd = last !== first && times[length - 1] !== last && boundary(previous, entries.at(end), last);
@@ -443,6 +709,7 @@
             this.onChange = options.onChange ?? (() => {});
             this.resolveFrame = options.resolveFrame ?? (() => null);
             this.memoryLimit = options.memoryLimit ?? (() => Infinity);
+            this.sourceBacked = options.sourceBacked === true;
             this.capacity = capacity; this.epoch = 0; this.paused = false; this.pauses = []; this.disposed = false;
             this.numericSource = { id: 'workspace-channels', kind: 'numeric', sampleRate: {}, generation: 0 };
             this.numericSource.ready = Promise.resolve(this.numericSource);
@@ -452,7 +719,8 @@
 
         get settings() {
             const { channelDefinitions, channelNames, channelColors } = this.dataEngine.globals;
-            return { mappings: this.mappings, sampleRate: this.sampleRate, holdMs: this.holdMs, waitMs: this.waitMs, methods: this.methods,
+            return { mappings: this.mappings, sampleRate: this.sampleRate, holdMs: this.holdMs, waitMs: this.waitMs,
+                rebuildSyncHistory: this.rebuildSyncHistory, methods: this.methods,
                 channelDefinitions, channelNames, channelColors, timebases: this.timebases };
         }
         get alignmentLabel() {
@@ -474,15 +742,18 @@
             const frames = new WorkspaceSynchronizedFrames(count, this.capacity, { sampleRate, expiry, definitions: channelDefinitions,
                 names: channelNames, symbolVersion: 2, resolveFrame: this.resolveFrame, onChange: () => this.onChange() });
             frames.retainedPredecessors = 3;
-            frames.waitMs = config.waitMs;
+            frames.updateGrid(sampleRate, holdMs, config.waitMs);
             frames.channelSourceIds = mappings.map(entry => entry.sourceId);
+            frames.rawMappings = mappings;
             frames.channelPacketGroups = [];
             frames.useFormulaInputsOnly = true;
             frames.sampleMethods = mappings.map(entry => config.methods[entry.sourceId] ?? 'hold');
             if (frames.estimatedMemoryBytes > this.memoryLimit()) throw new Error('全局通道状态超过内存预算');
             beforeCommit();
             this.numericSource.frames?.dispose();
-            Object.assign(this, { mappings, sampleRate, holdMs, waitMs: config.waitMs, methods: config.methods, timebases, appliedTimebases: { ...timebases } });
+            Object.assign(this, { mappings, sampleRate, holdMs, waitMs: config.waitMs, rebuildSyncHistory: config.rebuildSyncHistory,
+                methods: config.methods, timebases, appliedTimebases: { ...timebases } });
+            this.mappedSourceCount = new Set(mappings.map(entry => entry.sourceId)).size;
             const records = mappings.map((entry, index) => ({ number: index + 1, id: idFor(entry), name: channelNames[index] }));
             Object.assign(this.dataEngine.globals, { channelsCount: String(count), channelNames, channelColors, channelDefinitions,
                 channelRecords: records, rebuildHistory: true, symbolVersion: 2 });
@@ -494,6 +765,16 @@
             this.latestReceipt = -Infinity; this.pendingGrid = false;
             this.lastEventTime = -Infinity;
             this.onChange();
+        }
+
+        changeGridForFuture({ sampleRate = this.sampleRate, holdMs = this.holdMs, waitMs = this.waitMs,
+            rebuildSyncHistory = this.rebuildSyncHistory }) {
+            const frames = this.numericSource.frames;
+            if (!this.backendSync?.available && (frames.sampleRate !== sampleRate ||
+                frames.gridRule.holdMs !== holdMs || frames.gridRule.waitMs !== waitMs))
+                frames.updateGrid(sampleRate, holdMs, waitMs);
+            this.numericSource.sampleRate.rate = sampleRate;
+            Object.assign(this, { sampleRate, holdMs, waitMs, rebuildSyncHistory });
         }
 
         setPaused(paused, now) {
@@ -532,7 +813,7 @@
 
         createAlignmentReplay(settings = this.settings) {
             const replay = new WorkspaceChannelCapture(settings, this.capacity, {
-                resolveFrame: this.resolveFrame, memoryLimit: this.memoryLimit
+                resolveFrame: this.resolveFrame, memoryLimit: this.memoryLimit, sourceBacked: this.sourceBacked
             });
             replay.pauses = this.pauses;
             for (const [id, state] of this.clockAnchors) {
@@ -567,10 +848,13 @@
         }
         resize(capacity) { this.capacity = capacity; this.numericSource.frames.resize(capacity); this.trim(); }
         trim() {
-            const frames = this.numericSource.frames, budget = this.memoryLimit();
-            while (frames.length > 1 && frames.estimatedMemoryBytes > budget)
+            const frames = this.numericSource.frames, totalBudget = this.memoryLimit();
+            const sourceBudget = totalBudget / Math.max(1, 2 * this.mappedSourceCount);
+            for (const history of frames.sourceHistories.values()) history.trim(sourceBudget);
+            const sourceBytes = frames.sourceHistoryBytes, budget = totalBudget - Math.min(totalBudget / 2, sourceBytes);
+            while (frames.length > 1 && frames.estimatedMemoryBytes - sourceBytes > budget)
                 frames.discardOldest(Math.min(frames.length - 1, Math.max(1, Math.ceil(frames.length / 4))));
-            if (frames.estimatedMemoryBytes > budget) {
+            if (frames.estimatedMemoryBytes - sourceBytes > budget) {
                 // A read batch can contain many real samples with the same timestamp.
                 const eventLimit = Math.max(1, Math.floor(budget / Math.max(1, frames.events.size) / 256));
                 const limit = Math.max(1, Math.floor(budget / 512));
@@ -600,7 +884,7 @@
             // Reclaim once after the batch instead of checking retention for each event.
             frames.capacity += Math.min(1024, events.length);
             try {
-                for (const { time, values, origin } of events) {
+                for (const { time, values, origin, ref } of events) {
                     if (!Number.isFinite(time)) continue;
                     const normalized = Math.max(time, this.lastEventTime);
                     if (normalized - this.lastEventTime > capacity * 1000 / this.sampleRate && frames.active) {
@@ -608,7 +892,8 @@
                         frames.stop();
                     }
                     frames.start(normalized);
-                    frames.recordValues(normalized, values, origin, time);
+                    if (ref) frames.recordSource(normalized, ref, origin, time);
+                    else frames.recordValues(normalized, values, origin, time);
                     this.lastEventTime = normalized;
                 }
                 added = Number.isFinite(this.lastEventTime) ? this.advanceGrid(Math.min(until, this.lastEventTime), finish) : 0;
@@ -709,6 +994,7 @@
                 columns.push([index, entry.number - 1]); inputs.set(entry.sourceId, columns);
             }
             const lanes = [];
+            let maxValuesPerEvent = 1;
             for (const { settings, capture } of connections) {
                 const columns = inputs.get(settings.id), engine = capture.dataEngine;
                 if (!columns) continue;
@@ -755,11 +1041,14 @@
                 const index = cursor.readFrame === null ? Math.max(0, frames.length - this.capacity)
                     : Math.max(0, cursor.readFrame + 1 - first);
                 const end = boundary ? Math.min(frames.length, boundary.last + 1 - first) : frames.length;
-                lanes.push({ cursor, columns, frames, protocol, engine, capture, index, end,
+                const sourceBacked = this.sourceBacked && !protocol;
+                if (!sourceBacked) maxValuesPerEvent = Math.max(maxValuesPerEvent, columns.length);
+                lanes.push({ cursor, columns, frames, protocol, engine, capture, index, end, sourceBacked,
                     markerIndex: this.markerIndex(timing, engine), id: settings.id });
             }
             const events = [];
-            limit = Math.min(limit, Math.max(1, Math.floor(131072 / Math.max(1, this.mappings.length))));
+            // One event comes from one lane. Source-backed events store a single frame reference.
+            limit = Math.min(limit, Math.floor(131072 / maxValuesPerEvent));
             let work = limit + lanes.length, scanLimited = false, futureReceipt = Infinity;
             const peek = lane => {
                 const { cursor, frames } = lane;
@@ -809,17 +1098,18 @@
                     const time = cursor.timing.mode === 'receive' ? Math.max(sample.time, cursor.lastTime ?? -Infinity) : sample.time;
                     cursor.lastTime = time;
                     if (cursor.timing.mode === 'device' && cursor.timing.deviceClock === 'shared') this.sharedAnchor.sourceId ??= lane.id;
+                    const ref = lane.sourceBacked ? { id: lane.id, source: cursor.source, frameIndex } : null;
                     const values = [];
-                    for (const [target, local] of lane.columns) {
+                    if (!ref) for (const [target, local] of lane.columns) {
                         if (!projected || projected.values.has(local))
                             values.push([target, projected ? projected.values.get(local) : frames.getValue(local, index)]);
                     }
-                    if (!values.length) continue;
+                    if (!values.length && !ref) continue;
                     if (Number.isFinite(sample.gapStart) && sample.gapStart < sample.time) {
-                        cursor.pending.push({ time: sample.gapStart, receivedAt: timestamp, values: lane.columns.map(([target]) => [target, NaN]),
-                            origin: null });
+                        cursor.pending.push({ time: sample.gapStart, receivedAt: timestamp, values: ref ? values : lane.columns.map(([target]) => [target, NaN]),
+                            origin: null, ref });
                     }
-                    cursor.pending.push({ time, receivedAt: timestamp, values, origin: {
+                    cursor.pending.push({ time, receivedAt: timestamp, values, ref, origin: {
                         sourceId: lane.id, epoch: cursor.epoch, generation: cursor.generation, order, timestamp,
                         captureTime, alignedTime: time, missingBefore: sample.missingBefore, period: sample.period,
                         sampleRate: lane.protocol ? undefined : cursor.timing.mode === 'fixed'
@@ -894,8 +1184,8 @@
     }
 
     function workspaceFftFrames(snapshots) {
-        const { head, length, segments, waitMs } = snapshots[0];
-        return { ...workspaceSamplingMethods, head, length, segments, waitMs,
+        const { head, length, segments, samplingRules, waitMs } = snapshots[0];
+        return { ...workspaceSamplingMethods, head, length, segments, samplingRules, waitMs,
             channelCount: snapshots.length, rawChannelCount: snapshots.length,
             events: new Map(snapshots.map((snapshot, index) => [index, fftEvents(snapshot.events)])),
             expiry: snapshots.map(snapshot => snapshot.expiry), sampleMethods: snapshots.map(snapshot => snapshot.method) };
@@ -907,6 +1197,7 @@
 
     const workspaceSamplingMethods = {
         timestampAt: S.SynchronizedFrames.prototype.timestampAt,
+        _samplingRule: WorkspaceSynchronizedFrames.prototype._samplingRule,
         _estimate: WorkspaceSynchronizedFrames.prototype._estimate,
         _historyEvent: WorkspaceSynchronizedFrames.prototype._historyEvent,
         copyChannel: WorkspaceSynchronizedFrames.prototype.copyChannel

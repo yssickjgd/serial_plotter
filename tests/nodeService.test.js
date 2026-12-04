@@ -55,7 +55,12 @@ test('V3 serves the existing page, negotiates its authenticated protocol and pre
     assert.equal(health.engine, 'cpu');
     const page = await fetch(origin);
     assert.match(page.url, /engine=v3/);
-    assert.match(await page.text(), /Scientific Plotter/);
+    const markup = await page.text();
+    assert.match(markup, /Scientific Plotter/);
+    assert.equal(await (await fetch(origin + '/?engine=legacy')).text(), markup);
+    assert.equal((await fetch(origin + '/bridge.html')).status, 404);
+    assert.equal((await fetch(origin + '/v2/index.html')).status, 404);
+    assert.equal((await fetch(origin + '/v2/dspWorker.mjs')).status, 200);
     assert.equal((await fetch(origin + '/backend/node_service.cjs')).status, 404);
     const client = await connection(t, origin);
     assert.equal((await client.request({ cmd: 'list' })).code, 'pair-required');
@@ -69,6 +74,44 @@ test('V3 serves the existing page, negotiates its authenticated protocol and pre
     assert.equal(response.status, 200);
     assert.deepEqual(decodeAnalysisJob(await response.arrayBuffer()), { values: Float64Array.of(1, NaN, Infinity), exact: 2n ** 60n });
     assert.equal((await fetch(origin + '/api/v3/analysis', { method: 'POST', headers: { ...headers, Origin: 'https://example.com' }, body })).status, 403);
+});
+
+test('V3 prepares workspace sample references from authenticated capture before dispatch', async t => {
+    const calls = [], reads = [], samples = Float32Array.of(.125, -.25);
+    const { origin } = await fixture(t, {
+        captureFactory: () => ({
+            readWorkspaceBatch(batch, budget) {
+                reads.push({ reference: batch.captureRead, budget });
+                if (batch.captureRead.epoch !== 4) return null;
+                return { ...batch, captureSlices: [{ first: 0, end: 2, width: 4, channels: 1,
+                    bytes: new Uint8Array(samples.buffer) }] };
+            },
+            close: async () => {}, clear: async () => {}
+        }),
+        analysisFactory: () => ({
+            analysisKinds: ['workspace-sync'],
+            run: async task => { calls.push(task); return { samples: task.sources[0].captureSlices[0].bytes }; },
+            dispose: async () => {}
+        })
+    });
+    const client = await connection(t, origin);
+    const paired = await client.request({ cmd: 'pair', code: 'test-owner-code' });
+    assert.equal(paired.workspaceCaptureReads, true);
+    const headers = { Authorization: 'Bearer ' + paired.session, 'Content-Type': 'application/octet-stream', Origin: origin };
+    const batch = { id: 'primary', frames: new Float64Array(10),
+        captureRead: { stream: 'stream', epoch: 4, first: 0, end: 2 } };
+    const post = source => fetch(origin + '/api/v3/analysis', { method: 'POST', headers,
+        body: encodeAnalysisJob({ kind: 'workspace-sync', operation: 'collect', sources: [source] }) });
+    const response = await post(batch);
+    assert.equal(response.status, 200);
+    assert.deepEqual(decodeAnalysisJob(await response.arrayBuffer()).samples, new Uint8Array(samples.buffer));
+    assert.equal(reads[0].budget, 32 * 1048576);
+    const browserSlice = { ...batch, captureSlices: [] };
+    assert.equal((await post(browserSlice)).status, 400);
+    const stale = await post({ ...batch, captureRead: { ...batch.captureRead, epoch: 5 } });
+    assert.equal(stale.status, 400);
+    assert.equal((await stale.json()).code, 'workspace-capture-stale');
+    assert.equal(calls.length, 1);
 });
 
 test('V3 protects active sessions, resumes disconnected owners and releases over HTTP', async t => {
@@ -219,6 +262,42 @@ test('closing the capture gate omits paused serial and PCM from backend history'
     const last = retained.header.lengths.at(-1);
     const offset = retained.payload.byteLength - Math.ceil(last / 8) * 8;
     assert.equal(decodeV3Packet(retained.payload.subarray(offset, offset + last)).header.first, 6);
+});
+
+test('clearing capture rejects delayed PCM from before the cut and retains fresh serial and PCM', async t => {
+    const drivers = new Map();
+    const { service, origin } = await fixture(t, { captureFactory: undefined,
+        openTransport: async ({ mode }, callbacks) => {
+            drivers.set(mode, callbacks);
+            return { close: async () => {} };
+        } });
+    const client = await connection(t, origin);
+    await client.request({ cmd: 'pair', code: 'test-owner-code', captureReplay: true, captureFeed: true });
+    const serial = await client.request({ cmd: 'open', source: 'serial', settings: { mode: 'serial' } });
+    const audio = await client.request({ cmd: 'open', source: 'audio', settings: { mode: 'audio' } });
+    const stamp = Date.now() - 100;
+    const sendPcm = (first, timestamp) => drivers.get('audio').onAudio(first, 48000, Float32Array.of(first), 1, { timestamp });
+    drivers.get('serial').onBytes(Buffer.of(1));
+    sendPcm(0, stamp);
+
+    assert.equal((await client.request({ cmd: 'capture-clear' })).ok, true);
+    const capture = service.backend.capture;
+    assert.equal(capture.diagnostics().streams[serial.stream].retainedFrames, 0);
+    assert.equal(capture.diagnostics().streams[audio.stream].retainedFrames, 0);
+    sendPcm(1, stamp + 1);
+    drivers.get('serial').onBytes(Buffer.of(2));
+    sendPcm(2, Date.now());
+    const batch = capture.replay({ [serial.stream]: 0, [audio.stream]: 0 }, service.backend.retainedSources(),
+        { respectClear: true });
+    assert.deepEqual(batch.header.gaps, []);
+    const packets = [];
+    let offset = 0;
+    for (const length of batch.header.lengths) {
+        packets.push(decodeV3Packet(batch.payload.subarray(offset, offset + length)));
+        offset += Math.ceil(length / 8) * 8;
+    }
+    assert.deepEqual(packets.map(({ header, payload }) => header.event === 'pcm' ? header.first :
+        Array.from(payload.subarray(0, 1))), [[2], 2]);
 });
 
 test('a slow subscriber draws from both retained sources without disconnecting or losing capture cursors', { timeout: 8000 }, async t => {

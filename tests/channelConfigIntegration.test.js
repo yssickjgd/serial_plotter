@@ -535,6 +535,7 @@ test('computed numeric values flow into FFT search and CSV without synthetic raw
     f.app.service.pause(true); f.app.widgets.applySettings(wave); f.app.tools.syncPaused();
     f.app.tools.syncSources({ referenceId: wave.id });
     f.change('plot-view-mode', 'frequency');
+    for (let i = 0; i < 10 && !wave.view._frequencyForChannel(number - 1).fftSize; i++) await f.tick(10);
     assert.equal(wave.view._frequencyForChannel(number - 1).fftSize, 4);
     f.change('monitor-search-query', '3'); f.change('monitor-search-tolerance', '0');
     await f.app.tools.requestSearch('nearest');

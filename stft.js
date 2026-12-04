@@ -12,15 +12,17 @@
     }
 
     function createStftProcessor(task, fft = spectrum.fftInPlace, coefficient = spectrum.windowCoefficient) {
-        const { first, values, cuts = [], windowPoints, overlapPercent, windowType, removeDc } = task;
+        const { first, values, cuts = [], windowPoints, overlapPercent, windowType, removeDc, latestFirst } = task;
         const { fftSize, hop } = resolveStftGrid(0, windowPoints, windowPoints, overlapPercent);
         const bins = fftSize / 2 + 1;
         const window = Float64Array.from({ length: windowPoints }, (_, i) => coefficient(windowType, i, windowPoints));
         const weight = window.reduce((sum, value) => sum + value, 0) || 1;
         const real = new Float64Array(fftSize), imaginary = new Float64Array(fftSize);
         const columns = [];
-        let start = Math.ceil(Math.max(first, task.requestFirst ?? first) / hop) * hop;
-        const end = Math.min(first + values.length - windowPoints + 1, task.requestEnd ?? Infinity);
+        const step = latestFirst == null ? hop : 1;
+        let start = latestFirst ?? Math.ceil(Math.max(first, task.requestFirst ?? first) / hop) * hop;
+        const end = start < first ? start : Math.min(first + values.length - windowPoints + 1,
+            latestFirst == null ? task.requestEnd ?? Infinity : latestFirst + 1);
         let cutIndex = 0;
         function appendColumn() {
             const magnitude = new Float32Array(bins).fill(NaN), phase = new Float32Array(bins).fill(NaN);
@@ -52,8 +54,8 @@
         return {
             step(budget) {
                 const count = Math.max(1, Math.floor(budget / (fftSize * 8)));
-                for (let i = 0; i < count && start < end; i++, start += hop) appendColumn();
-                return start >= end;
+                for (let i = 0; i < count && start < end; i++, start += step) appendColumn();
+                return !(start < end);
             },
             result: () => ({ columns, nextFirst: start })
         };

@@ -19,7 +19,7 @@ const cli = parseArgs({ options: {
     'backend-capture': { type: 'boolean' }, 'node-backend': { type: 'boolean' }, 'wavelet-band': { type: 'string' }, 'wavelet-points': { type: 'string' },
     'web-trial': { type: 'boolean' }, 'stft-window': { type: 'string', default: '2048' },
     'stft-view': { type: 'string', default: 'phaseSpectrogram' },
-    'expect-compute-engine': { type: 'string' },
+    'expect-compute-engine': { type: 'string' }, 'workspace-relay': { type: 'boolean' },
     'check-fixture': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
 } }).values;
 if (cli.help) {
@@ -28,6 +28,7 @@ if (cli.help) {
         'Use --stft-view spectrogram|phaseSpectrogram and --stft-window 0|2–65536.\n' +
         'Use --web-trial with browser injection to replay without pairing, or --node-backend to invoke Node V3.\n' +
         'Use --wavelet-band LOW,HIGH and --wavelet-points N for the paused transform.\n' +
+        'Use --workspace-relay with Node back-end capture to compare browser sample uploads with capture references.\n' +
         'Use --check-fixture to validate the shared replay fixture without starting Python or Chrome.');
     process.exit(0);
 }
@@ -37,6 +38,8 @@ const expectedComputeEngine = cli['expect-compute-engine'] ?? engine;
 const backendCapture = cli['backend-capture'] === true;
 const nodeBackend = cli['node-backend'] === true;
 const webTrial = cli['web-trial'] === true;
+const workspaceRelay = cli['workspace-relay'] === true;
+if (workspaceRelay && (!nodeBackend || !backendCapture)) throw new Error('--workspace-relay requires Node back-end capture');
 const stftWindow = Number(cli['stft-window']), stftView = cli['stft-view'];
 if (webTrial && backendCapture) throw new Error('Web trial uses browser injection');
 if (!['spectrogram', 'phaseSpectrogram'].includes(stftView) || !Number.isSafeInteger(stftWindow) ||
@@ -72,7 +75,7 @@ if (backendCapture) {
 }
 const comparisonWavelet = rawWorkspace.widgets.find(widget => widget.id === waveletId);
 Object.assign(comparisonWavelet.settings, { computeWindowPoints: computePoints, viewMode: stftView,
-    stftWindowPoints: stftWindow, stftOverlap: 75 });
+    stftWindowPoints: stftWindow, stftStepEnabled: true, stftOverlap: 75 });
 if (frequencyBand) Object.assign(comparisonWavelet.settings, { yAuto: false, frequencyRows: 0,
     yMin: frequencyBand[0], yMax: frequencyBand[1] });
 const workspace = WidgetConfig.validateWorkspaceConfig(rawWorkspace);
@@ -88,7 +91,7 @@ const fixture = {
     pcmChannels: 2, pcmBlock, sourceBlocks, warmup, seconds,
     synchronizedCapacity: Number(workspace.global.maxPoints), synchronizationRate: workspace.workspaceChannels.sampleRate,
     inputPath: backendCapture ? nodeBackend ? 'node-capture-drivers' : 'python-capture-drivers' : 'browser-injection',
-    frequencyBand, computePoints, stftView, stftWindow, webTrial
+    frequencyBand, computePoints, stftView, stftWindow, webTrial, workspaceRelay
 };
 if (cli['check-fixture']) {
     console.log(JSON.stringify(fixture, null, 2));
@@ -232,7 +235,7 @@ try {
     const result = await devtools.evaluate('(' + runInBrowser.toString() + ')(' + JSON.stringify({
         workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
-        webTrial, stftWindow, stftView, nodeBackend
+        webTrial, stftWindow, stftView, nodeBackend, workspaceRelay
     }) + ')', devtools.timeout);
     if (cli['cpu-profile']) {
         const { profile: sample } = await devtools.call('Profiler.stop');

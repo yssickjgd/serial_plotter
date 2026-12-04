@@ -164,6 +164,7 @@ function bootApplication(config = null, options = {}) {
         ResizeObserver: class { observe() {} disconnect() {} },
         Event: class { constructor(type, options) { this.type = type; Object.assign(this, options); } }
     });
+    context.location = new URL('file:///index.html');
     if (options.location) Object.assign(context, { location: options.location, URL, URLSearchParams,
         WebSocket: options.WebSocket, fetch: options.fetch, AbortSignal });
     for (const [, script] of html.matchAll(/<script src="([^"]+)"/g))

@@ -37,7 +37,8 @@ const WAVE_DEFAULTS = {
 const BYTE_DEFAULTS = {
     connectionSource: 'primary', engineSource: null, protocolFieldPaths: null, captureMode: 'hex', hexBoundary: 'idle', textEncoding: 'utf-8', textBoundary: 'idle', idleGapSeconds: '0.001', exportSettings: null
 };
-const UI_LAYOUT_DEFAULTS = { leftWidth: 268, rightWidth: 320, leftOpen: true, rightOpen: true, sendHeight: 200, leftSplitRatio: .5 };
+const UI_LAYOUT_DEFAULTS = { leftWidth: 268, rightWidth: 320, leftOpen: true, rightOpen: true,
+    searchOpen: true, sendOpen: true, sendHeight: 200, leftSplitRatio: .5 };
 const copy = value => JSON.parse(JSON.stringify(value));
 const isValidWidgetId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]+$/.test(id) && !['numeric', 'base'].includes(id);
 const pick = (object, defaults) => Object.fromEntries(Object.keys(defaults)
@@ -459,7 +460,7 @@ function validateWorkspaceConfig(config) {
         throw new Error('界面布局配置无效');
     const uiLayout = pick(config.uiLayout ?? {}, UI_LAYOUT_DEFAULTS);
     if (['leftWidth', 'rightWidth'].some(key => !Number.isFinite(uiLayout[key]) || uiLayout[key] < 240 || uiLayout[key] > 700) ||
-        ['leftOpen', 'rightOpen'].some(key => typeof uiLayout[key] !== 'boolean') ||
+        ['leftOpen', 'rightOpen', 'searchOpen', 'sendOpen'].some(key => typeof uiLayout[key] !== 'boolean') ||
         !Number.isFinite(uiLayout.leftSplitRatio) || uiLayout.leftSplitRatio <= 0 || uiLayout.leftSplitRatio >= 1 ||
         !Number.isFinite(uiLayout.sendHeight) || uiLayout.sendHeight < 160 || uiLayout.sendHeight > 1e7)
         throw new Error('界面布局尺寸或收起状态无效');

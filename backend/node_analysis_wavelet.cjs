@@ -18,7 +18,7 @@ function waveletInput(task) {
     return { ...task, values: values instanceof Float64Array ? values : Float64Array.from(values), cuts: cuts ?? [] };
 }
 
-function createWaveletJobs(defaultEngine, workspaceSamples) {
+function createWaveletJobs(defaultEngine) {
     let cacheBytes = 0, window, cuda;
     const cache = new Map();
 
@@ -43,36 +43,18 @@ function createWaveletJobs(defaultEngine, workspaceSamples) {
         return { ...processor.result(), computeEngine: 'cpu' };
     }
 
-    async function direct(task) {
-        if (task.workspaceRead != null) {
-            if (task.values !== undefined) throw new TypeError('小波同步表输入引用无效');
-            const [samples] = await workspaceSamples([task.workspaceRead]);
-            task = { ...task, ...samples };
-        }
+    function direct(task) {
         return calculate(waveletInput(task), defaultEngine);
     }
 
     async function history(blocks) {
-        const groups = new Map(), inputs = new Map();
-        for (const block of blocks) {
-            const reference = block.workspaceRead;
-            if (reference == null) continue;
-            const key = JSON.stringify([reference.key, reference.token, reference.protocol ?? false, reference.computed ?? false]);
-            const group = groups.get(key) ?? [];
-            group.push(block);
-            groups.set(key, group);
-        }
-        for (const group of groups.values()) {
-            const samples = await workspaceSamples(group.map(block => block.workspaceRead));
-            for (let index = 0; index < group.length; index++) inputs.set(group[index], samples[index]);
-        }
         let resultBytes = 0;
         const results = [];
         for (const block of blocks) {
             const { tile, stable = false } = block;
             if (typeof tile !== 'string' || !tile.length || tile.length > 512 || typeof stable !== 'boolean')
                 throw new TypeError('小波历史块标识无效');
-            let task = waveletInput({ ...block.task, ...inputs.get(block) });
+            let task = waveletInput(block.task);
             const { visibleLength: length, visibleStart = 0, values, dcOffset } = task;
             if (!Number.isInteger(length) || length < 16 || length > maxWaveletWindowPoints || visibleStart !== 0 || values.length !== length)
                 throw new RangeError('小波历史块窗口无效');

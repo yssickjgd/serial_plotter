@@ -3,7 +3,8 @@
     const S = root.SerialPlotter ??= {};
     const eventTime = event => event.traceTime ?? event.timestamp;
     function nativeChannelEvents(frames, channel) {
-        return frames.events instanceof Map && channel < frames.rawChannelCount ? frames.events.get(channel) ?? [] : null;
+        return frames.events instanceof Map && channel < frames.rawChannelCount
+            ? frames.rawEvents?.(channel) ?? frames.events.get(channel) ?? [] : null;
     }
     function nativeEventEnd(events, time) {
         let lo = 0, hi = events.length;

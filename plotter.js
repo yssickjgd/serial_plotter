@@ -47,7 +47,7 @@ function sampleTimeBounds(plot, start, end, follow) {
         follow = plot.vp?.time.autoFollow;
     }
     if (plot.frames.liveTimeBounds && follow)
-        return plot.frames.liveTimeBounds(plot.vp.time.displayCount);
+        return plot.frames.liveTimeBounds(plot.vp.time.displayCount, plot._workspaceTimeChannels());
     if (plot.frames.timeBounds) return plot.frames.timeBounds(start, end, false);
     if ((!plot.receiveTimeAxis && !activeTimeProjection(plot)) || plot.timeXUnit !== 's' ||
         plot.frames.responseMode || end <= start || plot.frames.timestampsMonotonic === false) return null;
@@ -616,9 +616,8 @@ class Plotter {
                 oldBounds[mode].max !== this.yBounds[mode].max)
                 this._clearYZoom(mode);
         }
-        if (oldMode !== this.displayMode || oldDc !== this.removeDcForFft ||
-            oldWindow !== this.fftWindow || oldOverlap !== this.fftOverlap)
-            this._invalidateFft(oldOverlap !== this.fftOverlap);
+        const fftSettingsChanged = oldDc !== this.removeDcForFft || oldWindow !== this.fftWindow || oldOverlap !== this.fftOverlap;
+        if (oldMode !== this.displayMode || fftSettingsChanged) this._invalidateFft(fftSettingsChanged);
         this._markViewDirty();
         if (this.isPaused) this.draw();
     }
@@ -694,6 +693,8 @@ class Plotter {
         }
     }
 
+    get frequencySampleRate() { return this._fftInput?.sampleRate ?? this.sampleRateHz; }
+
     _formatFrequencyBin(bin, fftSize, unit = this.freqXUnit) {
         if (this.frames.responseMode && unit !== 'bins') {
             if (!(fftSize > 0)) return '-- cycles/sample';
@@ -701,8 +702,9 @@ class Plotter {
                 : `${this._formatAxisNumber(bin / fftSize)} cycles/sample`;
         }
         if (unit === 'bins') return String(Math.round(bin));
-        if (!(this.sampleRateHz > 0) || !(fftSize > 0)) return '-- Hz';
-        return `${this._formatAxisNumber(bin * this.sampleRateHz / fftSize)} Hz`;
+        const rate = this.frequencySampleRate;
+        if (!(rate > 0) || !(fftSize > 0)) return '-- Hz';
+        return `${this._formatAxisNumber(bin * rate / fftSize)} Hz`;
     }
 
     _formatAxisNumber(value) {
@@ -964,8 +966,13 @@ class Plotter {
 
     _timeExtent() {
         if (this.frames.responseMode) return null;
-        return this.frames.liveTimeBounds ? this.frames.liveTimeBounds(Infinity)
+        return this.frames.liveTimeBounds ? this.frames.liveTimeBounds(Infinity, this._workspaceTimeChannels())
             : sampleTimeBounds(this, 0, this.frames.length, false);
+    }
+
+    _workspaceTimeChannels() {
+        if (!this.frames.sourceHistories?.size) return undefined;
+        return this.channels.flatMap((channel, index) => channel.visible ? [index] : []);
     }
 
     _timeZoomBounds() {
@@ -1027,7 +1034,7 @@ class Plotter {
         return this._fftWindow(mode).range;
     }
 
-    /** Align live FFT windows on absolute sample ordinals, independent of ring-buffer offsets. */
+    /** Advance the live FFT by samples received since its last submission. */
     _fftWindow(mode = this.displayMode) {
         const sourceGeneration = this.frames.generation;
         if (this.frames.responseMode) return { range: { start: 0, end: this.frames.count },
@@ -1036,28 +1043,42 @@ class Plotter {
         const head = this._fftFirstOrdinal();
         const overlap = this.fftOverlap !== null && mode !== 'time';
         const time = this.vp.time;
-        const historical = this.isPaused || overlap && (!time.autoFollow || time.followLag > 0 || time.followTime?.lag > 0);
+        const centeredHistory = this.displayMode !== 'time' && this._timeCenterOrder !== null;
+        const historical = this.isPaused || mode !== 'time' && (centeredHistory ||
+            overlap && (!time.autoFollow || time.followLag > 0 || time.followTime?.lag > 0));
         const range = this._limitComputeRange(historical ? this._timeViewportRange()
             : { start: Math.max(0, total - this.plotWindowPoints), end: total });
-        const count = range.end - range.start;
         const latest = head + range.end;
+        const sections = this.frames.segments;
+        let sampleRate, rateStart = head;
+        if (sections?.length && range.end > range.start) {
+            let index = sections.length - 1;
+            while (index >= 0 && sections[index].first >= latest) index--;
+            if (index >= 0) {
+                const step = sections[index].step;
+                sampleRate = 1000 / step;
+                // Keep the preceding grid only while it uses the same sample period.
+                const earliest = head + Math.max(0, range.start - (range.end - range.start) + 1);
+                while (index > 0 && sections[index].first > earliest && sections[index - 1].step === step) index--;
+                rateStart = Math.max(head, sections[index].first);
+            }
+        }
+        const start = Math.max(range.start, rateStart - head);
+        const count = range.end - start;
         if (!overlap || historical || count < 2)
-            return { range, first: head + range.start, last: latest, sourceGeneration, grid: null };
+            return { range: { start, end: range.end }, first: head + start, last: latest,
+                sourceGeneration, sampleRate, grid: null, historical };
 
         let grid = this._fftGrid;
         const hop = count - Math.floor(count * this.fftOverlap / 100);
-        if (grid?.sourceGeneration !== sourceGeneration || grid?.count !== count)
-            grid = { sourceGeneration, count, anchor: latest };
-        let last = grid.anchor + Math.floor((latest - grid.anchor) / hop) * hop;
+        if (grid?.sourceGeneration !== sourceGeneration || grid?.count !== count || grid?.sampleRate !== sampleRate)
+            grid = { sourceGeneration, count, sampleRate, anchor: latest };
+        let last = latest - grid.anchor >= hop ? latest : grid.anchor;
         const previous = this._fftPending?.input ?? this._fftInput;
-        // Preserve a completed or in-flight window until another hop is due.
-        // If that next aligned window is already gone, start a new grid at the live edge.
-        if (last - count < head && (previous?.grid !== grid || previous.last !== last)) {
-            grid = { sourceGeneration, count, anchor: latest };
-            last = latest;
-        }
+        // A completed or in-flight window can survive input eviction until its next hop.
+        if (last - count < rateStart && (previous?.grid !== grid || previous.last !== last)) last = latest;
         return { range: { start: last - count - head, end: last - head },
-            first: last - count, last, sourceGeneration, grid };
+            first: last - count, last, sourceGeneration, sampleRate, grid };
     }
 
     _isFftCurrent(input) {
@@ -1073,7 +1094,10 @@ class Plotter {
         if (this._isFftCurrent(input)) return this._fftCache;
         if (this._fftPending) return this._fftCache;
         if (this.fftWorkerPool?.backend?.state === 'offline') return this._fftCache;
-        if (input.grid) this._fftGrid = input.grid;
+        if (input.grid) {
+            this._fftGrid = input.grid;
+            input.grid.anchor = input.last;
+        }
         if (this.fftWorkerPool && !this.frames.responseMode) {
             const frames = this.frames, version = frames.version, generation = this._fftGeneration;
             const inputs = [];
@@ -1096,10 +1120,11 @@ class Plotter {
                 const valid = () => {
                     if (this._disposed || this.frames !== frames || this._fftGeneration !== generation ||
                         frames.generation !== input.sourceGeneration) return false;
-                    if (this.fftOverlap === null || this.displayMode === 'time') return true;
+                    if (this.displayMode === 'time') return true;
                     const target = this._fftWindow();
-                    return input.grid ? Boolean(target.grid) && this._fftGrid === input.grid
-                        : !target.grid && sameFftWindow(input, target);
+                    if (input.grid) return target.grid === input.grid;
+                    return !target.grid && (input.historical || target.historical
+                        ? sameFftWindow(input, target) : true);
                 };
                 this._fftPending = request;
                 this._fftAt = now;
@@ -1573,8 +1598,12 @@ class Plotter {
             const total = this._scrollTotal(), { first, last } = this._frequencyViewport(total);
             return { base: [this._minimumXIndex(), total - 1], view: [first, last], scale: this.freqXScale };
         }
-        const extent = this._vp.followTime && this._timeExtent(), zoom = extent && this._timeZoomBounds();
-        if (zoom) return { base: [extent.first, extent.last], view: [zoom.first, zoom.last] };
+        const extent = (this._vp.followTime || this.frames.sourceHistories?.size) && this._timeExtent();
+        if (extent) {
+            const { start, end } = this._timeViewportRange();
+            const bounds = sampleTimeBounds(this, start, end);
+            if (bounds) return { base: [extent.first, extent.last], view: [bounds.first, bounds.last] };
+        }
         const { scrollOffset, displayCount } = this._vp;
         return { base: [this._minimumXIndex(), this._scrollTotal()], view: [scrollOffset, scrollOffset + displayCount] };
     }
@@ -1593,7 +1622,7 @@ class Plotter {
         if (!next) return;
         if (this.displayMode === 'time') {
             this._timeCenterOrder = null;
-            const timed = this._vp.followTime && this._timeExtent();
+            const timed = (this._vp.followTime || this.frames.sourceHistories?.size) && this._timeExtent();
             this._clearTimeZoomAnchor();
             if (timed) {
                 this._vp.scrollOffset = this._timeBoundaryIndex(next[0], false);

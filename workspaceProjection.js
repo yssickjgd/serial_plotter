@@ -6,6 +6,9 @@
     const originFields = ['epoch', 'generation', 'order', 'timestamp', 'captureTime', 'alignedTime', 'missingBefore', 'period',
         'sampleRate', 'fixedSampleRate', 'breakBefore', 'byteOffset', 'endByte', 'arrival'];
     const originStride = originFields.length + 1, eventStride = 7;
+    // Leave room for settings and wire metadata under the 96 MiB analysis request limit.
+    const sourceUploadBytes = 32 * 1048576;
+    const packedRecordBytes = record => Math.ceil(record.byteLength / 8) * 8 + 80;
 
     function packWorkspaceDelta(workspace, id, since) {
         const { frames } = workspace.numericSource;
@@ -57,6 +60,24 @@
             events.push({ channel, floor, first, values });
             positions.push([channel, end]);
         }
+        const sourceHistories = [], sourcePositions = [];
+        const previousSources = new Map(reset ? [] : since.sourceHistories);
+        for (const [id, history] of frames.sourceHistories ?? []) {
+            const [floor, first, end] = limits(history, previousSources.get(id));
+            const values = new Float64Array((end - first) * eventStride);
+            for (let index = first, offset = 0; index < end; index++) {
+                const event = history.at(index - floor);
+                values[offset++] = event.timestamp;
+                values[offset++] = event.traceTime;
+                values[offset++] = event.frameIndex;
+                values[offset++] = event.sealedThrough;
+                values[offset++] = packOrigin(event.origin);
+                values[offset++] = event.sampleOrdinal;
+                values[offset++] = packSection(event.sampleSection);
+            }
+            sourceHistories.push({ id, floor, first, values });
+            sourcePositions.push([id, end]);
+        }
         const [sourceFloor, sourceStart, sourceEnd] = limits(frames.origins, since?.origin);
         const sourceValues = new Float64Array(2 * (sourceEnd - sourceStart));
         for (let index = sourceStart, offset = 0; index < sourceEnd; index++) {
@@ -73,6 +94,8 @@
             running: Boolean(frames.active), earliestTrace: frames.earliestTrace, latestTrace: frames.latestTrace,
             latestNativeTime: frames.latestNativeTime, firstTimestamp: frames.firstTimestamp, lastTimestamp: frames.lastTimestamp,
             channelPacketGroups: frames.channelPacketGroups,
+            ...(!workspace.protocolTable && { sampleRate: frames.sampleRate, waitMs: frames.waitMs,
+                gridRule: frames.gridRule, samplingRules: frames.samplingRules }),
             ...(workspace.protocolTable && { sampleRate: frames.sampleRate, expiry: frames.expiry, expiryRules: frames.expiryRules,
                 baseChannelCount: frames.baseChannelCount })
         };
@@ -80,16 +103,16 @@
             generation: lane.generation, epoch: lane.epoch, readFrame: lane.readFrame, lastResync: lane.lastResync,
             invalidLatest: lane.invalidLatest, evictedUnread: lane.evictedUnread, timebaseChanged: lane.timebaseChanged
         }]);
-        return { reset, state, events, formulas, sourceIds, origins: Float64Array.from(origins),
+        return { reset, state, events, sourceHistories, formulas, sourceIds, origins: Float64Array.from(origins),
             sections: Float64Array.from(sections), sourceValues, sourceFloor, sourceStart, lanes,
             pendingGrid: workspace.pendingGrid, appliedTimebases: workspace.appliedTimebases,
-            cursor: { token, next: frames.next, origin: sourceEnd, events: positions, version: frames.version },
+            cursor: { token, next: frames.next, origin: sourceEnd, events: positions, sourceHistories: sourcePositions, version: frames.version },
             ...(reset && { provenanceEpochs: [...frames.provenanceEpochs], definitions: frames.definitions, names: frames.names }) };
     }
 
-    function appendWorkspaceHistory(history, floor, first, count, read) {
+    function appendWorkspaceHistory(history, floor, first, count, read, create = () => new deps.EventHistory()) {
         if (!history || history.nextOrdinal < first) {
-            history = new deps.EventHistory();
+            history = create();
             history.firstOrdinal = history.nextOrdinal = first;
         }
         history.discardFirst(Math.max(0, floor - history.firstOrdinal));
@@ -142,6 +165,19 @@
             });
             frames.events.set(channel, history);
         }
+        for (const { id, floor, first, values } of delta.sourceHistories ?? []) {
+            const source = inputs.get(id) ?? frames.sourceHistories.get(id)?.source;
+            if (!source) continue; // A definition-only update may arrive without source buffers.
+            const history = frames.sourceHistory(id, source);
+            const next = appendWorkspaceHistory(history, floor, first, values.length / eventStride, index => {
+                const offset = index * eventStride;
+                return { timestamp: values[offset], traceTime: values[offset + 1], frameIndex: values[offset + 2],
+                    sealedThrough: values[offset + 3], origin: decodedOrigin(values[offset + 4]),
+                    sampleOrdinal: values[offset + 5], sampleSection: decodedSection(values[offset + 6]) };
+            }, () => new history.constructor(source));
+            frames.sourceHistories.set(id, next);
+            next.trim();
+        }
         for (const { channel, first, values } of delta.formulas)
             for (let index = 0; index < values.length; index++) frames._write(frames.columns, channel, first + index, values[index]);
         for (const column of frames.columns.values()) for (const key of column.keys())
@@ -162,13 +198,12 @@
         }
     }
 
-    function sourceInput(workspace, connections, firsts, limit, boundaries, legacyMarkers) {
-        const result = [], inputs = new Map(), mapped = new Map(), next = new Map();
+    function sourceInput(workspace, connections, firsts, limit, boundaries, legacyMarkers, useCaptureReads) {
+        const result = [], lanes = [], inputs = new Map(), mapped = new Map(), next = new Map();
         for (const { sourceId, number } of workspace.mappings) {
             if (!mapped.has(sourceId)) mapped.set(sourceId, new Set());
             mapped.get(sourceId).add(number - 1);
         }
-        let pending = false;
         for (const { settings, capture } of connections) {
             const { id } = settings, local = mapped.get(id), engine = capture.dataEngine, mode = engine.mode;
             if (!local || mode === 'Raw_Data') continue;
@@ -195,38 +230,73 @@
             // Catch up with high-rate PCM even when an analysis round trip spans several audio blocks.
             const audioRows = engine.audioInput && Number.isFinite(rate)
                 ? Math.min(Math.ceil(rate / 2), Math.floor(4 * 1048576 / (stride * Float64Array.BYTES_PER_ELEMENT))) : 0;
-            let count = Math.max(0, Math.min(Math.max(limit, audioRows), end - start, (boundary?.last ?? Infinity) - start + 1));
+            const requested = Math.max(0, Math.min(Math.max(limit, audioRows), end - start, (boundary?.last ?? Infinity) - start + 1));
+            // An exact 64-bit marker may require a JSON entry alongside the numeric placeholder.
+            const rowBytes = stride * Float64Array.BYTES_PER_ELEMENT + markers.length * 64;
+            const firstRecord = requested && protocol ? frames.rawBytesAt(start - available) : null;
+            const firstRowBytes = requested ? rowBytes + (firstRecord ? packedRecordBytes(firstRecord) : 0) : 0;
+            lanes.push({ id, settings, capture, engine, source, epoch, generation, mode, protocol, columns, markers, activeRecords,
+                frames, available, end, keepFrom, start, stride, rate, boundary, requested, rowBytes, firstRecord, firstRowBytes });
+        }
+        const active = lanes.filter(lane => lane.requested);
+        let spare = sourceUploadBytes - active.reduce((total, lane) => total + lane.firstRowBytes, 0);
+        let remaining = active.length, pending = false;
+        // A legal protocol record can exceed the normal request budget. Send one such row alone.
+        const exclusive = spare < 0 && active.reduce((oldest, lane) =>
+            !oldest || lane.frames.timestampAt(lane.start - lane.available) < oldest.frames.timestampAt(oldest.start - oldest.available)
+                ? lane : oldest, null);
+        for (const lane of lanes) {
+            const { id, settings, capture, engine, source, epoch, generation, mode, protocol, columns, markers, activeRecords,
+                frames, available, end, keepFrom, start, stride, rate, boundary, requested, rowBytes, firstRecord, firstRowBytes } = lane;
+            const allowance = !requested ? 0 : exclusive ? (lane === exclusive ? firstRowBytes : 0)
+                : firstRowBytes + Math.floor(spare / remaining);
+            let count = Math.min(requested, Math.floor(allowance / rowBytes));
+            let used = count * rowBytes;
             const rawPackets = protocol ? [] : undefined;
             if (rawPackets) {
                 let bytes = 0;
+                used = 0;
                 while (rawPackets.length < count) {
-                    const record = frames.rawBytesAt(start - available + rawPackets.length);
-                    if (rawPackets.length && bytes + record.length > 2 * 1048576) break;
-                    rawPackets.push(record); bytes += record.length;
+                    const record = rawPackets.length ? frames.rawBytesAt(start - available + rawPackets.length) : firstRecord;
+                    const cost = rowBytes + packedRecordBytes(record);
+                    if (used + cost > allowance || rawPackets.length && bytes + record.length > 2 * 1048576) break;
+                    rawPackets.push(record); bytes += record.length; used += cost;
                 }
                 count = rawPackets.length;
             }
+            if (requested) {
+                remaining--;
+                spare += firstRowBytes - used;
+            }
             if (start + count < end && (!boundaries || boundary?.last >= start + count)) pending = true;
-            const data = count ? new Float64Array(count * stride) : empty;
+            const span = useCaptureReads && !protocol && count > 0 &&
+                columns.every(channel => channel < (frames.rawSignalCount ?? frames.rawChannelCount ?? frames.channelCount)) &&
+                frames.waveletCaptureReads?.findLast(span => span.first <= start && span.end >= start + count &&
+                    span.kind === (mode === 'PCM_Audio' ? 'pcm' : 'array'));
+            const captureRead = span ? { stream: span.stream, epoch: span.epoch,
+                first: start + span.offset, end: start + count + span.offset } : null;
+            const columnCount = captureRead ? 0 : columns.length, packedStride = stride - columns.length + columnCount;
+            const data = count ? new Float64Array(count * packedStride) : empty;
             const exact = [];
             for (let row = 0; row < count; row++) {
-                const index = start + row - available, offset = row * stride;
+                const index = start + row - available, offset = row * packedStride;
                 const byteOffset = frames.rawByteOffsetAt(index);
                 data[offset] = frames.orderAt(index);
                 data[offset + 1] = frames.timestampAt(index);
                 data[offset + 2] = byteOffset;
                 data[offset + 3] = frames.rawEndByteAt(index);
                 data[offset + 4] = capture.history?.streamStartAt?.(byteOffset) ?? 0;
-                for (const [slot, channel] of columns.entries())
+                if (!captureRead) for (const [slot, channel] of columns.entries())
                     data[offset + sourceFields.length + slot] = frames.getValue(channel, index);
                 for (const [slot, channel] of markers.entries()) {
                     const value = frames.getTimingValue(channel, index);
-                    const field = offset + sourceFields.length + columns.length + slot;
+                    const field = offset + sourceFields.length + columnCount + slot;
                     if (typeof value === 'bigint') { exact.push([field, value]); data[field] = NaN; }
                     else data[field] = value;
                 }
             }
             result.push({ id, first: start, keepFrom, epoch, generation, mode, columns, markers, frames: data, exact,
+                ...(captureRead && { captureRead }),
                 ...(protocol && { rawPackets, schema: engine.compiled.schema, mappingKey: engine.protocolMappingKey,
                     maxFields: engine.recordsSource.parser?.maxDecodedFields }),
                 channelRecords: activeRecords,
@@ -266,7 +336,8 @@
             const state = this.stateFor(workspace);
             return this.queue(state, () => this.exchange(workspace, state, connections, cutoff, options));
         }
-        async exchange(workspace, state, connections, cutoff, { limit = 1024, boundaries = null } = {}) {
+        // Allow several input blocks to be aligned in one round trip when the sources include multichannel PCM.
+        async exchange(workspace, state, connections, cutoff, { limit = workspace.sourceBacked ? 16384 : 1024, boundaries = null } = {}) {
             const { backend } = this, { session } = state;
             if (backend.session !== session || workspace.disposed || this.workspaces.get(workspace) !== state) return Infinity;
             if (workspace.epoch !== state.epoch) {
@@ -274,15 +345,25 @@
                 state.epoch = workspace.epoch; state.revision++;
             }
             const settings = workspace.settings;
-            const data = connections && sourceInput(workspace, connections, state.firsts, Math.max(4096, limit), boundaries, state.legacyMarkers);
-            let result;
+            const inputBatch = useCaptureReads => connections && sourceInput(workspace, connections, state.firsts,
+                Math.max(4096, limit), boundaries, state.legacyMarkers, useCaptureReads);
+            let data = inputBatch(backend.workspaceCaptureReads === true), result;
+            const run = () => backend.runAnalysis({ kind: 'workspace-sync', operation: 'collect', key: state.key, revision: state.revision,
+                capacity: workspace.capacity, memoryLimit: workspace.memoryLimit(), settings, sources: data?.sources, cutoff, limit,
+                sourceBacked: workspace.sourceBacked,
+                inputPending: data?.pending, pauses: workspace.pauses, pauseStarted: workspace.pauseStarted,
+                since: state.cursor, controls: [...state.controls],
+                boundaries: boundaries && [...boundaries].map(([id, { generation, epoch, last }]) => [id, { generation, epoch, last }])
+            });
             try {
-                result = await backend.runAnalysis({ kind: 'workspace-sync', operation: 'collect', key: state.key, revision: state.revision,
-                    capacity: workspace.capacity, memoryLimit: workspace.memoryLimit(), settings, sources: data?.sources, cutoff, limit,
-                    inputPending: data?.pending, pauses: workspace.pauses, pauseStarted: workspace.pauseStarted,
-                    since: state.cursor, controls: [...state.controls],
-                    boundaries: boundaries && [...boundaries].map(([id, { generation, epoch, last }]) => [id, { generation, epoch, last }])
-                });
+                try { result = await run(); }
+                catch (error) {
+                    if (error.code !== 'workspace-capture-stale' || !data?.sources.some(source => source.captureRead)) throw error;
+                    if (backend.session !== session || workspace.disposed || workspace.epoch !== state.epoch ||
+                        this.workspaces.get(workspace) !== state) return -Number.MAX_VALUE;
+                    data = inputBatch(false);
+                    result = await run();
+                }
             } catch (error) {
                 if (error.code !== 'backend-kernel-reset') throw error;
                 state.firsts.clear();

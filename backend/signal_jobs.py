@@ -436,7 +436,8 @@ def _blocks(segments, size, hop):
     for x, y in segments:
         if len(x) < size:
             continue
-        xs, ys = sliding_window_view(x, size)[::hop], sliding_window_view(y, size)[::hop]
+        start = (len(x) - size) % hop
+        xs, ys = sliding_window_view(x, size)[start::hop], sliding_window_view(y, size)[start::hop]
         for index in range(0, len(xs), batch):
             yield xs[index:index + batch], ys[index:index + batch]
 
