@@ -462,7 +462,15 @@ function createBackendServer({ accessCode = token(16), engine = 'cpu', root = wo
                 const task = decodeAnalysisJob(input);
                 if (!record(task) || typeof task.kind !== 'string') throw error('分析任务类型无效');
                 const started = performance.now();
-                const result = await backend.analysis.run(prepareWorkspaceCapture(task, backend.capture));
+                if (task.kind === 'spectrogram-open' && response.destroyed) return;
+                const analysis = backend.analysis;
+                const result = await analysis.run(prepareWorkspaceCapture(task, backend.capture));
+                if (task.kind === 'spectrogram-open' && result?.subscriptionId) {
+                    const close = () => analysis.run({ kind: 'spectrogram-close', subscriptionId: result.subscriptionId }).catch(() => {});
+                    if (response.destroyed || !allowed()) await close();
+                    else response.once('close', () => { if (!response.writableFinished) void close(); });
+                }
+                if (response.destroyed) return;
                 if (!allowed()) return reject();
                 const output = Buffer.from(encodeAnalysisJob(result));
                 response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',

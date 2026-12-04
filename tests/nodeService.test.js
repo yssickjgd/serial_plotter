@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
+const { request: httpRequest } = require('node:http');
 const { WebSocket } = require('ws');
 const { encodeAnalysisJob, decodeAnalysisJob, decodeV3Packet, PythonBackendClient, PythonSource } = require('../v3Backend.js');
 const { createBackendServer } = require('../backend/node_service.cjs');
@@ -74,6 +75,229 @@ test('V3 serves the existing page, negotiates its authenticated protocol and pre
     assert.equal(response.status, 200);
     assert.deepEqual(decodeAnalysisJob(await response.arrayBuffer()), { values: Float64Array.of(1, NaN, Infinity), exact: 2n ** 60n });
     assert.equal((await fetch(origin + '/api/v3/analysis', { method: 'POST', headers: { ...headers, Origin: 'https://example.com' }, body })).status, 403);
+});
+
+test('V3 releases an STFT subscription when its HTTP response is abandoned', { timeout: 5000 }, async t => {
+    const started = Promise.withResolvers(), finish = Promise.withResolvers(), closed = Promise.withResolvers();
+    t.after(() => finish.resolve());
+    const { origin } = await fixture(t, {
+        analysisFactory: () => ({
+            analysisKinds: ['spectrogram-open', 'spectrogram-close'],
+            async run(task) {
+                if (task.kind === 'spectrogram-close') { closed.resolve(task.subscriptionId); return {}; }
+                started.resolve();
+                await finish.promise;
+                return { subscriptionId: 'abandoned' };
+            },
+            dispose: async () => {}
+        })
+    });
+    const client = await connection(t, origin);
+    const paired = await client.request({ cmd: 'pair', code: 'test-owner-code' });
+    const req = httpRequest(origin + '/api/v3/analysis', { method: 'POST', headers: {
+        Authorization: 'Bearer ' + paired.session, 'Content-Type': 'application/octet-stream', Origin: origin
+    } });
+    req.on('error', () => {});
+    t.after(() => req.destroy());
+    req.end(Buffer.from(encodeAnalysisJob({ kind: 'spectrogram-open' })));
+    await started.promise;
+    const disconnected = new Promise(resolve => req.once('close', resolve));
+    req.destroy();
+    await disconnected;
+    await new Promise(resolve => setImmediate(resolve));
+    finish.resolve();
+    assert.equal(await closed.promise, 'abandoned');
+});
+
+test('two fixed 48 kHz STFT channels recover from 80 same-session disconnects without leaving subscriptions',
+    { timeout: 30000 }, async t => {
+        const { StftStreamView } = require('../spectrogramPlot');
+        const { FrameBuffer } = require('../frameBuffer');
+        const { createStftSubscriptions } = require('../backend/node_analysis_stft.cjs');
+        const subscriptions = new Set(), reasons = new Map();
+        let opens = 0, closes = 0, peak = 0;
+        let allClosed;
+        const { origin } = await fixture(t, {
+            analysisFactory: () => {
+                const kernel = createStftSubscriptions();
+                return { analysisKinds: ['spectrogram-open', 'spectrogram-read', 'spectrogram-close'],
+                    async run(task) {
+                        const result = kernel.run(task);
+                        if (task.kind === 'spectrogram-open') {
+                            subscriptions.add(result.subscriptionId);
+                            opens++;
+                            peak = Math.max(peak, subscriptions.size);
+                        } else if (task.kind === 'spectrogram-close' && subscriptions.delete(task.subscriptionId)) {
+                            closes++;
+                            if (!subscriptions.size) allClosed?.resolve();
+                        }
+                        return result;
+                    },
+                    dispose: async () => subscriptions.clear() };
+            }
+        });
+        const backend = new PythonBackendClient({ WebSocketClass: WebSocket });
+        t.after(() => backend.socket?.terminate());
+        await backend.bind(origin, 'test-owner-code');
+        const { session } = backend;
+        const sampleRate = 48000, tones = [1500, 3000];
+        const frames = new FrameBuffer(2, 2048), redraw = [];
+        const views = tones.map((_, channel) => new StftStreamView({ backend }, () => redraw[channel]?.()));
+        const settings = tones.map((_, channel) => ({ channel, viewMode: 'spectrogram', stftWindowPoints: 512,
+            stftWindow: 'hann', stftRemoveDc: true }));
+        let position = 0;
+        function append(count) {
+            const channels = tones.map(tone => Float32Array.from({ length: count }, (_, i) =>
+                Math.sin(2 * Math.PI * tone * (position + i) / sampleRate)));
+            frames.appendAudio(channels, position * 1000 / sampleRate, 1000 / sampleRate, position);
+            position += count;
+        }
+        function draw(channel) {
+            const done = Promise.withResolvers();
+            redraw[channel] = done.resolve;
+            views[channel].update(frames, frames.length, index => ({ rate: sampleRate,
+                time: frames.frameOrdinalAt(index) / sampleRate }), settings[channel], null, null, 2048, 0, false);
+            return views[channel].request ? done.promise : Promise.resolve();
+        }
+        async function disconnect() {
+            const ended = once(backend.socket, 'close');
+            backend.socket.close();
+            await ended;
+            assert.equal(backend.state, 'offline');
+        }
+        async function drawAndCheck() {
+            await Promise.all(views.map((_, channel) => draw(channel)));
+            for (const [channel, view] of views.entries()) {
+                assert.equal(view.error, '', `channel ${channel}`);
+                assert.ok(view.stream.liveColumn, `channel ${channel} received an STFT column`);
+                const { magnitude } = view.stream.liveColumn;
+                const bin = Math.round(tones[channel] * view.stream.fftSize / sampleRate);
+                assert.ok(magnitude[bin] > .9, `channel ${channel} retained its tone`);
+                assert.equal(view.stream.liveColumn.first + view.stream.windowPoints, frames.appendedFrames);
+            }
+        }
+
+        append(1024);
+        await drawAndCheck();
+        const scenarios = ['windowPoints', 'windowType', 'bufferGeneration', 'reconnectOnly'];
+        for (let cycle = 0; cycle < 80; cycle++) {
+            const previous = views.map(view => view.stream.subscriptionId);
+            await disconnect();
+            const reason = scenarios[cycle % scenarios.length];
+            let changed;
+            switch (reason) {
+                case 'windowPoints':
+                    settings[0].stftWindowPoints = settings[0].stftWindowPoints === 512 ? 256 : 512;
+                    changed = [0]; break;
+                case 'windowType':
+                    settings[1].stftWindow = settings[1].stftWindow === 'hann' ? 'rectangular' : 'hann';
+                    changed = [1]; break;
+                case 'bufferGeneration':
+                    frames.clear(); append(1024);
+                    changed = [0, 1]; break;
+                default:
+                    append(128);
+                    changed = [];
+            }
+            reasons.set(reason, (reasons.get(reason) ?? 0) + changed.length);
+            await Promise.all(views.map((_, channel) => draw(channel)));
+            assert.equal(subscriptions.size, 2, `cycle ${cycle} retained both server subscriptions while offline`);
+            await backend.bind(origin);
+            assert.equal(backend.session, session);
+            await drawAndCheck();
+            assert.equal(subscriptions.size, 2, `cycle ${cycle} retained only the two active subscriptions`);
+            for (const [channel, view] of views.entries()) {
+                const active = view.stream.subscriptionId;
+                assert.equal(active !== previous[channel], changed.includes(channel), `cycle ${cycle}, channel ${channel}`);
+                assert.ok(subscriptions.has(active));
+            }
+        }
+        assert.deepEqual([...reasons.values()], [20, 20, 40, 0]);
+        assert.deepEqual({ opens, closes, peak }, { opens: 82, closes: 80, peak: 2 });
+
+        allClosed = Promise.withResolvers();
+        await disconnect();
+        views.forEach(view => view.clear());
+        await backend.bind(origin);
+        await allClosed.promise;
+        assert.equal(subscriptions.size, 0);
+        assert.equal(closes, 82);
+    });
+
+test('STFT close retries when the socket changes before acknowledgement and stays scoped to its session', async () => {
+    const firstClose = Promise.withResolvers(), calls = [];
+    const reply = result => new Response(encodeAnalysisJob(result));
+    const backend = new PythonBackendClient({ async fetchRequest(_url, { headers, body }) {
+        calls.push({ session: headers.Authorization, ...decodeAnalysisJob(body) });
+        return calls.length === 1 ? firstClose.promise : reply({});
+    } });
+    Object.assign(backend, { base: 'http://127.0.0.1:7820', session: 'first-session', socket: {} });
+    backend.setState('bound');
+    const close = backend.runAnalysis({ kind: 'spectrogram-close', subscriptionId: 'retry' });
+    backend.socket = null;
+    backend.setState('offline');
+    backend.socket = {};
+    backend.setState('bound');
+    await backend.runAnalysis({ kind: 'spectrogram-open' });
+    firstClose.resolve(reply({}));
+    await close;
+    assert.deepEqual(calls.map(task => task.kind), ['spectrogram-close', 'spectrogram-close', 'spectrogram-open']);
+    assert.equal(calls[1].subscriptionId, 'retry');
+
+    backend.socket = null;
+    backend.setState('offline');
+    await backend.runAnalysis({ kind: 'spectrogram-close', subscriptionId: 'old-session' });
+    backend.session = 'new-session';
+    backend.socket = {};
+    backend.setState('bound');
+    await backend.runAnalysis({ kind: 'spectrogram-open' });
+    assert.deepEqual(calls.slice(3), [{ session: 'Bearer new-session', kind: 'spectrogram-open' }]);
+});
+
+test('STFT closes resume after a busy reconnect without any new plot work', async t => {
+    const calls = [];
+    const backend = new PythonBackendClient({ async fetchRequest(_url, { body }) {
+        calls.push(decodeAnalysisJob(body));
+        if (calls.length === 1) return Response.json({ code: 'busy', error: '后台任务过多' }, { status: 429 });
+        return new Response(encodeAnalysisJob({}));
+    } });
+    t.after(() => backend.setState('offline'));
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    Object.assign(backend, { base: 'http://127.0.0.1:7820', session: 'same-session' });
+    backend.setState('offline');
+    const close = { kind: 'spectrogram-close', subscriptionId: 'released-view' };
+    await backend.runAnalysis(close);
+    backend.socket = {};
+    backend.setState('bound');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, [close]);
+    t.mock.timers.tick(1000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, [close, close]);
+    t.mock.timers.tick(1000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, 2);
+});
+
+test('an STFT open reply delivered after disconnect can still release its subscription on reconnect', async () => {
+    const response = Promise.withResolvers(), closed = Promise.withResolvers();
+    const backend = new PythonBackendClient({ async fetchRequest(_url, { body }) {
+        const task = decodeAnalysisJob(body);
+        if (task.kind === 'spectrogram-open') return response.promise;
+        closed.resolve(task.subscriptionId);
+        return new Response(encodeAnalysisJob({}));
+    } });
+    Object.assign(backend, { base: 'http://127.0.0.1:7820', session: 'same-session', socket: {} });
+    backend.setState('bound');
+    const opening = backend.runAnalysis({ kind: 'spectrogram-open' });
+    backend.socket = null;
+    backend.setState('offline');
+    response.resolve(new Response(encodeAnalysisJob({ subscriptionId: 'late-reply' })));
+    const { subscriptionId } = await opening;
+    await backend.runAnalysis({ kind: 'spectrogram-close', subscriptionId });
+    backend.socket = {};
+    backend.setState('bound');
+    assert.equal(await closed.promise, 'late-reply');
 });
 
 test('V3 prepares workspace sample references from authenticated capture before dispatch', async t => {

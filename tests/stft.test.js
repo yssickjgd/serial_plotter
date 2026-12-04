@@ -253,6 +253,40 @@ test('two STFT views share finished and pending columns and export the visible c
     assert.equal(plots[0].snapshot, null);
 });
 
+test('releasing a view during STFT open closes the resulting backend subscription', async () => {
+    const { StftStreamView } = require('../spectrogramPlot');
+    const { FrameBuffer } = require('../frameBuffer');
+    const { createStftSubscriptions } = require('../backend/node_analysis_stft.cjs');
+    const kernel = createStftSubscriptions();
+    const frames = new FrameBuffer(2, 128);
+    for (let i = 0; i < 32; i++) frames.append([Math.sin(i), Math.cos(i)], undefined, '', i, i);
+    const settled = () => new Promise(resolve => setImmediate(resolve));
+    const backend = { state: 'bound', session: 'session', supportsAnalysis: () => true,
+        async runAnalysis(task, { signal } = {}) {
+            const result = kernel.run(task);
+            if (task.kind === 'spectrogram-open') {
+                await settled();
+                signal?.throwIfAborted();
+            }
+            return result;
+        } };
+    const view = new StftStreamView({ backend }, () => {});
+    const draw = channel => view.update(frames, frames.length, i => ({ rate: 1000, time: i / 1000 }),
+        { channel, viewMode: 'spectrogram', stftWindowPoints: 8, stftWindow: 'hann', stftRemoveDc: true },
+        null, null, 32, 0, false);
+    try {
+        for (let i = 0; i < 64; i++) {
+            draw(i % 2);
+            view.clear();
+            await settled();
+        }
+        draw(1);
+        await settled();
+        assert.ok(view.stream?.subscriptionId, view.error);
+        assert.ok(view.stream?.liveColumn);
+    } finally { view.clear(); }
+});
+
 test('STFT resumes a failed paused window after the same backend session reconnects', async t => {
     const { StftStreamView } = require('../spectrogramPlot');
     const { FrameBuffer } = require('../frameBuffer');

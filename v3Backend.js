@@ -156,12 +156,19 @@
             this.pending = new Map();
             this.sources = new Map();
             this.unsupportedProtocols = new WeakSet();
+            this.stftClosures = null;
             this.nextId = 0;
         }
 
         setState(state) {
             if (state === this.state) return;
             this.state = state;
+            if (this.stftClosures?.retryTimer != null) {
+                clearTimeout(this.stftClosures.retryTimer);
+                this.stftClosures.retryTimer = null;
+            }
+            if (this.stftClosures?.session !== this.session || state === 'browser') this.stftClosures = null;
+            if (state === 'bound') void this.flushStftClosures();
             this.onState(state);
         }
 
@@ -418,7 +425,53 @@
                 encoding === 'ascii' && search.pattern?.every(char => /^[\x00-\x7f]$/.test(char)));
         }
 
+        flushStftClosures() {
+            const queue = this.stftClosures, { socket, session } = this;
+            if (this.state !== 'bound' || !queue?.ids.size || queue.session !== session) return;
+            if (queue.flight && queue.flight.socket === socket) return queue.flight.promise;
+            clearTimeout(queue.retryTimer);
+            queue.retryTimer = null;
+            const flight = queue.flight = { socket };
+            const connected = () => this.state === 'bound' && this.socket === socket && this.stftClosures === queue;
+            flight.promise = (async () => {
+                try {
+                    for (const subscriptionId of queue.ids) {
+                        if (!connected()) return;
+                        try { await this.requestAnalysis({ kind: 'spectrogram-close', subscriptionId }); }
+                        catch (error) {
+                            if (connected() && (error?.code === 'busy' || error instanceof TypeError)) {
+                                queue.retryTimer = setTimeout(() => {
+                                    queue.retryTimer = null;
+                                    void this.flushStftClosures();
+                                }, 500);
+                            }
+                            return;
+                        }
+                        queue.ids.delete(subscriptionId);
+                    }
+                } finally {
+                    if (queue.flight === flight) queue.flight = null;
+                }
+            })();
+            return flight.promise;
+        }
+
         async runAnalysis(task, { signal } = {}) {
+            const { session, socket } = this;
+            if (task.kind === 'spectrogram-close' && session && typeof task.subscriptionId === 'string') {
+                if (this.stftClosures?.session !== session) this.stftClosures = { session, ids: new Set() };
+                this.stftClosures.ids.add(task.subscriptionId);
+                await this.flushStftClosures();
+                return {};
+            }
+            if (task.kind === 'spectrogram-open' && this.stftClosures?.ids.size) {
+                await this.flushStftClosures();
+                if (socket !== this.socket || session !== this.session) throw new Error('本地后端会话已更换');
+            }
+            return this.requestAnalysis(task, signal);
+        }
+
+        async requestAnalysis(task, signal) {
             if (this.state !== 'bound') throw new Error('本地后端未在线');
             const { session, socket } = this;
             const started = performance.now();
@@ -444,7 +497,9 @@
                     { code: detail.code });
             }
             const buffer = await response.arrayBuffer();
-            if (socket !== this.socket || session !== this.session) throw new Error('本地后端会话已更换');
+            // An STFT open reply from the same session still identifies a subscription to close after a reconnect.
+            if (session !== this.session || socket !== this.socket && task.kind !== 'spectrogram-open')
+                throw new Error('本地后端会话已更换');
             const result = decodeAnalysisJob(buffer);
             this.onAnalysisTiming?.({ kind: task.kind, started, encodeMs: encoded - started,
                 totalMs: performance.now() - started, inputBytes: body.byteLength, outputBytes: buffer.byteLength,

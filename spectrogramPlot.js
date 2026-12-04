@@ -260,8 +260,9 @@
                 const input = capture ? { ...capture, cuts: sectionCuts(frames, range, clock, begin, inputEnd) } : workspace ?
                     { workspaceRead: workspace } : readSamples(frames, channel, range, clock, begin, inputEnd);
                 if (!state.subscriptionId) {
+                    // Keep the open reply so a view released before it arrives can close the new subscription.
                     const { subscriptionId } = await backend.runAnalysis({ kind: 'spectrogram-open', ...state.parameters,
-                        sampleRate: rate, sourceKey: state.sourceKey, retainColumns: capacity }, options);
+                        sampleRate: rate, sourceKey: state.sourceKey, retainColumns: capacity });
                     if (!current() || !state.views.size) {
                         if (backend.session === state.session) await backend.runAnalysis({ kind: 'spectrogram-close', subscriptionId });
                         return { columns: [] };
