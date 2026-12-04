@@ -1,5 +1,7 @@
 # 项目结构与数据流
 
+登录、采集、同步、分析、绘制和恢复的完整路径见 [Scientific Plotter 前后端交互](docs/frontend-backend-interaction.md)。
+
 前端使用按顺序加载的经典脚本，模块统一挂在 `SerialPlotter` 下；同一模块也可通过 CommonJS 用于 Node 测试。直接打开 `index.html` 即可运行，无需构建。
 
 ## 页面分工
@@ -48,7 +50,7 @@
 
 ```mermaid
 flowchart LR
-    IO[串口 / Bridge] --> Capture[CaptureService]
+    IO[浏览器设备或 Node.js 采集批次] --> Capture[CaptureService]
     Capture --> Archive[原始字节归档与断流边界]
     Capture --> Numeric[共享数值源]
     Capture --> Base[基础原始源 · 可配置空闲时间]

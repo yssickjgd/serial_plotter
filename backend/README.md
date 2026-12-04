@@ -1,5 +1,7 @@
 # SerialPlotter V3 本地后端
 
+设备数据、接口消息、分析任务和会话恢复的完整分工见 [Scientific Plotter 前后端交互](../docs/frontend-backend-interaction.md)。
+
 从项目根目录启动。脚本使用 Node.js 24 或以上版本，缺少适用版本会在支持的平台下载并校验项目本地的 Node.js，然后安装锁定的 npm 依赖并打开网页。进入网页后，在登录弹窗输入终端显示的访问码，也可以选择「继续使用 Web 试用版」。绑定后，Scientific Plotter 标题旁会显示「退出」和「已绑定后端」。
 
 | 平台 | 自动选择 | 指定 CPU | 指定 CUDA |
