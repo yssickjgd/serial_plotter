@@ -1,12 +1,11 @@
 /** Connection overview rows and the shared configuration dialog. */
 class SerialSourceView {
-    constructor(root, { dialog, onConnect, onBind, onRemove, onEngine, onSelect,
+    constructor(root, { dialog, onConnect, onBind, onRemove, onEngine, onSelect, onConnectionField,
         onDialogChange = () => {}, onNavigationChange = () => {} }) {
         this.root = root;
         const document = root.ownerDocument, get = id => document.getElementById(id);
         Object.assign(this, { dialog, onConnect, onBind, onRemove, onEngine, onSelect, onDialogChange, onNavigationChange });
         this.rows = new Map();
-        this.formDrafts = new Map();
         this.manager = get('serial-manager-panel');
         this.sourceNav = get('serial-source-nav');
         this.sourceDetails = get('engine-communication').querySelector('.engine-pane-body');
@@ -50,7 +49,6 @@ class SerialSourceView {
                 this.commitSidebarWidth(event.key === 'Home' ? SerialPlotter.Limits.defaultSourceSidebarWidth :
                     this.sidebarWidth + (event.key === 'ArrowLeft' ? -10 : 10));
             }],
-            [this.fields.mode, 'change', () => this.syncDialog()],
             [this.compact, 'change', () => {
                 if (!this.dialog.open || this.protocolPage) return;
                 const { tab } = this.enginePosition();
@@ -71,6 +69,19 @@ class SerialSourceView {
                 if (!this.dialog.open) { this.onDialogChange(false); this.showList(); }
             }]
         ];
+        for (const [key, field] of Object.entries(this.fields)) {
+            const commit = () => {
+                const source = this.selectedSource;
+                if (source && !field.disabled && field.value !== this.formBaseline[key])
+                    onConnectionField(source, key, field.value);
+            };
+            this.handlers.push([field, 'change', commit]);
+            if (field.tagName === 'INPUT') this.handlers.push([field, 'keydown', event => {
+                if (event.key !== 'Enter' || event.isComposing) return;
+                event.preventDefault();
+                commit();
+            }]);
+        }
         for (const [node, event, listener] of this.handlers) node?.addEventListener?.(event, listener);
     }
 
@@ -250,7 +261,6 @@ class SerialSourceView {
         if (!this.rows.has(id)) return;
         if (this.selectedId !== id) {
             if (this.enginePage?.sourceId === this.selectedId) this.rememberEnginePosition();
-            this.rememberForm();
             this.selectedId = id;
             this.sourceDetails.scrollTop = 0;
             this.loadForm();
@@ -330,27 +340,12 @@ class SerialSourceView {
 
     get selectedSource() { return this.rows.get(this.selectedId)?.source; }
 
-    rememberForm() {
-        if (!this.formBaseline || !this.selectedSource) return;
-        const changes = Object.fromEntries(Object.entries(this.fields)
-            .filter(([key, field]) => field.value !== this.formBaseline[key])
-            .map(([key, field]) => [key, field.value]));
-        if (Object.keys(changes).length) this.formDrafts.set(this.selectedId, changes);
-        else this.formDrafts.delete(this.selectedId);
-    }
-
-    clearFormDrafts() {
-        this.formDrafts.clear();
-        this.loadForm();
-    }
-
     loadForm() {
         const source = this.selectedSource;
         this.form.hidden = !source;
         if (!source) return;
-        const changes = this.formDrafts.get(this.selectedId);
         this.formBaseline = Object.fromEntries(Object.keys(this.fields).map(key => [key, String(source.settings[key] ?? '')]));
-        for (const [key, field] of Object.entries(this.fields)) field.value = changes?.[key] ?? this.formBaseline[key];
+        for (const [key, field] of Object.entries(this.fields)) field.value = this.formBaseline[key];
         this.error.hidden = true; this.error.textContent = '';
         this.syncDialog();
     }
@@ -391,21 +386,9 @@ class SerialSourceView {
         this.lockedNote.hidden = !locked;
     }
 
-    connectionDraft() {
-        this.syncDialog();
-        return Object.fromEntries(Object.entries(this.fields).filter(([key, field]) =>
-            !field.disabled && field.value !== this.formBaseline[key]).map(([key, field]) => [key, field.value]));
-    }
-
-    finishConnectionSettings(id, error = '') {
-        if (error) {
-            this.error.textContent = error;
-            this.error.hidden = false;
-            return;
-        }
-        this.formDrafts.delete(id);
-        if (id !== this.selectedId) return;
-        this.loadForm();
+    showConnectionError(error) {
+        this.error.textContent = error;
+        this.error.hidden = false;
     }
 
     dismiss() {
@@ -589,7 +572,6 @@ class SerialSourceView {
         if (row.status.textContent !== current) row.status.textContent = current;
         if (settings.id === this.selectedId) {
             if (Object.keys(this.fields).some(key => this.formBaseline?.[key] !== String(settings[key] ?? ''))) {
-                this.rememberForm();
                 this.loadForm();
             } else this.syncDialog();
         }
@@ -601,7 +583,7 @@ class SerialSourceView {
         const { tab } = this.enginePosition();
         if (this.enginePage?.sourceId === id) this.closeEnginePage();
         row?.section.remove(); row?.controls.remove(); row?.navRow.remove();
-        this.rows.delete(id); this.enginePositions.delete(id); this.formDrafts.delete(id);
+        this.rows.delete(id); this.enginePositions.delete(id);
         this.root.hidden = this.rows.size === 0;
         if (this.selectedId === id) {
             this.selectedId = null;

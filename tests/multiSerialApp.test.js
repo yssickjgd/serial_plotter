@@ -734,8 +734,16 @@ test('one backend session isolates serial and network receive and send', async t
     python.setState('bound');
 
     f.click('serial-manager-open');
-    addSerial(f, { 'serial-config-name': 'TCP source', 'conn-type': 'tcp-client', 'net-port': '9001' });
-    addSerial(f, { 'serial-config-name': 'UDP source', 'conn-type': 'udp', 'net-port': '9002', 'net-local': '9003' });
+    f.click('serial-source-add');
+    f.change('serial-config-name', 'TCP source');
+    f.change('conn-type', 'tcp-client');
+    f.change('net-host', '127.0.0.2');
+    f.change('net-port', '9001');
+    f.click('serial-source-add');
+    f.change('serial-config-name', 'UDP source');
+    f.change('conn-type', 'udp');
+    f.change('net-port', '9002');
+    f.change('net-local', '9003');
     assert.equal(f.get('serial-2-bind').hidden, true);
     assert.equal(f.get('serial-3-bind').hidden, true);
     f.click('serial-manager-close');
@@ -745,6 +753,7 @@ test('one backend session isolates serial and network receive and send', async t
     assert.deepEqual(opened.map(({ source, settings }) => [source, settings.mode, settings.path ?? settings.port]), [
         ['primary', 'serial', 'COM3'], ['serial-2', 'tcp-client', 9001], ['serial-3', 'udp', 9002]
     ]);
+    assert.equal(opened[1].settings.host, '127.0.0.2');
     assert.equal(opened[2].settings.localPort, 9003);
     assert.match(f.get('connection-status').textContent, /3\s*\/\s*3/);
     receive('primary', 'bytes', [11]);
@@ -777,11 +786,12 @@ test('one backend session isolates serial and network receive and send', async t
     f.selectConnection('serial-3'); f.change('conn-type', 'tcp-server');
     assert.equal(f.get('wrap-net-host').hidden, true);
     assert.equal(f.get('wrap-local-port').hidden, true);
-    f.change('net-port', '0'); saveSerialConfig(f);
+    f.change('net-port', '0');
     assert.match(f.get('serial-config-error').textContent, /端口/);
     assert.equal(udp.settings.mode, 'tcp-server');
     assert.equal(udp.settings.port, '9002');
-    f.change('net-port', '9004'); saveSerialConfig(f);
+    f.change('net-port', '9004');
+    assert.equal(udp.settings.port, '9004');
     assert.equal(udp.settings.mode, 'tcp-server');
     assert.ok(byte.capture === udp.capture);
     assert.equal(udp.capture.history.endByte, 3);
@@ -877,7 +887,7 @@ test('adding a source immediately shows its parameters in the communication tab'
     assert.equal(f.get('serial-source-nav').querySelector('[aria-current="true"]').getAttribute('aria-controls'), 'serial-2-details');
 });
 
-test('Web trial modes apply and save immediately without committing other fields', async t => {
+test('Web trial connection fields apply immediately and survive mode changes', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     f.click('serial-manager-open');
     for (const id of ['primary', 'serial-2']) {
@@ -894,16 +904,16 @@ test('Web trial modes apply and save immediately without committing other fields
             assert.equal(f.get(prefix + '-bind').hidden, mode !== 'serial');
         }
         assert.equal(f.get('serial-baud').value, '1250000');
-        assert.equal(id === 'primary' ? Number(f.app.getConfig().global.serialBaud) : f.app.serialSources.get(id).settings.baudRate, 115200);
+        assert.equal(id === 'primary' ? Number(f.app.getConfig().global.serialBaud) : f.app.serialSources.get(id).settings.baudRate, 1250000);
     }
     f.change('conn-type', 'microphone');
     await f.app.flushConfig();
     const saved = JSON.parse(f.storage.get('serialplot_v3_config'));
     assert.equal(saved.serialSources.entries[0].mode, 'microphone');
-    assert.equal(saved.serialSources.entries[0].baudRate, 115200);
+    assert.equal(saved.serialSources.entries[0].baudRate, 1250000);
 });
 
-test('serial configuration is a draft until saved and connected ports keep their link settings', async t => {
+test('serial settings apply without the apply button and connected ports keep their link settings', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const port = makePort();
     let selections = 0;
@@ -920,30 +930,33 @@ test('serial configuration is a draft until saved and connected ports keep their
     assert.equal(f.get('serial-baud').value, '115200');
     f.selectConnection('serial-2');
     assert.equal(f.get('serial-baud').value, '460800');
-    assert.equal(f.app.serialSources.get('serial-2').settings.baudRate, 115200);
+    assert.equal(f.app.serialSources.get('serial-2').settings.baudRate, 460800);
     f.change('serial-baud', '0');
-    saveSerialConfig(f);
     assert.equal(dialog().open, true);
     assert.match(f.get('serial-config-error').textContent, /Baud rate/);
-    assert.equal(f.app.serialSources.get('serial-2').settings.baudRate, 115200);
+    assert.equal(f.app.serialSources.get('serial-2').settings.baudRate, 460800);
     f.change('serial-baud', '1250000');
     f.change('serial-config-name', '第二路');
-    saveSerialConfig(f);
+    f.change('serial-data', '7');
+    f.change('serial-stop', '2');
+    f.change('serial-parity', 'even');
     assert.equal(dialog().open, true);
     assert.equal(f.get('serial-config-form').hidden, false);
     assert.equal(f.app.serialSources.size, 1);
     assert.match(f.get('python-backend-status').textContent, /Web 试用版/);
     assert.equal(selections, 0);
-    assert.match(f.get('serial-2-summary').textContent, /1,250,000.*8N1/);
+    assert.match(f.get('serial-2-summary').textContent, /1,250,000.*7E2/);
 
     await chooseSerial(f, 'serial-2');
     assert.equal(port.opened.baudRate, 1250000);
+    assert.equal(port.opened.dataBits, 7);
+    assert.equal(port.opened.stopBits, 2);
+    assert.equal(port.opened.parity, 'even');
     f.selectConnection('serial-2');
     assert.equal(f.get('serial-baud').disabled, true);
     assert.equal(f.get('serial-config-name').disabled, false);
     f.change('serial-baud', '1');
     f.change('serial-config-name', '采样串口');
-    saveSerialConfig(f);
     f.change('serial-config-offset', '-4'); saveSerialConfig(f);
     const source = f.app.serialSources.get('serial-2');
     assert.equal(source.settings.name, '采样串口');
@@ -953,9 +966,11 @@ test('serial configuration is a draft until saved and connected ports keep their
     assert.equal(port.closed, 0);
 
     f.selectConnection('serial-2');
-    f.change('serial-config-name', '待取消名称');
+    const name = f.get('serial-config-name');
+    name.value = '按回车保存';
+    name.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
     f.click('serial-manager-close');
-    assert.equal(source.settings.name, '采样串口');
+    assert.equal(source.settings.name, '按回车保存');
 });
 
 test('bulk connect opens bound serial ports without showing a picker and can disconnect all', async t => {

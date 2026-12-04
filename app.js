@@ -764,7 +764,8 @@ async function startSerialPlotterApplication() {
             if (connectionView.dialog.open) engineView?.setEngine(source.capture.dataEngine);
             renderPythonControls();
             if (source.settings.mode === 'microphone') void refreshMicrophones(false);
-        }
+        },
+        onConnectionField: applyConnectionField
     });
     function saveConnectionSettings(source, settings) {
         const previous = source.settings;
@@ -856,6 +857,20 @@ async function startSerialPlotterApplication() {
         try { S.parsePort(value); return value; }
         catch { return fallback; }
     }
+    function applyConnectionField(source, key, value) {
+        if (key === 'mode') { applyConnectionMode(); return; }
+        try {
+            const settings = normalizeSourceConnection(source, { ...source.settings, [key]: value });
+            if (source.settings[key] !== settings[key]) {
+                saveConnectionSettings(source, settings);
+                saveSoon();
+            }
+            connectionView.loadForm();
+        } catch (error) {
+            connectionView.loadForm();
+            connectionView.showConnectionError(error.message);
+        }
+    }
     function applyConnectionMode() {
         const source = connectionView.selectedSource, select = el('conn-type');
         if (!source || select.value === source.settings.mode) return;
@@ -884,7 +899,7 @@ async function startSerialPlotterApplication() {
         } catch (error) {
             select.value = source.settings.mode;
             connectionView.syncDialog();
-            connectionView.finishConnectionSettings(source.settings.id, error.message);
+            connectionView.showConnectionError(error.message);
         }
     }
     let applyingSourceSettings = false;
@@ -892,17 +907,7 @@ async function startSerialPlotterApplication() {
         const source = connectionView.selectedSource, revision = importRevision;
         if (!source || !connectionView.dialog.open || applyingSourceSettings) return;
         const id = source.settings.id, engine = source.capture.dataEngine;
-        let settings;
         try {
-            const draft = connectionView.connectionDraft();
-            if (Object.keys(draft).length) {
-                try {
-                    settings = normalizeSourceConnection(source, { ...source.settings, ...draft });
-                } catch (error) {
-                    connectionView.finishConnectionSettings(id, error.message);
-                    throw error;
-                }
-            }
             let timing;
             try { timing = prepareAlignment(dialogAlignment, source); }
             catch (error) { setTimingFeedback(dialogAlignment, error.message, true); throw error; }
@@ -927,10 +932,6 @@ async function startSerialPlotterApplication() {
             if (!commitAlignment(dialogAlignment, source, timing))
                 throw new Error(el(dialogAlignment.feedbackId).textContent);
             dialogAlignment.drafts.delete(id);
-            if (settings) {
-                saveConnectionSettings(source, settings);
-                connectionView.finishConnectionSettings(id);
-            }
             if (connectionView.selectedSource === source) renderAlignmentTimebase(dialogAlignment, source);
             engineView.channels.commitMetadata(source.capture, metadata);
             if (rawLimit !== globals.maxRawFrameBytes) applyRawFrameLimit(rawLimit);
@@ -1205,7 +1206,6 @@ async function startSerialPlotterApplication() {
     function openBoundSerialPort(adapter, { baudRate, dataBits, stopBits, parity }, port) {
         return adapter.connect({ baudRate: Number(baudRate), dataBits: Number(dataBits), stopBits: Number(stopBits), parity }, port);
     }
-    listen(el('conn-type'), 'change', applyConnectionMode);
     async function bindSerialPort(source) {
         if (connectionBusy || !isSerialConnectionMode(source.settings.mode) || source.connected || source.pending ||
             source.connectionUnavailable || disposed) return;
@@ -2526,7 +2526,7 @@ async function startSerialPlotterApplication() {
         dialogAlignment.drafts.clear();
         engineView.rebuildDrafts = new WeakMap();
         engineView.channels.metadataDrafts = new WeakMap();
-        connectionView.clearFormDrafts();
+        connectionView.loadForm();
         finishPauseDrain();
         cancelAlignmentReplay();
         const wasRestoring = restoring, revision = ++importRevision; restoring = true;

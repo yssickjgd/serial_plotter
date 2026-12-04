@@ -377,7 +377,7 @@ test('main-view waveform and buffer fields apply on Enter or pointerleave withou
     assert.equal(f.get('serial-config-dialog').open, undefined);
 });
 
-test('the communication footer applies all source drafts while Enter and pointerleave leave them pending', async t => {
+test('connection fields apply independently while the footer commits the other source drafts', async t => {
     const f = communications(t);
     f.click('serial-source-add');
     const source = f.app.serialSources.get('serial-2');
@@ -397,7 +397,7 @@ test('the communication footer applies all source drafts while Enter and pointer
     f.get('serial-config-form').dispatchEvent({ type: 'pointerleave' });
     f.get('serial-config-form').dispatchEvent({ type: 'submit' });
     f.get('serial-config-alignment').dispatchEvent({ type: 'pointerleave' });
-    assert.equal(source.settings.baudRate, 115200);
+    assert.equal(source.settings.baudRate, 1250000);
     assert.equal(source.settings.timeOffsetMs, 0);
     assert.equal(source.capture.rebuildHistory, true);
     assert.equal(f.app.service.maxRawFrameBytes, 1024);
@@ -407,7 +407,7 @@ test('the communication footer applies all source drafts while Enter and pointer
     f.change('channel-resync-batches', '0');
     f.click('engine-apply'); await f.tick();
     assert.match(f.get('engine-status').textContent, /连续批次数/);
-    assert.equal(source.settings.baudRate, 115200);
+    assert.equal(source.settings.baudRate, 1250000);
     f.change('channel-resync-batches', '5');
     f.click('engine-apply'); await f.tick();
     assert.equal(source.settings.baudRate, 1250000);
