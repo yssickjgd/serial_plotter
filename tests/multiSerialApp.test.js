@@ -493,6 +493,7 @@ test('auto-mapping clears retained data from every source and starts with fresh 
     const { service, workspaceChannels, serialSources, widgets } = f.app;
     const secondary = serialSources.get('serial-2').capture;
     const wave = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    widgets.setChannelVisible(0, true); widgets.setChannelVisible(1, true);
     service.receive(Uint8Array.of(23), { timestamp: 1000 });
     secondary.receive(Uint8Array.of(9), { timestamp: 1000 });
     await f.tick(20);
@@ -568,6 +569,69 @@ test('global waveforms receive aligned batches while painting is deferred and an
     assert.equal(widgets.active, other);
 });
 
+test('global alignment activates only demanded sources and backfills a later binding', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const configureUnsignedByte = async () => {
+        f.change('engine-mode', 'Data_Array'); f.change('chk-header', false); f.change('chk-footer', false);
+        f.change('data-type', 'uint8'); await f.app.engineView.apply();
+    };
+    await configureUnsignedByte();
+    addSerial(f); f.selectConnection('serial-2', 'engine-parsing');
+    await configureUnsignedByte();
+    f.click('serial-manager-close'); f.click('workspace-channel-auto-map');
+    const { service, serialSources, widgets, workspaceChannels: workspace } = f.app;
+    const secondary = serialSources.get('serial-2').capture;
+    const wave = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    widgets.setChannelVisible(0, true);
+    widgets.create({ type: 'wave', settings: { connectionSource: 'serial-2' } });
+    widgets.setChannelVisible(0, true);
+    service.receive(Uint8Array.of(23), { timestamp: 1000 });
+    secondary.receive(Uint8Array.of(9), { timestamp: 1000 });
+    await f.tick(20);
+    const prior = wave.source.frames;
+    assert.deepEqual([...workspace.cursors.keys()], ['primary']);
+    assert.equal(prior.getValue(0, 0), 23);
+    assert.equal(secondary.numericSource.frames.getValue(0, 0), 9);
+
+    widgets.activate(wave.id); widgets.setChannelVisible(1, true);
+    assert.equal(wave.source.frames, prior, 'keep the previous view while the new lane is reconstructed');
+    await f.tick(20);
+    assert.notEqual(wave.source.frames, prior);
+    assert.equal(wave.source.frames.getValue(1, 0), 9);
+    assert.equal(wave.source.frames.provenanceAt(1, 0).sourceId, 'serial-2');
+    f.change('widget-export-format', 'csv');
+    assert.equal(await f.app.exportWidgetData(), true);
+    assert.match(await f.blobs.at(-1).text(), /23,9/);
+
+    widgets.setChannelVisible(1, false);
+    service.receive(Uint8Array.of(26), { timestamp: 1001 });
+    secondary.receive(Uint8Array.of(17), { timestamp: 1001 });
+    await f.tick(20);
+    assert.equal(workspace.cursors.get('serial-2').readFrame, 0, 'unbinding the lane stops synchronization');
+    f.click('btn-pause'); await f.tick(20);
+    f.app.tools.syncSources({ referenceId: wave.id });
+    f.get('monitor-search-query').value = '17';
+    f.app.tools.selectedChannels = new Set([1]);
+    const cancelled = f.app.tools.requestSearch();
+    f.click('btn-pause');
+    assert.equal(await cancelled, false, 'resume cancels a search waiting on aligned history');
+    await f.tick(20);
+    f.click('btn-pause'); await f.tick(20);
+    f.app.tools.syncSources({ referenceId: wave.id });
+    f.app.tools.selectedChannels = new Set([1]);
+    const search = f.app.tools.requestSearch();
+    await f.tick(20);
+    assert.equal(await search, true);
+    assert.equal(wave.source.frames.getValue(1, 1), 17);
+    f.click('btn-pause'); await f.tick(20);
+    f.click('btn-pause'); await f.tick(20);
+    f.app.tools.syncSources({ referenceId: wave.id });
+    f.app.tools.selectedChannels = new Set([1]);
+    const closing = f.app.tools.requestSearch();
+    await f.app.dispose();
+    assert.equal(await closing, false, 'closing the page resolves pending history preparation');
+});
+
 test('zoomed live workspace follows both native traces while the synchronous grid is waiting', async t => {
     const f = bootApplication();
     t.after(() => f.app.dispose());
@@ -616,6 +680,7 @@ test('source timebase edits retain history with parser rebuilding enabled and su
     f.click('workspace-channel-auto-map');
     const service = f.app.service, combined = f.app.workspaceChannels;
     const wave = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    f.app.widgets.setChannelVisible(0, true);
     service.receive(Uint8Array.of(10, 50, 11, 51, 13, 53), { timestamp: 1000 });
     await f.tick(100);
     const previous = wave.source.frames;
@@ -654,6 +719,8 @@ test('changing a timebase without rebuilding preserves the time of already recei
     await f.app.engineView.apply();
     f.click('workspace-channel-auto-map');
     const { service, workspaceChannels } = f.app;
+    f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    f.app.widgets.setChannelVisible(0, true);
     service.receive(Uint8Array.of(10, 11), { timestamp: 1000 });
     await f.tick(100);
     const history = workspaceChannels.numericSource.frames;
@@ -859,11 +926,13 @@ test('a secondary custom protocol decodes and exports its own fields without cha
     assert.equal(await f.app.exportWidgetData(), true);
     assert.match(await f.blobs.at(-1).text(), /temperature=1100/);
     f.click('workspace-channel-auto-map');
-    secondary.receive(Uint8Array.of(170, 1, 0xb0, 0x04), { timestamp: 2000 });
-    await f.tick(30);
     const capture = f.app.workspaceChannels;
     const index = capture.mappings.findIndex(entry => entry.sourceId === 'serial-2');
     assert.ok(index >= 0);
+    f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    f.app.widgets.setChannelVisible(index, true);
+    secondary.receive(Uint8Array.of(170, 1, 0xb0, 0x04), { timestamp: 2000 });
+    await f.tick(30);
     const frames = capture.numericSource.frames;
     assert.equal(frames.getValue(index, 0), 1200);
     assert.equal(frames.provenanceAt(index, 0).sourceId, 'serial-2');
@@ -1149,6 +1218,7 @@ async function backloggedWorkspace(t) {
     f.change('max-points', '12000');
     f.click('workspace-channel-auto-map');
     const wave = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    f.app.widgets.setChannelVisible(0, true);
     f.app.widgets.setChannelVisible(1, true);
     const captures = [f.app.service, f.app.serialSources.get('serial-2').capture];
     const start = Date.now() - 20000;

@@ -231,6 +231,8 @@ async function startSerialPlotterApplication() {
     let workspaceChannelView = null, replayWorkspace = false, alignmentReplay = null, pauseDrain = null;
     let batchingWorkspace = false, workspaceChanged = false;
     let workspaceSyncPending = null, workspaceSyncRequested = false;
+    let workspaceScope = null, workspaceScopeDirty = false, historyScopeWaiter = null;
+    const historySources = new Set();
     function publishWorkspaceChange() {
         if (!workspaceChanged || disposed) return;
         workspaceChanged = false;
@@ -255,7 +257,7 @@ async function startSerialPlotterApplication() {
     listen(window, 'focus', wakeWorkspacePump);
     function scheduleWorkspaceChannelPump(delay = 0) {
         if (disposed || visibilityCutoff || python?.replaying ||
-            service.paused && !pauseDrain && !replayWorkspace && !alignmentReplay) return;
+            service.paused && !pauseDrain && !replayWorkspace && !alignmentReplay && !workspaceScopeDirty) return;
         if (delay === 0 && workspaceSyncPending) {
             workspaceSyncRequested = true;
             return;
@@ -273,25 +275,41 @@ async function startSerialPlotterApplication() {
         }, delay);
     }
     function scheduleWorkspaceReplay() { replayWorkspace = true; scheduleSourceUi(); }
+    function workspaceAlignmentScope() {
+        return workspaceChannels.requiredSources(widgets?.widgets.values() ?? [], historySources);
+    }
+    function workspaceAlignmentInputs(scope = workspaceAlignmentScope()) {
+        return allConnections().filter(({ settings }) => scope.has(settings.id));
+    }
+    function scheduleWorkspaceScopeCheck() {
+        if (!workspaceChannels.mappings.length) return;
+        workspaceScopeDirty = true;
+        scheduleWorkspaceChannelPump();
+    }
+    function resolveHistoryScope(success) {
+        historyScopeWaiter?.resolve(success);
+        historyScopeWaiter = null;
+    }
     function cancelAlignmentReplay() {
         if (alignmentReplay) void workspaceSync?.dispose(alignmentReplay.capture).catch(report);
         alignmentReplay?.capture.dispose();
         alignmentReplay = null;
         setTaskProgress('alignment');
+        resolveHistoryScope(false);
     }
-    function restartAlignmentReplay(settings) {
-        const capture = workspaceChannels.createAlignmentReplay(settings);
+    function restartAlignmentReplay(settings, scoped = false) {
+        const capture = workspaceChannels.createAlignmentReplay(settings, scoped);
         if (alignmentReplay) void workspaceSync?.dispose(alignmentReplay.capture).catch(report);
         alignmentReplay?.capture.dispose();
-        alignmentReplay = { epoch: workspaceChannels.epoch, definitions: workspaceChannels.settings.channelDefinitions, capture };
-        setTaskProgress('alignment', '正在按新时基重新对齐保留历史');
+        alignmentReplay = { epoch: workspaceChannels.epoch, definitions: workspaceChannels.settings.channelDefinitions, capture, scoped };
+        setTaskProgress('alignment', scoped ? '正在对齐新绑定来源的历史' : '正在按新时基重新对齐保留历史');
     }
     function alignmentScanTargets(inputs, replay) {
         const mappedSources = new Set(replay.mappings.map(entry => entry.sourceId));
         return inputs.flatMap(({ settings, capture }) => {
             const engine = capture.dataEngine;
             if (!mappedSources.has(settings.id) || engine.mode === 'Raw_Data') return [];
-            const source = engine.mode === 'Self_Defined_Frame' ? engine.recordsSource : engine.arraySource;
+            const source = engine.mode === 'Self_Defined_Frame' ? engine.recordsSource : engine.pcmSource ?? engine.arraySource;
             if (!source || source.rebuilding || !source.frames.length) return [];
             const frames = source.frames;
             return [{ id: settings.id, source, first: frames.frameOrdinalAt(Math.max(0, frames.length - replay.capacity)),
@@ -313,11 +331,11 @@ async function startSerialPlotterApplication() {
             total += count - skipped;
         }
         const label = caughtUp ? '时基重新对齐等待有效样点' : done && done === total
-            ? '正在生成对齐结果' : '正在按新时基重新对齐保留历史';
+            ? '正在生成对齐结果' : alignmentReplay.scoped ? '正在对齐新绑定来源的历史' : '正在按新时基重新对齐保留历史';
         setTaskProgress('alignment', label, total ? done / total : null, total ? itemsProcessed(done, total, '帧') : '');
     }
     function realignWorkspaceChannels(sourceId) {
-        if (!workspaceChannels.mappings.some(entry => entry.sourceId === sourceId)) return;
+        if (!workspaceAlignmentScope().has(sourceId)) return;
         restartAlignmentReplay();
         scheduleSourceUi();
     }
@@ -353,19 +371,39 @@ async function startSerialPlotterApplication() {
         }
         if (alignmentReplay && alignmentReplay.epoch !== workspaceChannels.epoch) cancelAlignmentReplay();
         if (pauseDrain && (!workspaceChannels.mappings.length || pauseDrain.epoch !== workspaceChannels.epoch)) finishPauseDrain();
-        if (!workspaceChannels.mappings.length || service.paused && !pauseDrain && !replayWorkspace && !alignmentReplay) return;
-        const inputs = allConnections(), cutoff = service.paused ? Infinity : Date.now(), drain = pauseDrain;
+        if (!workspaceChannels.mappings.length) return;
+        const scope = workspaceAlignmentScope(), inputs = workspaceAlignmentInputs(scope);
+        const cutoff = service.paused ? Infinity : Date.now(), drain = pauseDrain;
         let next;
         const pendingRequest = remote ? {} : null;
         if (pendingRequest) workspaceSyncPending = pendingRequest;
         else batchingWorkspace = true;
         try {
             if (alignmentReplay && alignmentReplay.definitions !== workspaceChannels.settings.channelDefinitions)
-                restartAlignmentReplay();
+                restartAlignmentReplay(undefined, alignmentReplay.scoped);
+            const previous = alignmentReplay?.scope ?? workspaceScope;
+            const expanding = previous && [...scope].some(id => !previous.has(id));
+            if (expanding && (alignmentReplay?.scope || !alignmentReplay && (service.paused || workspaceChannels.numericSource.frames.active)))
+                restartAlignmentReplay(alignmentReplay?.capture.settings, alignmentReplay?.scoped ?? true);
+            workspaceScopeDirty = false;
+            if (service.paused && !drain && !replayWorkspace && !alignmentReplay) return;
+            if (!inputs.length && !alignmentReplay) {
+                workspaceScope = scope;
+                replayWorkspace = false;
+                finishPauseDrain();
+                resolveHistoryScope(true);
+                return;
+            }
             const replay = alignmentReplay?.capture, capture = replay ?? workspaceChannels;
             if (replay) {
                 if (replay.capacity !== workspaceChannels.capacity) replay.resize(workspaceChannels.capacity);
+                const scopeChanged = !alignmentReplay.scope || expanding || scope.size !== alignmentReplay.scope.size;
+                if (scopeChanged) alignmentReplay.targets = null;
+                alignmentReplay.scope = scope;
                 alignmentReplay.targets ??= alignmentScanTargets(inputs, replay);
+                if (drain && scopeChanged) drain.targets = capture.alignmentTargets(inputs);
+            } else {
+                workspaceScope = scope;
             }
             if (remote) {
                 workspaceSync.attach?.(capture);
@@ -383,11 +421,13 @@ async function startSerialPlotterApplication() {
             const pending = Number.isFinite(next);
             const caughtUp = !pending || next > cutoff;
             if (replay) {
-                if (caughtUp && (replay.numericSource.frames.length || !workspaceChannels.numericSource.frames.length)) {
+                if (caughtUp && (alignmentReplay.scoped || replay.numericSource.frames.length || !workspaceChannels.numericSource.frames.length)) {
                     workspaceChannels.finishAlignmentReplay(replay);
                     if (remote) workspaceSync.adopt?.(replay, workspaceChannels);
+                    workspaceScope = scope;
                     alignmentReplay = null; setTaskProgress('alignment');
                     tools?.invalidate();
+                    resolveHistoryScope(true);
                 } else reportAlignmentReplay(replay, caughtUp);
             }
             if (drain && pauseDrain === drain) {
@@ -525,7 +565,8 @@ async function startSerialPlotterApplication() {
                 const evicted = capture.cursors.get(id)?.evictedUnread;
                 if (evicted) messages.push('对齐前已淘汰 ' + evicted.toLocaleString() + ' 帧');
                 if (fixed && !alignmentReplay) {
-                    if (!live) messages.push('等待可解析的帧。');
+                    if (workspaceScope && !workspaceScope.has(id)) messages.push('当前没有控件或公式使用此来源进行同步。');
+                    else if (!live) messages.push('等待可解析的帧。');
                     else if (live.invalidLatest) messages.push('最近的帧缺少有效的时基值，已保留原始记录。');
                     else if (live.lastResync) messages.push('最近一次自动重同步估算跳过 ' + live.lastResync.toLocaleString() + ' 帧。');
                 }
@@ -1406,6 +1447,7 @@ async function startSerialPlotterApplication() {
         onChange() {
             if (!widgets || disposed) return;
             tools?.syncSources(); syncExportSources(); showProgress(null, null); saveSoon();
+            scheduleWorkspaceScopeCheck();
         },
         onRulesChange() { tools?.invalidate(); rates.clear(); syncExportSources(); },
         onChannelMetadataChange(index, patch, capture) {
@@ -1491,9 +1533,40 @@ async function startSerialPlotterApplication() {
         if (targetTime < targetFrames.timestampAt(0) || targetTime > targetFrames.timestampAt(targetFrames.length - 1)) return -1;
         return targetFrames.nearestTimestampIndex(targetTime);
     }
+    function prepareWorkspaceNavigation(widget, channels) {
+        const required = workspaceAlignmentScope();
+        if (widget.capture === workspaceChannels && channels != null) {
+            if (channels === -1) for (const { sourceId } of workspaceChannels.mappings) required.add(sourceId);
+            else for (const index of channels) {
+                const mapping = workspaceChannels.mappings[index];
+                if (mapping) required.add(mapping.sourceId);
+            }
+        }
+        // A jump is applied to all charts. Standalone charts need a synchronized
+        // history only if their clock differs from the ordinary receive clock.
+        const mapped = new Set(workspaceChannels.mappings.map(entry => entry.sourceId));
+        for (const { settings } of widgets.widgets.values()) {
+            const id = settings.connectionSource ?? 'primary';
+            const timing = workspaceChannels.appliedTimebases[id];
+            if (mapped.has(id) && (timing?.mode && timing.mode !== 'receive' || workspaceChannels.cursors.get(id)?.timebaseChanged))
+                required.add(id);
+        }
+        const missing = [...required].filter(id => !workspaceScope?.has(id));
+        if (!missing.length) return null;
+        for (const id of missing) historySources.add(id);
+        if (!alignmentReplay) restartAlignmentReplay(undefined, true);
+        if (!historyScopeWaiter) {
+            let resolve;
+            const promise = new Promise(done => { resolve = done; });
+            historyScopeWaiter = { resolve, promise };
+        }
+        scheduleWorkspaceScopeCheck();
+        return historyScopeWaiter.promise;
+    }
     tools = new S.WorkspaceTools({ document, service, getWidgets: () => widgets.widgets, getAlignedIndex: resolveAlignedIndex,
         toCaptureTime: time => workspaceChannels.plotTime(time), toWallTime: time => workspaceChannels.receiveTime(time),
         getActiveWidget: () => widgets.active,
+        prepareNavigation: prepareWorkspaceNavigation,
         canNavigate: () => !pauseDrain,
         getChannelNames: () => widgets.active?.capture.dataEngine.globals.channelNames ?? globals.channelNames,
         getTimeOffset: widget => connectionSources.get(widget?.settings.connectionSource)?.settings.timeOffsetMs ?? 0,
@@ -2341,7 +2414,7 @@ async function startSerialPlotterApplication() {
             if (!automaticResume || paused || !capture.memory.blockedReason) capture.pause(paused, boundary);
         }
         if (pauseDrain && paused) {
-            const drain = pauseDrain, inputs = allConnections();
+            const drain = pauseDrain, inputs = workspaceAlignmentInputs();
             const projected = inputs.map(({ capture }) => capture.waitForBackendProjections()).filter(Boolean);
             const setTargets = () => {
                 if (pauseDrain !== drain || !service.paused) return;
@@ -2358,7 +2431,12 @@ async function startSerialPlotterApplication() {
         if (paused) tools.invalidate(); else tools.resetNavigation();
         widgets.setPaused(paused);
         syncExportAvailability();
-        if (!paused) { finishPauseDrain(); scheduleSourceUi(); }
+        if (!paused) {
+            historySources.clear();
+            if (historyScopeWaiter && alignmentReplay?.scoped) cancelAlignmentReplay();
+            else resolveHistoryScope(false);
+            finishPauseDrain(); scheduleSourceUi();
+        }
         tools.syncPaused();
         if (!visibilityCutoff) for (const widget of widgets.widgets.values()) { widget.view.draw?.(); widget.view.render?.(); }
         if (pauseDrain && paused) {
@@ -2390,6 +2468,7 @@ async function startSerialPlotterApplication() {
         service.clear();
         for (const { capture } of connectionSources.values()) capture.clear();
         workspaceChannels.clear();
+        historySources.clear();
         finishPauseDrain();
         workspaceChannels.pauses.length = 0;
         visibilityPauses.length = 0;
@@ -2529,6 +2608,7 @@ async function startSerialPlotterApplication() {
         connectionView.loadForm();
         finishPauseDrain();
         cancelAlignmentReplay();
+        historySources.clear();
         const wasRestoring = restoring, revision = ++importRevision; restoring = true;
         try {
             for (const source of allConnections()) if (source.pending && !source.connected)
@@ -2814,7 +2894,7 @@ async function startSerialPlotterApplication() {
         clearTimeout(visibilityTimer);
         if (uiFrame !== null) cancelAnimationFrame(uiFrame);
         if (workspaceChannelTimer !== null) clearTimeout(workspaceChannelTimer);
-        alignmentReplay?.capture.dispose(); resetTaskProgress();
+        alignmentReplay?.capture.dispose(); resolveHistoryScope(false); resetTaskProgress();
         workspaceChannelView.dispose(); workspaceChannels.dispose();
         clearInterval(statsTimer); regularProtocolView.dispose(); commandRunner.dispose(); commandView.dispose(); sendController.stop(); sendController.dispose?.(); exportView.dispose(); widgetExportView.dispose();
         engineView.dispose(); tools.dispose(); widgets.dispose(); workspace.dispose();

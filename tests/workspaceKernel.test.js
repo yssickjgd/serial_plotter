@@ -97,6 +97,43 @@ function connected(id, settings = {}) {
     } };
 }
 
+test('newly needed lanes rebuild without retiming the earlier segment of an existing source', async () => {
+    const config = { mappings: [mapping('primary', 1), mapping('serial-2', 2)], waitMs: 0 };
+    for (const remote of [false, true]) {
+        const browser = new WorkspaceChannelCapture(config, 32, { sourceBacked: true });
+        const primary = connected('primary'), secondary = connected('serial-2');
+        const context = new Map(), wire = task => decodeAnalysisJob(encodeAnalysisJob(task));
+        const sync = remote && new WorkspaceSyncClient({
+            session: 'test', state: 'bound', supportsAnalysis: () => true,
+            async runAnalysis(task) { return wire(await runWorkspace(wire(task), context)); }
+        });
+        const collect = async (workspace, inputs) => {
+            if (!sync) return workspace.collect(inputs, 2000);
+            sync.attach(workspace);
+            return sync.collect(workspace, inputs, 2000);
+        };
+        const trace = (workspace, channel) => {
+            const { frames } = workspace.numericSource;
+            return frames.rawTraceAt(channel, 0, frames.length);
+        };
+        primary.append(1000, 10); primary.append(1000, 11);
+        await collect(browser, [primary.connection]);
+        browser.timebases.primary = normalizeSourceTimebase({ mode: 'fixed', sampleRate: 1000 });
+        browser.changeTimebaseForFuture(primary.connection, normalizeSourceTimebase(), 0);
+        primary.append(1009, 12); primary.append(1009, 13);
+        await collect(browser, [primary.connection]);
+        const old = trace(browser, 0);
+        assert.deepEqual(old.times, [1000, 1000, 1008, 1009]);
+        assert.equal(browser.numericSource.frames.rawEvents(1), undefined);
+        secondary.append(1000, 20); secondary.append(1009, 21);
+        const replay = browser.createAlignmentReplay(browser.settings, true);
+        await collect(replay, [primary.connection, secondary.connection]);
+        assert.deepEqual(trace(replay, 0).times, old.times);
+        assert.deepEqual(trace(replay, 0).values, old.values);
+        assert.deepEqual(trace(replay, 1).values, [20, 21]);
+    }
+});
+
 test('source-backed workspace shares retained raw values and transports no duplicate channel events', async () => {
     const mappings = [mapping('primary', 1), mapping('serial-2', 2), mapping('serial-3', 3)];
     const config = { mappings, sampleRate: 1000, holdMs: 8, waitMs: 0,

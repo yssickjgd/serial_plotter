@@ -734,6 +734,39 @@
         }
         acquireSource() { return this.numericSource; }
         releaseSource() {}
+
+        requiredSources(widgets, requestedSources = []) {
+            const { frames } = this.numericSource;
+            const required = new Set(requestedSources);
+            const include = index => {
+                const mapping = this.mappings[index];
+                if (mapping) required.add(mapping.sourceId);
+            };
+            for (const channel of frames._formulaInputs(frames.engine)) include(channel);
+            let needsClock = frames.definitions.some(definition => definition.type === 'formula');
+            for (const { capture, type, settings } of widgets) {
+                if (capture !== this) continue;
+                if (type === 'wave' && settings.plotContent !== 'response') {
+                    for (const [index, channel] of settings.channels.entries()) if (channel?.visible) {
+                        include(index);
+                        needsClock = true;
+                    }
+                } else if (type === 'xy') {
+                    for (const pair of settings.pairs) if (pair.visible) {
+                        include(pair.x);
+                        include(pair.y);
+                        needsClock = true;
+                    }
+                } else if (type === 'wavelet' || type === 'histogram') {
+                    include(settings.channel);
+                    needsClock ||= frames.isSignal(settings.channel);
+                }
+            }
+            // A formula with no raw operands can still use the synchronization grid's time.
+            if (!required.size && needsClock && this.mappings.length) include(0);
+            return required;
+        }
+
         configure(input, beforeCommit = () => {}) {
             const config = normalizeWorkspaceChannels(input);
             const { mappings, sampleRate, holdMs, channelDefinitions, channelNames, channelColors, timebases } = config;
@@ -761,6 +794,7 @@
             this.numericSource.generation++; this.epoch++;
             this.cursors = new Map();
             this.clockAnchors = new Map();
+            this.clockCuts = new Map();
             this.sharedAnchor = {};
             this.latestReceipt = -Infinity; this.pendingGrid = false;
             this.lastEventTime = -Infinity;
@@ -811,11 +845,13 @@
             return time + (this.pauses[lo - 1]?.total ?? 0);
         }
 
-        createAlignmentReplay(settings = this.settings) {
+        createAlignmentReplay(settings = this.settings, preserveClockCuts = false) {
             const replay = new WorkspaceChannelCapture(settings, this.capacity, {
                 resolveFrame: this.resolveFrame, memoryLimit: this.memoryLimit, sourceBacked: this.sourceBacked
             });
             replay.pauses = this.pauses;
+            if (preserveClockCuts) for (const [id, state] of this.clockCuts)
+                replay.clockCuts.set(id, { ...state, changes: state.changes.slice() });
             for (const [id, state] of this.clockAnchors) {
                 if (JSON.stringify(this.timebases[id]) === state.policy)
                     replay.clockAnchors.set(id, { policy: state.policy, anchors: S.cloneSourceTimebaseAnchors(state.anchors) });
@@ -829,7 +865,7 @@
             const updated = replay.numericSource.frames;
             updated.onChange = () => this.onChange();
             Object.assign(this.numericSource, { frames: updated, generation: this.numericSource.generation + 1 });
-            Object.assign(this, { cursors: replay.cursors, clockAnchors: replay.clockAnchors, sharedAnchor: replay.sharedAnchor,
+            Object.assign(this, { cursors: replay.cursors, clockAnchors: replay.clockAnchors, clockCuts: replay.clockCuts, sharedAnchor: replay.sharedAnchor,
                 latestReceipt: replay.latestReceipt, pendingGrid: replay.pendingGrid, lastEventTime: replay.lastEventTime,
                 appliedTimebases: { ...replay.timebases } });
             this.epoch++;
@@ -842,7 +878,7 @@
             this.numericSource.frames.clear();
             this.numericSource.generation++; this.epoch++;
             this.cursors.clear();
-            this.clockAnchors.clear(); this.sharedAnchor = {};
+            this.clockAnchors.clear(); this.clockCuts.clear(); this.sharedAnchor = {};
             this.latestReceipt = this.lastEventTime = -Infinity; this.pendingGrid = false;
             this.onChange();
         }
@@ -929,17 +965,28 @@
             const last = frames.frameOrdinalAt(frames.length - 1);
             const existing = this.cursors.get(id);
             if (!existing && !Number.isFinite(last)) return;
+            const from = Number.isFinite(last) ? last + 1 : (existing?.readFrame ?? -1) + 1;
+            const initialTiming = engine.audioInput ? S.normalizeSourceTimebase() : previousTiming;
+            const change = { from, timing: engine.audioInput ? S.normalizeSourceTimebase() : timing, offset: settings.timeOffsetMs ?? 0 };
+            let clocks = this.clockCuts.get(id);
+            if (!clocks || clocks.epoch !== capture.epoch || clocks.generation !== source.generation) {
+                clocks = { epoch: capture.epoch, generation: source.generation, timing: initialTiming, offset: previousOffset, changes: [] };
+                this.clockCuts.set(id, clocks);
+            }
+            if (clocks.changes.at(-1)?.from === from) clocks.changes.pop();
+            clocks.changes.push(change);
+            const first = frames.frameOrdinalAt(0);
+            while (clocks.changes[0]?.from <= first) {
+                const { timing, offset } = clocks.changes.shift();
+                Object.assign(clocks, { timing, offset });
+            }
             if (this.backendSync?.available) {
-                const from = Number.isFinite(last) ? last + 1 : (existing?.readFrame ?? -1) + 1;
                 this.backendSync.changeTimebase(this, { id, from, timing, previousTiming, previousOffset,
                     offset: settings.timeOffsetMs ?? 0, audio: Boolean(engine.audioInput) });
                 return;
             }
-            const cursor = existing ?? this.createCursor(id, source, capture.epoch,
-                engine.audioInput ? S.normalizeSourceTimebase() : previousTiming, previousOffset);
+            const cursor = existing ?? this.createCursor(id, source, capture.epoch, initialTiming, previousOffset);
             this.cursors.set(id, cursor);
-            const from = Number.isFinite(last) ? last + 1 : (cursor.readFrame ?? -1) + 1;
-            const change = { from, timing: engine.audioInput ? S.normalizeSourceTimebase() : timing, offset: settings.timeOffsetMs ?? 0 };
             if (cursor.timebaseChanges.at(-1)?.from === from) cursor.timebaseChanges.pop();
             cursor.timebaseChanges.push(change);
             cursor.timebaseChanged = true;
@@ -960,6 +1007,12 @@
 
         createCursor(id, source, epoch, timing = S.normalizeSourceTimebase(this.timebases[id]), offset = 0) {
             const cursor = { source, generation: source.generation, epoch, readFrame: null, pending: [], timebaseChanges: [] };
+            const clocks = this.clockCuts.get(id);
+            if (clocks && clocks.epoch === epoch && clocks.generation === source.generation) {
+                ({ timing, offset } = clocks);
+                cursor.timebaseChanges = clocks.changes.slice();
+                cursor.timebaseChanged = true;
+            }
             this.setCursorClock(id, cursor, timing, offset);
             return cursor;
         }

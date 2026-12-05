@@ -215,16 +215,20 @@
             const boundary = boundaries?.get(id);
             const columns = protocol ? [] : [...local], channelRecords = engine.globals.channelRecords ?? [];
             const timing = workspace.timebases[id];
-            const markerId = timing?.mode === 'fixed' ? timing.sequenceChannelId : timing?.timestampChannelId;
-            const activeMarkerIds = new Set([markerId, ...(legacyMarkers.get(id) ?? [])]);
+            const clockCuts = workspace.clockCuts.get(id);
+            const clocks = clockCuts && clockCuts.epoch === epoch && clockCuts.generation === generation ? clockCuts : null;
+            const clockTimings = clocks ? [clocks.timing, ...clocks.changes.map(change => change.timing)] : [];
+            const activeMarkerIds = new Set([timing, ...clockTimings].map(value =>
+                value?.mode === 'fixed' ? value.sequenceChannelId : value?.timestampChannelId));
+            for (const marker of legacyMarkers.get(id) ?? []) activeMarkerIds.add(marker);
             const activeRecords = channelRecords.filter(record => record.type === 'raw' && activeMarkerIds.has(record.id));
             const markers = protocol ? [] : activeRecords.map(item => item.number - 1);
             const available = frames.length ? frames.frameOrdinalAt(0) : 0;
             const end = frames.length ? available + frames.length : 0;
             const previous = firsts.get(id);
             const keepFrom = Math.max(0, available, end - workspace.capacity);
-            const start = previous?.source === source && previous.generation === generation && previous.epoch === epoch
-                ? Math.max(keepFrom, previous.next) : keepFrom;
+            const sameSource = previous?.source === source && previous.generation === generation && previous.epoch === epoch;
+            const start = sameSource ? Math.max(keepFrom, previous.next) : keepFrom;
             const stride = sourceFields.length + columns.length + markers.length;
             const rate = source.sampleRate?.rate;
             // Catch up with high-rate PCM even when an analysis round trip spans several audio blocks.
@@ -236,6 +240,7 @@
             const firstRecord = requested && protocol ? frames.rawBytesAt(start - available) : null;
             const firstRowBytes = requested ? rowBytes + (firstRecord ? packedRecordBytes(firstRecord) : 0) : 0;
             lanes.push({ id, settings, capture, engine, source, epoch, generation, mode, protocol, columns, markers, activeRecords,
+                clocks: sameSource ? null : clocks,
                 frames, available, end, keepFrom, start, stride, rate, boundary, requested, rowBytes, firstRecord, firstRowBytes });
         }
         const active = lanes.filter(lane => lane.requested);
@@ -246,7 +251,7 @@
             !oldest || lane.frames.timestampAt(lane.start - lane.available) < oldest.frames.timestampAt(oldest.start - oldest.available)
                 ? lane : oldest, null);
         for (const lane of lanes) {
-            const { id, settings, capture, engine, source, epoch, generation, mode, protocol, columns, markers, activeRecords,
+            const { id, settings, capture, engine, source, epoch, generation, mode, protocol, columns, markers, activeRecords, clocks,
                 frames, available, end, keepFrom, start, stride, rate, boundary, requested, rowBytes, firstRecord, firstRowBytes } = lane;
             const allowance = !requested ? 0 : exclusive ? (lane === exclusive ? firstRowBytes : 0)
                 : firstRowBytes + Math.floor(spare / remaining);
@@ -296,6 +301,7 @@
                 }
             }
             result.push({ id, first: start, keepFrom, epoch, generation, mode, columns, markers, frames: data, exact,
+                ...(clocks && { clocks }),
                 ...(captureRead && { captureRead }),
                 ...(protocol && { rawPackets, schema: engine.compiled.schema, mappingKey: engine.protocolMappingKey,
                     maxFields: engine.recordsSource.parser?.maxDecodedFields }),

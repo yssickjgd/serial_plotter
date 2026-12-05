@@ -40,9 +40,9 @@
         constructor({ document = root.document, service, getWidgets, getActiveWidget = () => null, onStateChange = () => {},
             onMessage = () => {}, onSearchProgress = () => {}, onTimeProgress = () => {}, getChannelNames = () => service.channelNames ?? service.numericSource?.format?.channelNames ?? [],
             getTimeOffset = () => 0, getAlignedIndex = null, toCaptureTime = time => time, toWallTime = time => time,
-            canNavigate = () => true }) {
+            canNavigate = () => true, prepareNavigation = () => null }) {
             Object.assign(this, { document, service, getWidgets, getActiveWidget, onStateChange, onMessage, onSearchProgress, onTimeProgress,
-                getChannelNames, getTimeOffset, getAlignedIndex, toCaptureTime, toWallTime, canNavigate });
+                getChannelNames, getTimeOffset, getAlignedIndex, toCaptureTime, toWallTime, canNavigate, prepareNavigation });
             this.sourceId = this.referenceId = null;
             this.matches = [];
             this.currentMatch = -1;
@@ -401,10 +401,12 @@
             this.pendingJump = null; this.onTimeProgress(null);
         }
 
-        jumpToTime() {
+        jumpToTime(prepared = false) {
             this._cancelTimeJump();
             if (!this._enabled()) return false;
             const widget = this._source(), frames = framesOf(widget);
+            const preparation = !prepared && this.prepareNavigation(widget);
+            if (preparation) return preparation.then(ready => ready && widget === this._source() && this.jumpToTime(true));
             if (!frames?.length) { this._status('nav-jump-status', '当前控件没有保留数据'); return false; }
             const relative = this._el('nav-jump-mode').value === 'relative';
             const text = this._el(relative ? 'nav-jump-relative' : 'nav-jump-absolute').value;
@@ -487,10 +489,14 @@
             return true;
         }
 
-        requestSearch(action = 'nearest') {
+        requestSearch(action = 'nearest', prepared = false) {
             if (!this._enabled()) return Promise.resolve(false);
             const widget = this._source(), reference = this.getWidgets().get(this.referenceId), frames = framesOf(widget);
             if (!widget || !reference) { this._searchStatus(!widget ? '请激活一个控件' : '请选择参考控件'); return Promise.resolve(false); }
+            const channels = this.selectedChannels ? [...this.selectedChannels].sort((a, b) => a - b) : this._boundChannels() ?? -1;
+            const preparation = !prepared && this.prepareNavigation(widget, channels);
+            if (preparation) return preparation.then(ready => ready && widget === this._source() && this.getWidgets().get(this.referenceId) === reference &&
+                this.requestSearch(action, true));
             if (!frames?.length) { this._searchStatus('当前控件没有保留数据'); return Promise.resolve(false); }
             try {
                 const capture = this._capture(widget), refFrames = framesOf(reference);
@@ -507,7 +513,6 @@
                 if (!Number.isFinite(position)) { this._searchStatus('参考控件没有可用的时间位置'); return Promise.resolve(false); }
                 const positionField = byFrame ? 'startFrame' : 'startByte';
                 const query = this._el('monitor-search-query').value, tolerance = this._el('monitor-search-tolerance').value;
-                const channels = this.selectedChannels ? [...this.selectedChannels].sort((a, b) => a - b) : this._boundChannels() ?? -1;
                 if (Array.isArray(channels) && !channels.length) throw new Error(widget.type === 'pose' ? '请先绑定姿态来源通道' : '请先为当前控件绑定有效的数值通道');
                 const kind = this._kind(), encoding = widget.settings.textEncoding ?? 'utf-8';
                 const caseSensitive = this._el('monitor-search-case-sensitive').checked;

@@ -163,6 +163,19 @@ function setupLane(batch, previous, capacity) {
         capture: { epoch, dataEngine: engine, history: { streamStartAt: offset => frames.streamStartAt(offset) } } };
 }
 
+function sourceClockCuts({ clocks, epoch, generation }) {
+    if (clocks.epoch !== epoch || clocks.generation !== generation || !Number.isFinite(clocks.offset) || !Array.isArray(clocks.changes))
+        throw new RangeError('同步来源的历史时基无效');
+    let previous = -1;
+    const changes = clocks.changes.map(({ from, timing, offset }) => {
+        if (!Number.isSafeInteger(from) || from <= previous || !Number.isFinite(offset))
+            throw new RangeError('同步来源的历史时基变化无效');
+        previous = from;
+        return { from, timing: normalizeSourceTimebase(timing), offset };
+    });
+    return { epoch, generation, timing: normalizeSourceTimebase(clocks.timing), offset: clocks.offset, changes };
+}
+
 async function runComputed(task, context) {
     const states = context.get('computed-frames') ?? new Map();
     context.set('computed-frames', states);
@@ -306,6 +319,7 @@ async function runWorkspace(task, context) {
     if (task.pauseStarted != null) workspace.pauseStarted = task.pauseStarted;
     const inputs = task.sources?.map(batch => {
         const source = setupLane(batch, lanes.get(batch.id), capacity);
+        if (batch.clocks) workspace.clockCuts.set(batch.id, sourceClockCuts(batch));
         lanes.set(batch.id, source);
         return source;
     });
@@ -332,8 +346,10 @@ async function runWorkspace(task, context) {
                         audio ? normalizeSourceTimebase() : control.previousTiming, control.previousOffset);
                     workspace.cursors.set(control.id, cursor);
                 }
-                if (cursor.timebaseChanges.at(-1)?.from === from) cursor.timebaseChanges.pop();
-                cursor.timebaseChanges.push({ from, timing: audio ? normalizeSourceTimebase() : timing, offset });
+                const change = { from, timing: audio ? normalizeSourceTimebase() : timing, offset };
+                const at = cursor.timebaseChanges.findIndex(item => item.from >= from);
+                if (at < 0) cursor.timebaseChanges.push(change);
+                else cursor.timebaseChanges.splice(at, Number(cursor.timebaseChanges[at].from === from), change);
                 cursor.timebaseChanged = true;
                 workspace.appliedTimebases[control.id] = timing;
             }

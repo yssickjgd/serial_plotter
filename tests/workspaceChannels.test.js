@@ -8,6 +8,25 @@ function channel(sourceId, number) {
     return { sourceId, channelId: 'raw:' + number, number, name: sourceId + number, color: '#123456' };
 }
 
+test('workspace alignment uses bound signals, formula inputs and explicitly requested history', () => {
+    const capture = new WorkspaceChannelCapture({
+        mappings: ['primary', 'serial-2', 'serial-3', 'serial-4', 'serial-5'].map(id => channel(id, 1)),
+        channelDefinitions: [{ id: 'scale', type: 'formula', number: 6, expression: 'CH1 * CH4' },
+            { id: 'lagged', type: 'formula', number: 7, expression: 'CH6[-1]' }]
+    }, 40);
+    const widgets = [
+        { type: 'wave', capture, settings: { channels: [{ visible: true }, { visible: false }] } },
+        { type: 'wave', capture, settings: { plotContent: 'response', channels: [{}, {}, { visible: true }] } },
+        { type: 'wavelet', capture: {}, settings: { channel: 2 } },
+        { type: 'histogram', capture, settings: { channel: 6 } },
+        { type: 'xy', capture, settings: { pairs: [{ x: 0, y: 1, visible: true }, { x: 2, y: 4, visible: false }] } }
+    ];
+    assert.deepEqual([...capture.requiredSources(widgets)].sort(), ['primary', 'serial-2', 'serial-4']);
+    assert.deepEqual([...capture.requiredSources(widgets, ['serial-3'])].sort(), ['primary', 'serial-2', 'serial-3', 'serial-4']);
+    widgets[2].capture = capture;
+    assert.deepEqual([...capture.requiredSources(widgets)].sort(), ['primary', 'serial-2', 'serial-3', 'serial-4']);
+});
+
 test('automatic mapping packs sources in order and preserves formula references by stable identity', () => {
     const first = channel('serial-2', 1), second = channel('primary', 1);
     const previous = { mappings: [first], channelDefinitions: [
