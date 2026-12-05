@@ -44,10 +44,12 @@ export async function runInBrowser(options) {
     const watch = app.widgets.widgets.get(waveletId).view;
     const fftView = app.widgets.widgets.get('wave-26').view;
     const mixedViews = workspace.widgets.filter(widget =>
-        widget.type === 'wave' && widget.settings.connectionSource === 'workspace').map(widget =>
-        app.widgets.widgets.get(widget.id)?.view).filter(view => view?.displayMode === 'time');
-    const mixedLags = mixedViews.map(view => ({ view, draw: view.draw, synchronizedMs: [], paintedMs: [],
-        sampleLagMs: [], renderMs: [], lastSample: NaN, updates: 0 }));
+        widget.type === 'wave' && widget.settings.connectionSource === 'workspace').map(({ id }) =>
+        ({ id, view: app.widgets.widgets.get(id)?.view })).filter(({ view }) => view?.displayMode === 'time');
+    const mixedLags = mixedViews.map(({ id, view }) => ({ id, view, draw: view.draw,
+        collectSeries: view._collectWindowSeries, prepareLiveFrame: view._prepareLiveTimeFrame,
+        synchronizedMs: [], paintedMs: [], sampleLagMs: [], renderMs: [], collectSeriesMs: [], prepareLiveFrameMs: [],
+        lastSample: NaN, updates: 0 }));
     const widgetNames = [...app.widgets.widgets.keys()];
     const visible = () => [...app.widgets.widgets.values()]
         .filter(widget => widget.intersecting && widget.element.getBoundingClientRect().width > 0).length;
@@ -80,6 +82,7 @@ export async function runInBrowser(options) {
     let frameHandle, observer;
     const render = watch.renderNow, request = app.python.request;
     const analysisTiming = app.python.onAnalysisTiming, runAnalysis = app.python.runAnalysis, fetchRequest = app.python.fetchRequest;
+    const browserWorkerTiming = S.onBrowserWorkerTiming;
     const exchange = S.WorkspaceSyncClient?.prototype.exchange;
     try {
         if (worker) await new Promise((resolve, reject) => {
@@ -98,8 +101,10 @@ export async function runInBrowser(options) {
         const active = time => time >= measureStarts && time < measureEnds;
         const analysisJobs = new Map();
         const workspaceExchanges = [], currentExchanges = new Map(), serialReadyLagMs = [[], []];
+        const browserWorkerEntries = [], workspaceSourceCounts = new Map();
         let fetchProfile, resourceNumber = 0;
         if (workerProfile) {
+            S.onBrowserWorkerTiming = entry => browserWorkerEntries.push(entry);
             performance.setResourceTimingBufferSize(32768);
             app.python.fetchRequest = function(url, ...args) {
                 if (!fetchProfile) return fetchRequest.call(this, url, ...args);
@@ -119,22 +124,33 @@ export async function runInBrowser(options) {
                     if (profile.requests && active(profile.started)) workspaceExchanges.push(profile);
                 }
             };
-            for (const item of mixedLags) item.view.draw = function(...args) {
-                const before = this.completedDraws, started = performance.now();
-                const returned = item.draw.apply(this, args);
-                if (this.completedDraws === before) return returned;
-                const state = this._drawState, axis = state?.aligned;
-                if (!axis || !state.plotW) return returned;
-                const lastX = Math.max(-Infinity, ...state.traces.map(trace => trace.points.at(-1)?.x ?? -Infinity));
-                if (!Number.isFinite(lastX)) return returned;
-                const last = axis.first + lastX * (axis.last - axis.first) / state.plotW;
-                if (active(started)) {
-                    item.renderMs.push(performance.now() - started);
-                    if (!Number.isFinite(item.lastSample) || last > item.lastSample) item.updates++;
-                }
-                item.lastSample = last;
-                return returned;
+            const timeViewCall = (callback, times) => function(...args) {
+                const started = performance.now();
+                const result = callback.apply(this, args);
+                if (active(started)) times.push(performance.now() - started);
+                return result;
             };
+            for (const item of mixedLags) {
+                item.view._collectWindowSeries = timeViewCall(item.collectSeries, item.collectSeriesMs);
+                if (item.prepareLiveFrame)
+                    item.view._prepareLiveTimeFrame = timeViewCall(item.prepareLiveFrame, item.prepareLiveFrameMs);
+                item.view.draw = function(...args) {
+                    const before = this.completedDraws, started = performance.now();
+                    const returned = item.draw.apply(this, args);
+                    if (this.completedDraws === before) return returned;
+                    const state = this._drawState, axis = state?.aligned;
+                    if (!axis || !state.plotW) return returned;
+                    const lastX = Math.max(-Infinity, ...state.traces.map(trace => trace.points.at(-1)?.x ?? -Infinity));
+                    if (!Number.isFinite(lastX)) return returned;
+                    const last = axis.first + lastX * (axis.last - axis.first) / state.plotW;
+                    if (active(started)) {
+                        item.renderMs.push(performance.now() - started);
+                        if (!Number.isFinite(item.lastSample) || last > item.lastSample) item.updates++;
+                    }
+                    item.lastSample = last;
+                    return returned;
+                };
+            }
         }
         let referencedFrames = 0, staleReferences = 0;
         app.python.runAnalysis = async function(task, ...args) {
@@ -144,6 +160,12 @@ export async function runInBrowser(options) {
                 profile.submitted ??= performance.now();
                 profile.requests++;
                 profile.inputPending += Number(Boolean(task.inputPending));
+                if (active(profile.submitted)) for (const source of task.sources ?? []) {
+                    const count = workspaceSourceCounts.get(source.id) ?? { requests: 0, referencedFrames: 0 };
+                    count.requests++;
+                    if (source.captureRead) count.referencedFrames += source.captureRead.end - source.captureRead.first;
+                    workspaceSourceCounts.set(source.id, count);
+                }
             }
             const direct = active(performance.now()) && collect
                 ? task.sources?.reduce((count, source) => count +
@@ -279,7 +301,16 @@ export async function runInBrowser(options) {
                     const received = frames.timestampAt(frames.length - 1);
                     if (Number.isFinite(received)) values.push(Math.max(0, newestTime - received));
                 });
-                for (const { view, synchronizedMs, paintedMs, sampleLagMs, lastSample } of mixedLags) {
+                for (const item of mixedLags) {
+                    const { view, synchronizedMs, paintedMs, sampleLagMs, lastSample } = item;
+                    if (workerProfile) {
+                        const paints = view.waveformWorkerPaints ?? 0;
+                        const fallbacks = view.waveformWorkerFallbacks ?? 0;
+                        item.firstWorkerPaints ??= paints;
+                        item.firstWorkerFallbacks ??= fallbacks;
+                        item.workerPaints = paints - item.firstWorkerPaints;
+                        item.workerFallbacks = fallbacks - item.firstWorkerFallbacks;
+                    }
                     const last = view.frames.sourceTimeBounds?.(view._workspaceTimeChannels())?.last;
                     if (Number.isFinite(last)) synchronizedMs.push(Math.max(0, newestTime - last));
                     const painted = view._drawState?.aligned?.last;
@@ -325,8 +356,24 @@ export async function runInBrowser(options) {
         const summary = values => {
             const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
             const quantile = q => sorted[Math.ceil(q * sorted.length) - 1] ?? null;
-            return { samples: sorted.length, p50: quantile(.5), p95: quantile(.95) };
+            return { samples: sorted.length, p50: quantile(.5), p95: quantile(.95), max: sorted.at(-1) ?? null };
         };
+        const profileStart = performance.timeOrigin + measureStarts;
+        const profileEnd = performance.timeOrigin + measureEnds;
+        const browserMetrics = jobs => {
+            const complete = jobs.filter(job => job.finished >= profileStart && job.finished < profileEnd);
+            const measure = get => summary(complete.map(get));
+            return { jobs: complete.length, failed: complete.filter(job => job.failed).length,
+                busyPercent: 100 * jobs.reduce((total, job) =>
+                    total + Math.max(0, Math.min(profileEnd, job.finished) - Math.max(profileStart, job.started)),
+                    0) / (profileEnd - profileStart),
+                dispatchToWorkerMs: measure(job => job.received - job.sent),
+                workerQueueMs: measure(job => job.started - job.received),
+                executionMs: measure(job => job.finished - job.started),
+                returnToMainMs: measure(job => job.delivered - job.finished),
+                pendingAtDispatch: measure(job => job.pending) };
+        };
+        const browserWorkers = browserWorkerEntries.filter(job => Number.isFinite(job.started) && Number.isFinite(job.finished));
         const resourceEntries = workerProfile ? performance.getEntriesByType('resource')
             .filter(entry => entry.name.startsWith(location.origin + '/api/v3/analysis') && active(entry.startTime) &&
                 entry.requestStart > 0 && entry.responseEnd > 0) : [];
@@ -386,11 +433,16 @@ export async function runInBrowser(options) {
                 serverHandlingMs: summary(serverHandlingMs), replyTransitMs: summary(replyTransitMs), paintMs: summary(paintMs) },
             animationIntervalMs: summary(frameGaps), longTaskMs: summary(longTasks), fftDraws,
             workspaceSync: { captureReadsEnabled: app.python.workspaceCaptureReads === true, referencedFrames, staleReferences,
-                plots: mixedLags.map(({ synchronizedMs, paintedMs, sampleLagMs, renderMs, updates }) => ({
-                    synchronizedMs: summary(synchronizedMs), paintedMs: summary(paintedMs),
-                    ...(workerProfile && { sampleLagMs: summary(sampleLagMs), renderMs: summary(renderMs), effectiveUpdatesPerSecond: updates / seconds })
+                plots: mixedLags.map(item => ({
+                    id: item.id,
+                    synchronizedMs: summary(item.synchronizedMs), paintedMs: summary(item.paintedMs),
+                    ...(workerProfile && { sampleLagMs: summary(item.sampleLagMs), renderMs: summary(item.renderMs),
+                        collectSeriesMs: summary(item.collectSeriesMs), prepareLiveFrameMs: summary(item.prepareLiveFrameMs),
+                        effectiveUpdatesPerSecond: item.updates / seconds,
+                        workerPaints: item.workerPaints, workerFallbacks: item.workerFallbacks })
                 })),
                 ...(workerProfile && { exchanges: workspaceExchanges.length,
+                    sources: Object.fromEntries(workspaceSourceCounts),
                     inputPendingRequests: workspaceExchanges.reduce((total, item) => total + item.inputPending, 0),
                     serialReadyLagMs: serialReadyLagMs.map(summary),
                     packMs: summary(workspaceExchanges.map(item => item.submitted - item.started)),
@@ -399,6 +451,11 @@ export async function runInBrowser(options) {
                     responseToPageMs: summary(workspaceExchanges.map(item => item.replied - resourceByUrl.get(item.resource)?.responseEnd)),
                     applyMs: summary(workspaceExchanges.map(item => item.finished - item.replied)) }) },
             ...(workerProfile && { browser: { historyWorkerPeak: app.service.workerPool.peakWorkers,
+                workers: Object.entries(Object.groupBy(browserWorkers, job => job.worker)).map(([worker, jobs]) => ({
+                    worker, ...browserMetrics(jobs),
+                    operations: Object.fromEntries(Object.entries(Object.groupBy(jobs, job => job.operation))
+                        .map(([operation, entries]) => [operation, browserMetrics(entries)]))
+                })),
                 analysisResources: { beforeRequestMs: summary(resourceEntries.map(entry => entry.requestStart - entry.startTime)),
                     requestToHeadersMs: summary(resourceEntries.map(entry => entry.responseStart - entry.requestStart)),
                     responseBodyMs: summary(resourceEntries.map(entry => entry.responseEnd - entry.responseStart)) } } }),
@@ -425,9 +482,14 @@ export async function runInBrowser(options) {
         app.python.onAnalysisTiming = analysisTiming;
         app.python.runAnalysis = runAnalysis;
         app.python.fetchRequest = fetchRequest;
+        S.onBrowserWorkerTiming = browserWorkerTiming;
         if (workerProfile) {
             S.WorkspaceSyncClient.prototype.exchange = exchange;
-            for (const item of mixedLags) item.view.draw = item.draw;
+            for (const item of mixedLags) {
+                item.view.draw = item.draw;
+                item.view._collectWindowSeries = item.collectSeries;
+                if (item.prepareLiveFrame) item.view._prepareLiveTimeFrame = item.prepareLiveFrame;
+            }
         }
     }
 }

@@ -265,6 +265,12 @@ sequenceDiagram
 
 用 18 控件、两路 1 kHz 串口、48 kHz 双声道音频及 5 秒呈现窗进行实采回放。全来源同步时，专用同步 Worker 的排队 P95 为 0.01 ms，执行 P95 为 8.03 ms，混合波形已绘样点滞后 P95 为 185.58 ms。只在对照测试中让音频退出全局同步输入，保留原来源采集和音频谱图，已绘滞后 P95 降至 148.88 ms。HTTP 响应收完到页面取得解码结果仍需约 56 ms（P95）。[分段计时、各 Worker 负载和回放命令](multisource-waveform-worker-load.md)
 
+### 10.4　依赖筛选和浏览器 Worker
+
+进入全局同步的来源由控件已显示的通道、运算通道的依赖及暂停期间的按需查询共同决定。Web 试用版和绑定后端使用同一套范围选择。新增绑定可从来源仍保留的原始样点补齐，并按历史中已经生效的时基切换分段对齐。暂停搜索可临时加入未绘制的通道。[同步范围与历史编排](../app.js) · [来源依赖和时基](../workspaceChannels.js)
+
+浏览器接收后端历史和较大的实时批次时，用 Worker 拆包、分离 PCM 声道和解码适用的投影。大型分析响应也可在 Worker 解码。小包由页面直接解码，减少一次线程往返。密集实时波形提前派发极值取点。到绘制时刻若 Worker 结果尚未送达，页面复用已选样点完成当前帧，随后忽略迟到的结果。图表交互和 Canvas 绘制仍由页面负责。[后端客户端](../v3Backend.js) · [浏览器解码 Worker](../v3DecodeWorker.js) · [波形取点 Worker](../waveformPointsWorker.js) · [性能对照](multisource-waveform-worker-load.md#2026-12-05-依赖筛选和浏览器-worker-复测)
+
 后续同类问题按受影响的章节增补。遇到实测与设计有差异时，在此记录使用的采样率、控件绑定、任务配置和实际请求结果。这样可以将已经证实的路径与待复现的现场条件对应起来。
 
 另见 [后端使用范围](../backend/README.md) · [回放与性能记录](../backend/benchmark/README.md) · [节点服务测试](../tests/nodeService.test.js) · [总体模块索引](../architecture.md)
