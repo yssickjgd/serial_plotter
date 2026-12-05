@@ -20,6 +20,7 @@ const cli = parseArgs({ options: {
     'web-trial': { type: 'boolean' }, 'stft-window': { type: 'string', default: '2048' },
     'stft-view': { type: 'string', default: 'phaseSpectrogram' },
     'expect-compute-engine': { type: 'string' }, 'workspace-relay': { type: 'boolean' },
+    'worker-profile': { type: 'boolean' }, 'workspace-omit-source': { type: 'string' },
     'check-fixture': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
 } }).values;
 if (cli.help) {
@@ -29,6 +30,8 @@ if (cli.help) {
         'Use --web-trial with browser injection to replay without pairing, or --node-backend to invoke Node V3.\n' +
         'Use --wavelet-band LOW,HIGH and --wavelet-points N for the paused transform.\n' +
         'Use --workspace-relay with Node back-end capture to compare browser sample uploads with capture references.\n' +
+        'Use --worker-profile with Node back-end capture to measure worker timing and workspace stages.\n' +
+        'Use --workspace-omit-source SOURCE with --worker-profile to isolate its alignment cost without stopping device replay.\n' +
         'Use --check-fixture to validate the shared replay fixture without starting Python or Chrome.');
     process.exit(0);
 }
@@ -39,7 +42,11 @@ const backendCapture = cli['backend-capture'] === true;
 const nodeBackend = cli['node-backend'] === true;
 const webTrial = cli['web-trial'] === true;
 const workspaceRelay = cli['workspace-relay'] === true;
+const workerProfile = cli['worker-profile'] === true;
+const workspaceOmitSource = cli['workspace-omit-source'];
 if (workspaceRelay && (!nodeBackend || !backendCapture)) throw new Error('--workspace-relay requires Node back-end capture');
+if (workerProfile && (!nodeBackend || !backendCapture)) throw new Error('--worker-profile requires Node back-end capture');
+if (workspaceOmitSource && !workerProfile) throw new Error('--workspace-omit-source requires --worker-profile');
 const stftWindow = Number(cli['stft-window']), stftView = cli['stft-view'];
 if (webTrial && backendCapture) throw new Error('Web trial uses browser injection');
 if (!['spectrogram', 'phaseSpectrogram'].includes(stftView) || !Number.isSafeInteger(stftWindow) ||
@@ -91,7 +98,7 @@ const fixture = {
     pcmChannels: 2, pcmBlock, sourceBlocks, warmup, seconds,
     synchronizedCapacity: Number(workspace.global.maxPoints), synchronizationRate: workspace.workspaceChannels.sampleRate,
     inputPath: backendCapture ? nodeBackend ? 'node-capture-drivers' : 'python-capture-drivers' : 'browser-injection',
-    frequencyBand, computePoints, stftView, stftWindow, webTrial, workspaceRelay
+    frequencyBand, computePoints, stftView, stftWindow, webTrial, workspaceRelay, workerProfile, workspaceOmitSource
 };
 if (cli['check-fixture']) {
     console.log(JSON.stringify(fixture, null, 2));
@@ -177,6 +184,7 @@ async function connectDevTools(url, timeout) {
 
 const backendArgs = nodeBackend ? backendCapture
     ? ['backend/benchmark/nodeCapture.cjs', '--engine', engine, '--seconds', String(warmup + seconds),
+        ...(workerProfile ? ['--profile-warmup', String(warmup)] : []),
         ...(cli.recording ? ['--recording', path.resolve(cli.recording)] : [])]
     : ['scripts/start-v3.cjs', '--engine', engine, '--no-open']
     : backendCapture
@@ -235,7 +243,7 @@ try {
     const result = await devtools.evaluate('(' + runInBrowser.toString() + ')(' + JSON.stringify({
         workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
-        webTrial, stftWindow, stftView, nodeBackend, workspaceRelay
+        webTrial, stftWindow, stftView, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource
     }) + ')', devtools.timeout);
     if (cli['cpu-profile']) {
         const { profile: sample } = await devtools.call('Profiler.stop');

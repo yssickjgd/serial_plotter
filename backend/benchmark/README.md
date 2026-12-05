@@ -58,6 +58,8 @@ node backend/benchmark/replay.mjs --node-backend --backend-capture --engine cpu 
 
 直读两轮在测量期间分别成功引用 397,868 和 396,800 个样点帧，均无过期引用。请求体缩小，整条绘图路径的滞后在不同轮次有波动。同步和已绘滞后按回放时间表计算。单独的回归测试验证了持续计算小波时同步 Worker 可以先完成同步任务，并核对直读和上传路径的样点、缺口与精确时标。
 
+后续实采回放增加了逐 Worker 的排队、执行、交付计时，也核对了浏览器原始数据、同步增量和实际画面各自的滞后。[多来源波形延迟与 Worker 负载测试](../../docs/multisource-waveform-worker-load.md)
+
 ## STFT 订阅重连回归
 
 回归测试使用固定的 48 kHz 双声道合成 PCM。两张谱图分别绑定 1500 Hz 和 3000 Hz 的通道，全程保持通道和采样率固定。通过本机 WebSocket 主动断开并恢复同一个 Node.js 会话，通过 HTTP 创建、读取和关闭 STFT 订阅。80 轮按以下四种情况交替执行。

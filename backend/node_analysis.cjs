@@ -60,7 +60,7 @@ function transferableBuffers(value) {
     return Array.from(buffers);
 }
 
-function createAnalysis({ readCapture = () => null, engine = 'cpu', workers } = {}) {
+function createAnalysis({ readCapture = () => null, engine = 'cpu', workers, onWorkerTiming } = {}) {
     const slots = new Array(analysisWorkerCount(workers)).fill(null);
     // Keep slot zero available for multi-source state even under the two-worker budget.
     const workspaceSlot = 0;
@@ -96,7 +96,9 @@ function createAnalysis({ readCapture = () => null, engine = 'cpu', workers } = 
         if (disposed || expectedGeneration !== generation)
             return Promise.reject(analysisError('后端分析会话已重置', 'backend-kernel-reset'));
         if (!slots[index]) {
-            const worker = new Worker(join(__dirname, 'node_analysis_worker.cjs'), { workerData: { engine } });
+            const worker = new Worker(join(__dirname, 'node_analysis_worker.cjs'), {
+                workerData: { engine, profile: Boolean(onWorkerTiming) }
+            });
             const slot = slots[index] = { worker, pending: new Map() };
             const failed = () => {
                 if (slots[index] !== slot) return;
@@ -105,19 +107,23 @@ function createAnalysis({ readCapture = () => null, engine = 'cpu', workers } = 
             };
             worker.on('error', failed);
             worker.on('exit', failed);
-            worker.on('message', ({ id, value, error }) => {
+            worker.on('message', ({ id, value, error, timing }) => {
                 if (slots[index] !== slot) return;
                 const request = slot.pending.get(id);
                 if (!request) return;
                 slot.pending.delete(id);
                 if (error) request.reject(analysisError(error.message, error.code));
                 else request.resolve(value);
+                if (timing && request.timing) onWorkerTiming({ ...request.timing, ...timing, slot: index,
+                    delivered: performance.now(), failed: Boolean(error) });
             });
         }
         const { worker, pending } = slots[index];
         const id = ++nextId;
         return new Promise((resolve, reject) => {
-            pending.set(id, { resolve, reject });
+            const timing = onWorkerTiming && { job: task.operation ? task.kind + '/' + task.operation : task.kind,
+                dispatched: performance.now(), pending: pending.size };
+            pending.set(id, { resolve, reject, timing });
             // STFT columns and stable wavelet tiles remain owned by their caches.
             const transferable = parallelJobs.has(task.kind) || snapshotJobs.has(task.kind) || task.kind === 'legacy-wavelet';
             try { worker.postMessage({ id, task, transferable }, transfer); }

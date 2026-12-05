@@ -4,10 +4,38 @@ const { readFileSync } = require('node:fs');
 const { parseArgs } = require('node:util');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { createBackendServer } = require('../node_service.cjs');
+const { analysisWorkerCount, createAnalysis } = require('../node_analysis.cjs');
 const { selectEngine } = require('../../scripts/start-v3.cjs');
 
 const rate = 48000, blockSize = 1024, pcmLength = blockSize * 8;
 const serialIds = ['primary', 'serial-12'], audioId = 'serial-10';
+
+function summarize(values) {
+    const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+    const at = p => sorted[Math.ceil(p * sorted.length) - 1] ?? null;
+    return { samples: sorted.length, p50: at(.5), p95: at(.95), max: sorted.at(-1) ?? null };
+}
+
+function workerProfile(entries, first, end) {
+    function timings(jobs) {
+        const complete = jobs.filter(job => job.finished >= first && job.finished < end);
+        const measure = get => summarize(complete.map(get));
+        return { jobs: complete.length, failed: complete.filter(job => job.failed).length,
+            busyPercent: 100 * jobs.reduce((total, job) =>
+                total + Math.max(0, Math.min(end, job.finished) - Math.max(first, job.started)), 0) / (end - first),
+            dispatchToWorkerMs: measure(job => job.received - job.dispatched),
+            workerQueueMs: measure(job => job.started - job.received),
+            executionMs: measure(job => job.finished - job.started),
+            returnToMainMs: measure(job => job.delivered - job.finished),
+            pendingAtDispatch: measure(job => job.pending), cpuMs: measure(job => job.cpuMs) };
+    }
+    const slots = Map.groupBy(entries, entry => entry.slot);
+    return Array.from({ length: analysisWorkerCount() }, (_, slot) => {
+        const jobs = slots.get(slot) ?? [];
+        return { slot, launched: slots.has(slot), ...timings(jobs),
+            operations: Object.fromEntries([...Map.groupBy(jobs, job => job.job)].map(([kind, entries]) => [kind, timings(entries)])) };
+    });
+}
 
 function recordingBlocks(file, maxBlocks) {
     const bytes = readFileSync(file);
@@ -28,7 +56,7 @@ function recordingBlocks(file, maxBlocks) {
 async function run(argv) {
     const { values } = parseArgs({ args: argv, options: {
         recording: { type: 'string' }, engine: { type: 'string', default: 'cpu' },
-        seconds: { type: 'string', default: '17' }
+        seconds: { type: 'string', default: '17' }, 'profile-warmup': { type: 'string' }
     } });
     if (!values.recording) throw new Error('Node 回放需要指定 --recording');
     const blocks = recordingBlocks(values.recording, Math.floor(Number(values.seconds) * rate / blockSize));
@@ -50,13 +78,16 @@ async function run(argv) {
         await cuda?.dispose?.();
         return !!cuda;
     });
-    let running, complete = false;
+    const workerTimings = [];
+    const analysisFactory = values['profile-warmup'] === undefined ? undefined : options =>
+        createAnalysis({ ...options, onWorkerTiming: entry => workerTimings.push(entry) });
+    let running, started, complete = false;
     const stops = new AbortController();
-    const service = createBackendServer({ engine, openTransport, benchmarkRoute: async ({ pathname, method, payload, backend }) => {
+    const service = createBackendServer({ engine, openTransport, analysisFactory, benchmarkRoute: async ({ pathname, method, payload, backend }) => {
         if (pathname === '/api/benchmark/start' && method === 'POST') {
             if (running || driver.size !== 3 || !(payload.epochMs >= Date.now() && payload.epochMs <= Date.now() + 5000))
                 throw new Error('回放来源或开始时间无效');
-            const started = performance.now() + payload.epochMs - Date.now();
+            started = payload.epochMs - performance.timeOrigin;
             running = (async () => {
                 for (let i = 0; i < blocks.length; i++) {
                     const due = started + (i + 1) * blockSize * 1000 / rate;
@@ -82,7 +113,9 @@ async function run(argv) {
         }
         if (pathname === '/api/benchmark/diagnostics' && method === 'GET') return {
             completed: complete, outboxPeakMessages: backend.highWater, outboxFull: backend.overflows,
-            feed: backend.feed, replay: backend.capture.replayDiagnostics(), drivers: diagnostics
+            feed: backend.feed, replay: backend.capture.replayDiagnostics(), drivers: diagnostics,
+            ...(analysisFactory && started !== undefined && { workers: workerProfile(workerTimings,
+                started + Number(values['profile-warmup']) * 1000, started + Number(values.seconds) * 1000) })
         };
         throw new Error('回放接口无效');
     } });

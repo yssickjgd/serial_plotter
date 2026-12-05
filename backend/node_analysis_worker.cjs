@@ -104,12 +104,21 @@ async function run(task) {
 // Each worker preserves request order for the state and snapshots it owns.
 let queue = Promise.resolve();
 parentPort.on('message', ({ id, task, transferable }) => {
+    const received = workerData.profile ? performance.now() : 0;
     queue = queue.then(async () => {
+        const started = workerData.profile ? performance.now() : 0;
+        const cpu = workerData.profile ? process.threadCpuUsage?.() : null;
+        function timing() {
+            if (!workerData.profile) return undefined;
+            const finished = performance.now();
+            const elapsed = cpu && process.threadCpuUsage(cpu);
+            return { received, started, finished, cpuMs: elapsed && (elapsed.user + elapsed.system) / 1000 };
+        }
         try {
             const value = await run(task);
-            parentPort.postMessage({ id, value }, transferable ? transferableBuffers(value) : []);
+            parentPort.postMessage({ id, value, timing: timing() }, transferable ? transferableBuffers(value) : []);
         } catch (error) {
-            parentPort.postMessage({ id, error: { message: error.message, code: error.code } });
+            parentPort.postMessage({ id, error: { message: error.message, code: error.code }, timing: timing() });
         }
     });
 });

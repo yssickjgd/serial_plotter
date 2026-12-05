@@ -2,7 +2,7 @@ export async function runInBrowser(options) {
     const S = globalThis.SerialPlotter, app = S.application;
     const { workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
-        webTrial, stftWindow, nodeBackend, workspaceRelay } = options;
+        webTrial, stftWindow, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource } = options;
     const paired = webTrial ? null : await app.python.bind(location.origin, accessCode);
     if (!webTrial && paired.engine !== engine) throw new Error('Paired backend selected ' + paired.engine);
     if (workspaceRelay) app.python.workspaceCaptureReads = false;
@@ -46,7 +46,8 @@ export async function runInBrowser(options) {
     const mixedViews = workspace.widgets.filter(widget =>
         widget.type === 'wave' && widget.settings.connectionSource === 'workspace').map(widget =>
         app.widgets.widgets.get(widget.id)?.view).filter(view => view?.displayMode === 'time');
-    const mixedLags = mixedViews.map(view => ({ view, synchronizedMs: [], paintedMs: [] }));
+    const mixedLags = mixedViews.map(view => ({ view, draw: view.draw, synchronizedMs: [], paintedMs: [],
+        sampleLagMs: [], renderMs: [], lastSample: NaN, updates: 0 }));
     const widgetNames = [...app.widgets.widgets.keys()];
     const visible = () => [...app.widgets.widgets.values()]
         .filter(widget => widget.intersecting && widget.element.getBoundingClientRect().width > 0).length;
@@ -78,7 +79,8 @@ export async function runInBrowser(options) {
     let workerError;
     let frameHandle, observer;
     const render = watch.renderNow, request = app.python.request;
-    const analysisTiming = app.python.onAnalysisTiming, runAnalysis = app.python.runAnalysis;
+    const analysisTiming = app.python.onAnalysisTiming, runAnalysis = app.python.runAnalysis, fetchRequest = app.python.fetchRequest;
+    const exchange = S.WorkspaceSyncClient?.prototype.exchange;
     try {
         if (worker) await new Promise((resolve, reject) => {
             worker.onmessage = ({ data }) => { if (data.ready) resolve(); };
@@ -95,18 +97,69 @@ export async function runInBrowser(options) {
         const inputEpoch = performance.timeOrigin + inputStarts;
         const active = time => time >= measureStarts && time < measureEnds;
         const analysisJobs = new Map();
+        const workspaceExchanges = [], currentExchanges = new Map(), serialReadyLagMs = [[], []];
+        let fetchProfile, resourceNumber = 0;
+        if (workerProfile) {
+            performance.setResourceTimingBufferSize(32768);
+            app.python.fetchRequest = function(url, ...args) {
+                if (!fetchProfile) return fetchRequest.call(this, url, ...args);
+                const tagged = new URL(url);
+                tagged.searchParams.set('benchmarkWorkspace', String(++resourceNumber));
+                fetchProfile.resource = tagged.href;
+                return fetchRequest.call(this, tagged, ...args);
+            };
+            S.WorkspaceSyncClient.prototype.exchange = async function(capture, state, connections, ...args) {
+                const profile = { started: performance.now(), requests: 0, inputPending: 0 };
+                currentExchanges.set(state.key, profile);
+                const inputs = workspaceOmitSource ? connections?.filter(({ settings }) => settings.id !== workspaceOmitSource) : connections;
+                try { return await exchange.call(this, capture, state, inputs, ...args); }
+                finally {
+                    profile.finished = performance.now();
+                    currentExchanges.delete(state.key);
+                    if (profile.requests && active(profile.started)) workspaceExchanges.push(profile);
+                }
+            };
+            for (const item of mixedLags) item.view.draw = function(...args) {
+                const before = this.completedDraws, started = performance.now();
+                const returned = item.draw.apply(this, args);
+                if (this.completedDraws === before) return returned;
+                const state = this._drawState, axis = state?.aligned;
+                if (!axis || !state.plotW) return returned;
+                const lastX = Math.max(-Infinity, ...state.traces.map(trace => trace.points.at(-1)?.x ?? -Infinity));
+                if (!Number.isFinite(lastX)) return returned;
+                const last = axis.first + lastX * (axis.last - axis.first) / state.plotW;
+                if (active(started)) {
+                    item.renderMs.push(performance.now() - started);
+                    if (!Number.isFinite(item.lastSample) || last > item.lastSample) item.updates++;
+                }
+                item.lastSample = last;
+                return returned;
+            };
+        }
         let referencedFrames = 0, staleReferences = 0;
         app.python.runAnalysis = async function(task, ...args) {
-            const direct = active(performance.now()) && task.kind === 'workspace-sync' && task.operation === 'collect'
+            const collect = task.kind === 'workspace-sync' && task.operation === 'collect';
+            const profile = collect && currentExchanges.get(task.key);
+            if (profile) {
+                profile.submitted ??= performance.now();
+                profile.requests++;
+                profile.inputPending += Number(Boolean(task.inputPending));
+            }
+            const direct = active(performance.now()) && collect
                 ? task.sources?.reduce((count, source) => count +
                     (source.captureRead ? source.captureRead.end - source.captureRead.first : 0), 0) : 0;
             try {
-                const reply = await runAnalysis.call(this, task, ...args);
+                fetchProfile = profile;
+                const work = runAnalysis.call(this, task, ...args);
+                fetchProfile = null;
+                const reply = await work;
                 referencedFrames += direct || 0;
                 return reply;
             } catch (error) {
                 if (direct && error.code === 'workspace-capture-stale') staleReferences++;
                 throw error;
+            } finally {
+                if (profile) profile.replied = performance.now();
             }
         };
         app.python.onAnalysisTiming = entry => {
@@ -221,11 +274,17 @@ export async function runInBrowser(options) {
                 }
                 inputLagMs.push(1000 * (newestOrdinal(now) - deliveredPcm + 1) / pcmRate);
                 const newestTime = inputEpoch + 1000 * newestOrdinal(now) / pcmRate;
-                for (const { view, synchronizedMs, paintedMs } of mixedLags) {
+                if (workerProfile) serialReadyLagMs.forEach((values, i) => {
+                    const { frames } = sources[i][2];
+                    const received = frames.timestampAt(frames.length - 1);
+                    if (Number.isFinite(received)) values.push(Math.max(0, newestTime - received));
+                });
+                for (const { view, synchronizedMs, paintedMs, sampleLagMs, lastSample } of mixedLags) {
                     const last = view.frames.sourceTimeBounds?.(view._workspaceTimeChannels())?.last;
                     if (Number.isFinite(last)) synchronizedMs.push(Math.max(0, newestTime - last));
                     const painted = view._drawState?.aligned?.last;
                     if (Number.isFinite(painted)) paintedMs.push(Math.max(0, newestTime - painted));
+                    if (Number.isFinite(lastSample)) sampleLagMs.push(Math.max(0, newestTime - lastSample));
                 }
                 fftDraws = fftView.completedSpectrumDraws - initialFftDraws;
             }
@@ -264,10 +323,14 @@ export async function runInBrowser(options) {
         if (!probeColumn) throw new Error('The end-of-input STFT probe did not arrive');
 
         const summary = values => {
-            const sorted = values.slice().sort((a, b) => a - b);
+            const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
             const quantile = q => sorted[Math.ceil(q * sorted.length) - 1] ?? null;
             return { samples: sorted.length, p50: quantile(.5), p95: quantile(.95) };
         };
+        const resourceEntries = workerProfile ? performance.getEntriesByType('resource')
+            .filter(entry => entry.name.startsWith(location.origin + '/api/v3/analysis') && active(entry.startTime) &&
+                entry.requestStart > 0 && entry.responseEnd > 0) : [];
+        const resourceByUrl = new Map(resourceEntries.map(entry => [entry.name, entry]));
         coverages.sort((a, b) => a - b);
         const steadyColumnCoverage = {
             samples: coverages.length, p05: coverages[Math.ceil(.05 * coverages.length) - 1] ?? null,
@@ -323,9 +386,22 @@ export async function runInBrowser(options) {
                 serverHandlingMs: summary(serverHandlingMs), replyTransitMs: summary(replyTransitMs), paintMs: summary(paintMs) },
             animationIntervalMs: summary(frameGaps), longTaskMs: summary(longTasks), fftDraws,
             workspaceSync: { captureReadsEnabled: app.python.workspaceCaptureReads === true, referencedFrames, staleReferences,
-                plots: mixedLags.map(({ synchronizedMs, paintedMs }) => ({
-                    synchronizedMs: summary(synchronizedMs), paintedMs: summary(paintedMs)
-                })) },
+                plots: mixedLags.map(({ synchronizedMs, paintedMs, sampleLagMs, renderMs, updates }) => ({
+                    synchronizedMs: summary(synchronizedMs), paintedMs: summary(paintedMs),
+                    ...(workerProfile && { sampleLagMs: summary(sampleLagMs), renderMs: summary(renderMs), effectiveUpdatesPerSecond: updates / seconds })
+                })),
+                ...(workerProfile && { exchanges: workspaceExchanges.length,
+                    inputPendingRequests: workspaceExchanges.reduce((total, item) => total + item.inputPending, 0),
+                    serialReadyLagMs: serialReadyLagMs.map(summary),
+                    packMs: summary(workspaceExchanges.map(item => item.submitted - item.started)),
+                    transportMs: summary(workspaceExchanges.map(item => item.replied - item.submitted)),
+                    networkMs: summary(workspaceExchanges.map(item => resourceByUrl.get(item.resource)?.duration)),
+                    responseToPageMs: summary(workspaceExchanges.map(item => item.replied - resourceByUrl.get(item.resource)?.responseEnd)),
+                    applyMs: summary(workspaceExchanges.map(item => item.finished - item.replied)) }) },
+            ...(workerProfile && { browser: { historyWorkerPeak: app.service.workerPool.peakWorkers,
+                analysisResources: { beforeRequestMs: summary(resourceEntries.map(entry => entry.requestStart - entry.startTime)),
+                    requestToHeadersMs: summary(resourceEntries.map(entry => entry.responseStart - entry.requestStart)),
+                    responseBodyMs: summary(resourceEntries.map(entry => entry.responseEnd - entry.responseStart)) } } }),
             analysisJobs: Object.fromEntries([...analysisJobs].map(([kind, entries]) => [kind,
                 Object.fromEntries(['encodeMs', 'totalMs', 'computeMs', 'inputBytes', 'outputBytes']
                     .map(field => [field, summary(entries.map(entry => entry[field]))]))])),
@@ -348,5 +424,10 @@ export async function runInBrowser(options) {
         app.python.request = request;
         app.python.onAnalysisTiming = analysisTiming;
         app.python.runAnalysis = runAnalysis;
+        app.python.fetchRequest = fetchRequest;
+        if (workerProfile) {
+            S.WorkspaceSyncClient.prototype.exchange = exchange;
+            for (const item of mixedLags) item.view.draw = item.draw;
+        }
     }
 }

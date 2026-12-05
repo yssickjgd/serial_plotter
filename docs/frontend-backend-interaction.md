@@ -181,6 +181,16 @@ Node.js 收到字节后按当前配置维护原始记录、数组帧或自定义
 
 对应代码见 [Node 分配和线程内核](../backend/node_analysis.cjs) · [任务种类与执行](../backend/node_analysis_worker.cjs) · [浏览器任务池](../historyWorkers.js) · [波形绘制](../plotter.js) · [分析图](../analysisPlot.js) · [后端小波分发](../backend/node_analysis_wavelet.cjs)
 
+### 7.3　按来源和控件分配线程的取舍
+
+操作系统负责调度已经能运行的线程，程序仍需决定任务在哪个队列等待、数据由谁持有、结果何时交付。每个来源和控件都可以有独立状态与任务队列。多个队列也可以共用一组按需启动的 Worker。长计算要分块，才能在块之间重新按任务时效安排执行顺序。[Node.js Worker 文档](https://nodejs.org/docs/latest-v24.x/api/worker_threads.html)
+
+来源内的分帧、解码、样点编号、缺口标记和本地时钟校正可以依序处理。绑定后端时由后端持有这些状态，浏览器接收结果。Web 试用版则由浏览器持有。跨来源的对齐由消费者实际依赖的来源决定。例如双串口波形不需要读入仅供独立音频谱图使用的 PCM，跨来源公式和 Lissajous 分析仍需根据各自依赖对齐。实时视图可以复用来源的缓冲，使用带样点序号的最新可用结果。完整历史、离线重算和导出按其各自的范围读取数据。
+
+每个控件可以独立订阅和保留视口状态。相同输入与参数的控件可以共享 FFT、STFT 等结果。Node.js 的通讯采用异步 I/O，浏览器也可把后端会话接收和二进制解码放到 Worker，再按来源或订阅分发。图形层可由一个或多个浏览器 Worker 用 OffscreenCanvas 绘制，同时由页面主线程处理 DOM、指针事件和配置。绘图 Worker 的职责可以涵盖多个 Canvas，重负载视图可根据测量单独分配。[WebSocket 标准](https://websockets.spec.whatwg.org/#the-websocket-interface) · [HTML Canvas 标准](https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-transfercontroltooffscreen)
+
+18 控件回放中，专用同步 Worker 排队 P95 为 0.01 ms，执行 P95 为 8.03 ms，完整 HTTP 响应到页面取得解码结果为 56.50 ms（P95）。优先验证按依赖缩小同步范围，以及移动浏览器解码、取点和绘制准备的收益，再根据各队列的负载判断是否需要增加独立线程。这些是架构取舍，实际对照结果和测试条件见[多来源波形延迟与 Worker 负载测试](multisource-waveform-worker-load.md)。
+
 ## 8　用 STFT 举例看一次请求的生命周期
 
 1. 页面根据通道、样点缓冲、有效窗长和绘图状态取最新完整窗，并发送 `spectrogram-open`。后端在合适的分析 Worker 建立缓存并返回 `subscriptionId`、FFT 长度和步长。相同输入及分析参数兼容的控件可以共享一个计算流。
@@ -250,6 +260,10 @@ sequenceDiagram
 ### 10.2　已验证的 STFT 重连情况
 
 使用两个固定的 48 kHz 合成音频通道和真实本机 HTTP／WebSocket 会话，已覆盖 80 轮掉线后恢复。第一个控件改变窗长触发 20 次重建，第二个控件改变窗函数触发 20 次，两路共享的本地缓冲换代触发 40 次。仅恢复同一会话并追加样点的 20 轮均沿用原有流。每轮恢复后核对了最新谱列及两路目标频点，后端同时保留的订阅峰值是 2 条。在掉线时关闭两张图，重连也能回收最后两条。
+
+### 10.3　多来源波形延迟
+
+用 18 控件、两路 1 kHz 串口、48 kHz 双声道音频及 5 秒呈现窗进行实采回放。全来源同步时，专用同步 Worker 的排队 P95 为 0.01 ms，执行 P95 为 8.03 ms，混合波形已绘样点滞后 P95 为 185.58 ms。只在对照测试中让音频退出全局同步输入，保留原来源采集和音频谱图，已绘滞后 P95 降至 148.88 ms。HTTP 响应收完到页面取得解码结果仍需约 56 ms（P95）。[分段计时、各 Worker 负载和回放命令](multisource-waveform-worker-load.md)
 
 后续同类问题按受影响的章节增补。遇到实测与设计有差异时，在此记录使用的采样率、控件绑定、任务配置和实际请求结果。这样可以将已经证实的路径与待复现的现场条件对应起来。
 
