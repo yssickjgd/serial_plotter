@@ -21,6 +21,50 @@ const PlotWaveGpuRenderer = typeof module !== 'undefined'
 const WavePlotViewport = typeof module !== 'undefined' ? require('./plotViewport') : globalThis.SerialPlotter;
 const plotSampleMarkerSize = 3;
 const timeSummarySpectrumIntervalMs = 100;
+const minWorkspaceWorkerTracePoints = 2048;
+const minSourceWorkerTracePoints = 8192;
+const waveformPointWorkers = new WeakMap();
+
+function waveformClock() {
+    return performance.timeOrigin + performance.now();
+}
+
+function waveformPointWorker(window) {
+    if (!window.Worker) return null;
+    if (waveformPointWorkers.has(window)) return waveformPointWorkers.get(window);
+    let worker;
+    try { worker = new window.Worker('waveformPointsWorker.js'); }
+    catch { waveformPointWorkers.set(window, null); return null; }
+    const jobs = new Map();
+    let nextId = 0;
+    const finish = ({ id, points, started, finished }) => {
+        const job = jobs.get(id);
+        if (!job) return;
+        jobs.delete(id);
+        if (job.profile) job.profile({ worker: 'waveform-points', operation: job.operation,
+            sent: job.sent, received: started, started, finished, delivered: waveformClock(),
+            pending: job.pending, failed: !points });
+        job.complete(points);
+    };
+    worker.onmessage = ({ data }) => finish(data);
+    worker.onerror = worker.onmessageerror = () => {
+        worker.terminate();
+        waveformPointWorkers.set(window, null);
+        for (const id of jobs.keys()) finish({ id });
+    };
+    const points = { post(series, pixels, firstIndex, timeSpan, operation, complete) {
+        const id = ++nextId, profile = globalThis.SerialPlotter.onBrowserWorkerTiming;
+        const traces = series.map(({ rawValues, times }) => ({
+            values: Float64Array.from(rawValues), times: times ? Float64Array.from(times) : null
+        }));
+        const transfer = traces.flatMap(({ values, times }) => times ? [values.buffer, times.buffer] : [values.buffer]);
+        jobs.set(id, { profile, sent: profile ? waveformClock() : undefined, pending: jobs.size, complete, operation });
+        try { worker.postMessage({ id, traces, pixels, firstIndex, timeSpan, profile: Boolean(profile) }, transfer); }
+        catch { worker.onerror(); }
+    } };
+    waveformPointWorkers.set(window, points);
+    return points;
+}
 
 function activeTimeProjection(plot) {
     const projection = plot.timeProjection;
@@ -104,6 +148,9 @@ class Plotter {
         this._spectrumDisplayCache = new WeakMap();
         this._frequencyPositions = null;
         this._timeSeriesCache = null;
+        this._waveformPending = null;
+        this._waveformReady = null;
+        this._waveformPrepareQueued = false;
         this._fftVersion = -1;
         this._fftInput = null;
         this._fftGrid = null;
@@ -117,6 +164,8 @@ class Plotter {
         this._viewDirty = true;
         this.completedDraws = 0;
         this.completedSpectrumDraws = 0;
+        this.waveformWorkerPaints = 0;
+        this.waveformWorkerFallbacks = 0;
         this.defaultColors = plotterLimits.defaultChannelColors;
 
         this.isPaused     = false;
@@ -269,6 +318,7 @@ class Plotter {
         this._fftCache.clear();
         this._fftStatistics = null;
         this._timeSeriesCache = null;
+        this._waveformReady = null;
     }
 
     setVisible(visible) {
@@ -307,6 +357,8 @@ class Plotter {
 
     invalidateData() {
         if (this._disposed || this._presentationDeferred) return;
+        if (this._waveformPending &&
+            this._waveformPending.generation !== this.frames.generation) this._markViewDirty();
         const view = this.vp.time;
         if (view.autoFollow) view.scrollOffset = this._liveTimeStart();
         else if (Number.isFinite(this._timeWindowStartOrder) &&
@@ -316,6 +368,7 @@ class Plotter {
         this._timeWindowStartOrder = this.frames.orderAt(Math.floor(view.scrollOffset));
         this._dirty = true;
         this._scrollbarDirty = true;
+        this._scheduleWaveformPrepare();
         this._scheduleRender();
     }
 
@@ -1293,30 +1346,14 @@ class Plotter {
             }
         }
         const maxStep = this._maxPhaseStep;
-        const frameOrdinal = this.displayMode === 'time' && this.frames.frameOrdinalAt?.(start);
-        const firstIndex = Number.isFinite(frameOrdinal) ? frameOrdinal : start;
+        const firstIndex = this.displayMode === 'time' ? this._traceFirstIndex(start) : start;
         const { bucketTraceExtrema } = globalThis.SerialPlotter;
         for (const item of series) {
             if (this.displayMode === 'time') {
                 if (item.points && item.pointWidth === width && item.pointPixels === pixels) continue;
-                if (item.times) {
-                    const { first, last } = aligned;
-                    const timeSpan = last - first;
-                    const span = Math.max(Number.EPSILON, timeSpan);
-                    item.points = bucketTraceExtrema(item.rawValues, pixels, { times: item.times, timeSpan });
-                    for (const point of item.points) {
-                        point.x = (item.times[point.index] - first) / span * width;
-                        point.synthetic = point.index === 0 && item.direct?.syntheticStart ||
-                            point.index === item.rawValues.length - 1 && item.direct?.syntheticEnd;
-                        if (item.direct?.recoveredIndices?.has(point.index)) point.recovered = true;
-                    }
-                } else {
-                    item.points = bucketTraceExtrema(item.rawValues, pixels, { firstIndex });
-                    const step = width / Math.max(1, end - start - 1);
-                    for (const point of item.points) point.x = point.index * step;
-                }
-                item.pointWidth = width;
-                item.pointPixels = pixels;
+                const timeSpan = aligned && aligned.last - aligned.first;
+                const points = bucketTraceExtrema(item.rawValues, pixels, { firstIndex, times: item.times, timeSpan });
+                this._setTimeTracePoints(item, points, end - start, width, pixels, aligned);
             } else {
                 item.points = globalThis.SerialPlotter.bucketAxisExtrema(
                     item.mags, positions, maxStep, this._traceDensity);
@@ -1324,6 +1361,103 @@ class Plotter {
                 item.peakX = item.dominantBin == null ? undefined : positions[item.dominantBin - start];
             }
         }
+    }
+
+    _traceFirstIndex(start) {
+        const ordinal = this.frames.frameOrdinalAt?.(start);
+        return Number.isFinite(ordinal) ? ordinal : start;
+    }
+
+    _setTimeTracePoints(item, points, count, width, pixels, aligned) {
+        if (item.times) {
+            const { first, last } = aligned;
+            const span = Math.max(Number.EPSILON, last - first);
+            for (const point of points) {
+                point.x = (item.times[point.index] - first) / span * width;
+                point.synthetic = point.index === 0 && item.direct?.syntheticStart ||
+                    point.index === item.rawValues.length - 1 && item.direct?.syntheticEnd;
+                if (item.direct?.recoveredIndices?.has(point.index)) point.recovered = true;
+            }
+        } else {
+            const step = width / Math.max(1, count - 1);
+            for (const point of points) point.x = point.index * step;
+        }
+        item.points = points;
+        item.pointWidth = width;
+        item.pointPixels = pixels;
+    }
+
+    _canPrepareWaveform() {
+        return this.window.Worker && waveformPointWorkers.get(this.window) !== null && !this._disposed &&
+            this.isVisible && this._inViewport && !this.isPaused && !this._presentationDeferred && !this._viewDirty &&
+            this.displayMode === 'time' && this.vp.time.autoFollow && !this._selection && !this.frames.responseMode;
+    }
+
+    _scheduleWaveformPrepare() {
+        if (!this.window.queueMicrotask || this._waveformPrepareQueued || this._waveformPending || this._waveformReady ||
+            !this._canPrepareWaveform() || this.frames.length < this._workerTraceThreshold()) return;
+        this._waveformPrepareQueued = true;
+        this.window.queueMicrotask(() => {
+            this._waveformPrepareQueued = false;
+            if (this._dirty && !this._waveformReady && !this._waveformPending) this._prepareLiveTimeFrame();
+        });
+    }
+
+    _workerTraceThreshold() {
+        return this.frames.rawTraceAt ? minWorkspaceWorkerTracePoints : minSourceWorkerTracePoints;
+    }
+
+    _rebaseWaveformFrame(request) {
+        const frames = this.frames;
+        if (!request || request.frames !== frames || request.generation !== frames.generation ||
+            request.viewGeneration !== this._fftGeneration || request.width !== this._plotWidth() ||
+            request.density !== this._traceDensity) return undefined;
+        if (request.sourceFirstOrder === frames.orderAt(0)) return request;
+        // Eviction can shift retained indices while a live snapshot is in flight.
+        const start = frames.indexAtOrAfterOrder(request.firstOrder);
+        if (frames.orderAt(start) === request.firstOrder)
+            return { ...request, start, end: start + request.end - request.start, total: this._total() };
+        return undefined;
+    }
+
+    _prepareLiveTimeFrame() {
+        if (!this._canPrepareWaveform()) return undefined;
+        const frames = this.frames;
+        const ready = this._waveformReady;
+        this._waveformReady = null;
+        if (ready) return this._rebaseWaveformFrame(ready);
+        const pending = this._waveformPending;
+        if (pending) {
+            if (pending.invalidated) return undefined;
+            // Use this paint opportunity even if the Worker reply is still queued.
+            pending.invalidated = true;
+            return this._rebaseWaveformFrame(pending);
+        }
+        const { start, end } = this._timeViewportRange();
+        const width = this._plotWidth(), density = this._traceDensity;
+        const pixels = Math.max(1, Math.floor(width * density));
+        const threshold = Math.max(this._workerTraceThreshold(), 2 * pixels);
+        if (end - start < threshold) return undefined;
+        const aligned = sampleTimeBounds(this, start, end);
+        const series = this._collectWindowSeries(start, end, null, aligned);
+        if (!series.some(item => item.rawValues.length >= threshold)) return undefined;
+        const worker = waveformPointWorker(this.window);
+        if (!worker) return undefined;
+        const request = { frames, version: frames.version, generation: frames.generation, viewGeneration: this._fftGeneration,
+            sourceFirstOrder: frames.orderAt(0), firstOrder: frames.orderAt(start),
+            start, end, width, density, pixels, aligned, series, total: this._total() };
+        this._waveformPending = request;
+        const timeSpan = aligned && aligned.last - aligned.first;
+        const operation = frames.rawTraceAt ? 'workspace-points' : 'source-points';
+        worker.post(series, pixels, this._traceFirstIndex(start), timeSpan, operation, points => {
+            if (this._waveformPending !== request) return;
+            this._waveformPending = null;
+            if (this._disposed || this.displayMode !== 'time' || request.invalidated) return;
+            if (points) this._waveformReady = { ...request, points };
+            this._dirty = true;
+            this._scheduleRender();
+        });
+        return null;
     }
 
     /* ── 交互事件 ── */
@@ -1696,15 +1830,24 @@ class Plotter {
                 this._computeFftForVisibleChannels();
                 if (this._fftPending) return; // Completion or failure invalidates the view.
             }
-            this.draw();
+            const prepared = !frequency && !this._viewDirty ? this._prepareLiveTimeFrame() : undefined;
+            if (prepared === null) {
+                this._scheduleRender();
+                return;
+            }
+            this.draw(prepared);
         }
         this._scheduleRender();
     }
 
     /** Count only completed Canvas redraws, including explicit redraws while paused. */
-    draw() {
+    draw(prepared) {
         if (this._disposed || this._presentationDeferred || !this.isVisible || !this._inViewport) return;
-        this._renderFrame();
+        if (!prepared) {
+            this._waveformReady = null;
+            if (this._waveformPending) this._waveformPending.invalidated = true;
+        }
+        this._renderFrame(false, prepared);
         this._updateYScrollbar();
         this.completedDraws++;
         if (this.displayMode !== 'time' && this._fftCache.size > 0 &&
@@ -1715,11 +1858,24 @@ class Plotter {
         this._lastDraw = performance.now();
         this._sourceFirstOrder = this.frames.orderAt(0);
         this._timeWindowStartOrder = this.frames.orderAt(Math.floor(this.vp.time.scrollOffset));
-        this._dirty = this.displayMode !== 'time' && this.frames.length > 0 &&
+        this._dirty = prepared ? this.frames.version !== prepared.version :
+            this.displayMode !== 'time' && this.frames.length > 0 &&
             !this.frames.rawMode && !this._isFftCurrent(this._fftWindow());
         this._viewDirty = false;
-        if (this._dirty) this._scheduleRender();
+        if (this._dirty) {
+            this._scheduleWaveformPrepare();
+            this._scheduleRender();
+        }
         else this._cancelRender();
+    }
+
+    _plotWidth() {
+        const W = this.width;
+        const { mode, decimalPlaces, significantDigits } = this.axisNumberFormats.y;
+        const digits = mode === 'decimal' ? decimalPlaces : significantDigits;
+        const axisMargin = Math.max(90, (digits + 8) * 6 + 8);
+        this.pX = Math.min(axisMargin, Math.max(90, W * .4));
+        return Math.max(1, W - this.pX);
     }
 
     _startCanvasFrame(stats) {
@@ -1730,11 +1886,7 @@ class Plotter {
             this._syncCanvasSize();
         const W = this.width, H = this.height;
         this.ctx.setTransform(this.canvas.width / W, 0, 0, this.canvas.height / H, 0, 0);
-        const { mode, decimalPlaces, significantDigits } = this.axisNumberFormats.y;
-        const digits = mode === 'decimal' ? decimalPlaces : significantDigits;
-        const axisMargin = Math.max(90, (digits + 8) * 6 + 8);
-        this.pX = Math.min(axisMargin, Math.max(90, W * .4));
-        const plotW = Math.max(1, W - this.pX), plotH = Math.max(1, H - this.pY);
+        const plotW = this._plotWidth(), plotH = Math.max(1, H - this.pY);
 
         // —— 背景与网格 ——
         const gpuAvailable = this.gpuRenderer?.available;
@@ -1776,7 +1928,7 @@ class Plotter {
     }
 
     /** Prepare statistics and layout before drawing background, axes, traces and hover. */
-    _renderFrame(exportOnly = false) {
+    _renderFrame(exportOnly = false, prepared) {
         if (this.onStatusUpdate) this.onStatusUpdate(this.frames.responseMode && this.displayMode !== 'time' ? this.channels
             .flatMap((channel, index) => {
                 const error = channel.visible ? this.frames.frequencyForChannel(index).error : '';
@@ -1785,7 +1937,7 @@ class Plotter {
         this._drawState = null;
         this._updateScrollbar();
 
-        const total = this._total();
+        const total = prepared?.total ?? this._total();
         if (total < 1) {
             const { W, H, plotW, plotH, gpuAvailable } = this._startCanvasFrame(null);
             if (gpuAvailable && !this.gpuRenderer.render([], W, H, plotW, plotH))
@@ -1808,11 +1960,11 @@ class Plotter {
         const time = this.displayMode === 'time';
         const frequency = time ? null : this._frequencyViewport(scrollTotal);
         // Read the bins just outside a fractional viewport for interpolation, then clip drawing.
-        const { start: startIdx, end: actualEnd } = time ? this._timeViewportRange()
+        const { start: startIdx, end: actualEnd } = time ? prepared ?? this._timeViewportRange()
             : { start: Math.floor(frequency.first), end: Math.ceil(frequency.last) + 1 };
         const visibleCnt = actualEnd - startIdx;
-        const aligned = time ? sampleTimeBounds(this, startIdx, actualEnd) : null;
-        const series = this._collectWindowSeries(startIdx, actualEnd, fftResults, aligned);
+        const aligned = prepared ? prepared.aligned : time ? sampleTimeBounds(this, startIdx, actualEnd) : null;
+        const series = prepared?.series ?? this._collectWindowSeries(startIdx, actualEnd, fftResults, aligned);
         if (series.length === 0) {
             const { W, H, plotW, plotH, gpuAvailable } = this._startCanvasFrame(null);
             if (gpuAvailable && !this.gpuRenderer.render([], W, H, plotW, plotH))
@@ -1825,6 +1977,18 @@ class Plotter {
         const { W, H, plotW, plotH, gpuAvailable } = this._startCanvasFrame(summaryText);
         const xScale = this.displayMode !== 'time' ? this.freqXScale : 'linear';
         const tracePixels = Math.max(1, Math.floor(plotW * this._traceDensity));
+        if (prepared?.points && prepared.pixels === tracePixels) {
+            this.waveformWorkerPaints++;
+            for (let i = 0; i < series.length; i++) {
+                const packed = prepared.points[i], points = new Array(packed.length / 3);
+                for (let j = 0; j < packed.length; j += 3) {
+                    const point = { index: packed[j], value: packed[j + 1] };
+                    if (packed[j + 2]) point.break = true;
+                    points[j / 3] = point;
+                }
+                this._setTimeTracePoints(series[i], points, visibleCnt, plotW, tracePixels, aligned);
+            }
+        } else if (prepared) this.waveformWorkerFallbacks++;
         this._prepareTracePoints(series, startIdx, actualEnd, plotW, xScale, tracePixels, aligned, frequency);
 
         let min, max;
@@ -1952,7 +2116,7 @@ class Plotter {
         if (peaks.length) this._drawSpectrumPeaks(peaks, plotW, plotH);
 
         // —— 十字光标 ——
-        this._drawNavigationMarkers(plotW, plotH, startIdx, visibleCnt);
+        this._drawNavigationMarkers(plotW, plotH, startIdx, visibleCnt, prepared?.aligned);
         if (this._selection) {
             this._drawSelection(plotW, plotH);
         } else if (this.mousePos) {
@@ -2085,7 +2249,7 @@ class Plotter {
         }
     }
 
-    _drawNavigationMarkers(plotW, plotH, startIdx, visibleCnt) {
+    _drawNavigationMarkers(plotW, plotH, startIdx, visibleCnt, viewport) {
         if (this.frames.responseMode) return;
         if (this.displayMode !== 'time' || visibleCnt < 2 || !this.frames.length) return;
         const first = Math.max(0, Math.ceil(startIdx));
@@ -2094,7 +2258,7 @@ class Plotter {
         const { timeOrder, matches, currentMatch } = this.navigationMarkers;
         const firstOrder = this.frames.orderAt(first);
         const lastOrder = this.frames.orderAt(last);
-        const aligned = sampleTimeBounds(this, first, last + 1);
+        const aligned = viewport === undefined ? sampleTimeBounds(this, first, last + 1) : viewport;
         const pixelAtOrder = order => {
             if (order == null || order < firstOrder || order > lastOrder) return null;
             const index = this.frames.indexAtOrAfterOrder(order);

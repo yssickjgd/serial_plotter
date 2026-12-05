@@ -3,10 +3,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function fftFixture({ capacity = 32, window = 6, overlap = 50, workerPool, synchronized = false } = {}) {
+function fftFixture({ capacity = 32, window = 6, overlap = 50, workerPool, synchronized = false,
+    Worker, queueMicrotask, clock = performance } = {}) {
     const ctx = new Proxy({}, { get: (_, key) => key === 'measureText'
         ? () => ({ width: 20 }) : () => {} });
-    const document = { defaultView: {} };
+    const document = { defaultView: { Worker, queueMicrotask } };
     const canvas = { ownerDocument: document, parentElement: {
         getBoundingClientRect: () => ({ width: 600, height: 320 })
     }, getContext: () => ctx };
@@ -14,7 +15,7 @@ function fftFixture({ capacity = 32, window = 6, overlap = 50, workerPool, synch
         'spectrum.js', 'plotViewport.js', 'plotter.js'];
     if (synchronized) files.push('reservedNames.js', 'channelRegistry.js', 'channelSymbols.js',
         'channelOperations.js', 'engineFrames.js');
-    const context = vm.createContext({ performance, requestAnimationFrame() {} });
+    const context = vm.createContext({ performance: clock, requestAnimationFrame() {} });
     for (const file of files)
         vm.runInContext(fs.readFileSync(require.resolve(`../${file}`), 'utf8'), context, { filename: file });
     const { FrameBuffer, Plotter, SynchronizedFrames, prepareFrequencySeries } = context.SerialPlotter;
@@ -36,6 +37,89 @@ function fftFixture({ capacity = 32, window = 6, overlap = 50, workerPool, synch
     };
     return { plotter, frames, append, FrameBuffer, prepareFrequencySeries };
 }
+
+test('dense live waveform paints worker extrema with their own time window and preserves gaps', () => {
+    const queued = [], microtasks = [];
+    class Worker {
+        constructor() { queued.push(this); }
+        postMessage(job) { this.job = job; }
+        terminate() {}
+    }
+    const { plotter, frames, append } = fftFixture({ capacity: 8192, window: 4096, Worker, clock: { now: () => 0 },
+        queueMicrotask: task => microtasks.push(task) });
+    plotter.setDisplayOptions({ displayMode: 'time' });
+    // Use nonuniform times and a source gap so a wrong axis or lost break is visible in the result.
+    frames.rawTraceAt = (_channel, start, end) => {
+        const values = frames.copyChannel(0, start, end);
+        values[100] = NaN;
+        const times = Float64Array.from(values, (_, i) => (start + i) * 2);
+        return { values, times, recoveredIndices: new Set([101]), syntheticStart: true };
+    };
+    frames.liveTimeBounds = () => ({ first: (frames.length - 4096) * 2, last: (frames.length - 1) * 2 });
+    append(4100);
+    plotter.draw();
+    const initial = plotter._drawState;
+    append(10);
+    assert.equal(microtasks.length, 1);
+    microtasks.shift()();
+    assert.equal(queued.length, 1, 'the worker starts before the animation callback');
+    assert.equal(plotter._drawState, initial, 'preparation does not change the visible frame');
+    const envelope = queued[0].job;
+    const context = vm.createContext({ importScripts() {}, performance, Float64Array, postMessage: reply =>
+        queued[0].onmessage({ data: reply }) });
+    context.self = context;
+    for (const file of ['plotMath.js', 'waveformPointsWorker.js'])
+        vm.runInContext(fs.readFileSync(require.resolve('../' + file), 'utf8'), context, { filename: file });
+    append(4);
+    context.onmessage({ data: envelope });
+    plotter.renderLoop();
+    const { aligned, traces, plotW } = plotter._drawState;
+    assert.equal(aligned.last, 8218, 'the points use the frame submitted to the worker');
+    assert.equal(plotter.waveformWorkerPaints, 1);
+    assert.equal(traces[0].points.at(-1).x, plotW);
+    assert.ok(traces[0].points.some(point => point.break && point.recovered));
+    assert.equal(traces[0].points[0].synthetic, true);
+    microtasks.shift()();
+    assert.notEqual(queued[0].job, envelope);
+    plotter.setChannelVisible(0, false);
+    context.onmessage({ data: queued[0].job });
+    plotter.renderLoop();
+    assert.equal(plotter._drawState, null, 'completed work does not restore a channel hidden in the meantime');
+});
+
+test('a late point Worker cannot delay a live waveform or redraw its synchronous fallback', () => {
+    let now = 0, worker, reads = 0, requests = 0;
+    class Worker {
+        constructor() { worker = this; }
+        postMessage(job) { this.job = job; requests++; }
+        terminate() {}
+    }
+    const { plotter, frames, append } = fftFixture({ capacity: 8192, window: 4096, Worker, clock: { now: () => now } });
+    frames.liveTimeBounds = () => ({ first: frames.length - 4096, last: frames.length - 1 });
+    frames.rawTraceAt = (_channel, start, end) => {
+        reads++;
+        const values = frames.copyChannel(0, start, end);
+        return { values, times: Float64Array.from(values, (_, i) => start + i) };
+    };
+    plotter.setDisplayOptions({ displayMode: 'time' });
+    append(4100);
+    plotter.draw();
+    append(10);
+    plotter.renderLoop();
+    const readsBeforeFallback = reads;
+    assert.equal(plotter._drawState.aligned.last, 4099);
+    assert.equal(requests, 1);
+    now = 1;
+    plotter.renderLoop();
+    assert.equal(plotter._drawState.aligned.last, 4109);
+    assert.equal(reads, readsBeforeFallback, 'fallback reuses the already selected samples');
+    assert.equal(plotter.waveformWorkerFallbacks, 1);
+    const draws = plotter.completedDraws;
+    worker.onmessage({ data: { id: worker.job.id, points: [Float64Array.of(0, -1, 0)] } });
+    plotter.renderLoop();
+    assert.equal(plotter.completedDraws, draws);
+    assert.equal(plotter._drawState.traces[0].points.at(-1).value, 4109);
+});
 
 test('FFT overlap advances by actual sample count and uses the newest eligible window in both modes', () => {
     const { plotter, append } = fftFixture({ window: 10 });
