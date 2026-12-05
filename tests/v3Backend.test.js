@@ -1,9 +1,121 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { Worker } = require('node:worker_threads');
 const { encodeV3Packet, decodeV3Packet, encodeAnalysisJob, decodeAnalysisJob, PythonBackendClient, PythonSource } = require('../v3Backend');
 const { HistoryWorkerPool } = require('../historyWorkers');
 const { DataParser } = require('../dataParser');
 const { Protocol } = require('../protocolEngine');
+
+function browserDecoders(t) {
+    const workers = new Map();
+    const wrapper = `
+        const { parentPort, workerData } = require('node:worker_threads');
+        globalThis.importScripts = () => require(workerData.backend);
+        globalThis.postMessage = (message, transfer) => parentPort.postMessage(message, transfer);
+        parentPort.on('message', data => globalThis.onmessage({ data }));
+        require(workerData.worker);
+    `;
+    return { workers, createDecoderWorker(name) {
+        const worker = new Worker(wrapper, { eval: true, workerData: {
+            backend: require.resolve('../v3Backend'), worker: require.resolve('../v3DecodeWorker')
+        } });
+        t.after(() => worker.terminate());
+        const jobs = [], facade = {
+            postMessage(message, transfer) {
+                worker.postMessage(message, transfer);
+                jobs.push(message.operation);
+                facade.afterDispatch?.();
+            },
+            terminate() { return worker.terminate(); }
+        };
+        const ready = new Promise((resolve, reject) => {
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        worker.on('message', data => facade.onmessage?.({ data }));
+        worker.on('error', error => facade.onerror?.(error));
+        workers.set(name, { ready, jobs, facade });
+        return facade;
+    } };
+}
+
+test('workspace analysis uses the browser decoder and discards the result of a replaced socket', async t => {
+    const { createDecoderWorker, workers } = browserDecoders(t);
+    let result = { values: Float64Array.of(NaN, 5), index: 2n ** 61n, bulk: new Uint8Array(64 * 1024) };
+    let buffer;
+    const client = new PythonBackendClient({ createDecoderWorker, fetchRequest: async () => ({
+        ok: true, headers: new Headers(), arrayBuffer: async () => buffer = encodeAnalysisJob(result)
+    }) });
+    Object.assign(client, { state: 'bound', session: 'session', socket: {}, base: 'http://127.0.0.1:7820' });
+    const task = { kind: 'workspace-sync', operation: 'collect' };
+    assert.deepEqual(await client.runAnalysis(task), result);
+    const worker = workers.get('backend-analysis-decode');
+    await worker.ready;
+    assert.deepEqual(await client.runAnalysis(task), result);
+    assert.deepEqual(worker.jobs, ['workspace-sync/collect']);
+    assert.equal(buffer.byteLength, 0);
+    result = { index: 4 };
+    assert.deepEqual(await client.runAnalysis(task), result);
+    assert.equal(worker.jobs.length, 1);
+    assert.notEqual(buffer.byteLength, 0);
+    result.bulk = new Uint8Array(64 * 1024);
+    worker.facade.afterDispatch = () => { client.socket = {}; };
+    await assert.rejects(client.runAnalysis(task), /会话已更换/);
+});
+
+test('browser capture decoder preserves cursor order, raw bytes and deinterleaved PCM', async t => {
+    const { createDecoderWorker, workers } = browserDecoders(t);
+    const client = new PythonBackendClient({ createDecoderWorker });
+    const socket = client.socket = {};
+    const received = [];
+    const source = new PythonSource(client, 'a');
+    Object.assign(source, { connected: true, stream: 'stream', protocolRevision: 7 });
+    const decodedSnapshots = [];
+    const receive = source.receive.bind(source);
+    source.receive = (...packet) => { decodedSnapshots.push(packet[3]); receive(...packet); };
+    source.onData((raw, { protocol }) => received.push([[...raw], protocol?.values?.[0]]));
+    source.onAudio(channels => received.push(channels.map(channel => [...channel])));
+    const active = new Map([['stream', [source]]]);
+    function batch(first, bulk = false) {
+        const meta = { stream: 'stream', timestamp: first + 100 };
+        const projection = new Uint8Array(encodeAnalysisJob({
+            values: BigInt64Array.of(2n ** 60n), ...(bulk && { data: new Uint8Array(64 * 1024) })
+        }));
+        const raw = new Uint8Array(8 + projection.length);
+        raw[0] = 255;
+        raw.set(projection, 8);
+        const packets = [
+            encodeV3Packet({ ...meta, event: 'bytes', cursor: first,
+                protocol: { revision: 7, bytes: 1, resultStart: 8 } }, raw, { align: true }),
+            encodeV3Packet({ ...meta, event: 'pcm', cursor: first + 1, channels: 2 },
+                new Uint8Array(Float32Array.of(1, 2, 3, 4).buffer), { align: true })
+        ];
+        const lengths = packets.map(packet => packet.byteLength);
+        const padded = lengths.map(length => Math.ceil(length / 8) * 8);
+        const payload = new Uint8Array(padded[0] + padded[1]);
+        payload.set(new Uint8Array(packets[0]));
+        payload.set(new Uint8Array(packets[1]), padded[0]);
+        return { header: { lengths, gaps: [] }, payload };
+    }
+    const first = batch(1, true);
+    await client.applyCaptureBatch(socket, first.header, first.payload, active, true);
+    const worker = workers.get('backend-capture-decode');
+    await worker.ready;
+    const second = batch(3, true);
+    await client.applyCaptureBatch(socket, second.header, second.payload, active, true);
+    assert.deepEqual(worker.jobs, ['capture-batch']);
+    assert.equal(second.payload.byteLength, 0);
+    assert.deepEqual(received, [[[255], 2n ** 60n], [[1, 3], [2, 4]], [[255], 2n ** 60n], [[1, 3], [2, 4]]]);
+    assert.deepEqual(decodedSnapshots[2].projection?.values, BigInt64Array.of(2n ** 60n));
+    const small = batch(5);
+    await client.applyCaptureBatch(socket, small.header, small.payload, active, true);
+    assert.equal(worker.jobs.length, 1);
+    assert.notEqual(small.payload.byteLength, 0);
+    const stale = batch(7, true);
+    worker.facade.afterDispatch = () => { client.socket = {}; };
+    await assert.rejects(client.applyCaptureBatch(socket, stale.header, stale.payload, active, true), /已掉线/);
+    assert.equal(source.lastCursor, 6);
+});
 
 test('V3 analysis preserves typed snapshots, non-finite samples and exact integers', () => {
     const task = { bytes: Uint8Array.of(255, 0).subarray(0, 1), values: Float64Array.of(-0, 3, NaN),

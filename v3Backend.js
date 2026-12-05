@@ -37,6 +37,28 @@
         return { header, payload: bytes.subarray(4 + size) };
     }
 
+    function* capturePackets(payload, lengths) {
+        let offset = 0;
+        for (const length of lengths) {
+            if (!Number.isSafeInteger(length) || length < 6 || offset + length > payload.length)
+                throw new Error('后端采集记录长度无效');
+            yield decodeV3Packet(payload.subarray(offset, offset + length));
+            offset += Math.ceil(length / 8) * 8;
+        }
+        if (offset !== payload.length) throw new Error('后端采集记录长度不一致');
+    }
+
+    function decodePcmChannels(payload, countChannels) {
+        const pcm = payload.byteOffset % 4 ? payload.slice() : payload;
+        const values = new Float32Array(pcm.buffer, pcm.byteOffset, pcm.byteLength / 4);
+        const count = values.length / countChannels;
+        if (!Number.isInteger(count) || !count) return null;
+        const channels = Array.from({ length: countChannels }, () => new Float32Array(count));
+        for (let i = 0; i < count; i++) for (let ch = 0; ch < channels.length; ch++)
+            channels[ch][i] = values[i * channels.length + ch];
+        return channels;
+    }
+
     const analysisTypes = Object.fromEntries([
         ['u1', Uint8Array], ['i1', Int8Array], ['u2', Uint16Array], ['i2', Int16Array],
         ['u4', Uint32Array], ['i4', Int32Array], ['u8', BigUint64Array], ['i8', BigInt64Array],
@@ -85,10 +107,10 @@
         return packet.buffer;
     }
 
-    function decodeAnalysisJob(buffer) {
-        if (buffer.byteLength < 8 || buffer.byteLength > analysisBodyLimit) throw new RangeError('任务数据大小无效');
-        const size = new DataView(buffer).getUint32(0, true), start = size + 4;
-        if (size < 2 || size > analysisMetadataLimit || start > buffer.byteLength || start % 8)
+    function decodeAnalysisJob(buffer, byteOffset = 0, byteLength = buffer.byteLength) {
+        if (byteLength < 8 || byteLength > analysisBodyLimit) throw new RangeError('任务数据大小无效');
+        const size = new DataView(buffer, byteOffset, byteLength).getUint32(0, true), start = size + 4;
+        if (size < 2 || size > analysisMetadataLimit || start > byteLength || (byteOffset + start) % 8)
             throw new RangeError('任务元数据大小无效');
         function visit(item) {
             if (Array.isArray(item)) return item.map(visit);
@@ -101,9 +123,9 @@
                     const constructor = Object.hasOwn(analysisTypes, type) && analysisTypes[type];
                     const stride = constructor?.BYTES_PER_ELEMENT;
                     if (!stride || !Number.isSafeInteger(offset) || offset < 0 || offset % stride ||
-                        !Number.isSafeInteger(length) || length < 0 || offset + length * stride > buffer.byteLength - start)
+                        !Number.isSafeInteger(length) || length < 0 || offset + length * stride > byteLength - start)
                         throw new RangeError('任务数组位置或类型无效');
-                    return new constructor(buffer, start + offset, length);
+                    return new constructor(buffer, byteOffset + start + offset, length);
                 }
                 case 'object': return Object.fromEntries(item.value.map(([key, data]) => [key, visit(data)]));
                 case 'integer': return BigInt(item.value);
@@ -114,7 +136,18 @@
                 default: throw new TypeError('任务值类型无效');
             }
         }
-        return visit(JSON.parse((textDecoder ??= new TextDecoder()).decode(new Uint8Array(buffer, 4, size))));
+        return visit(JSON.parse((textDecoder ??= new TextDecoder()).decode(new Uint8Array(buffer, byteOffset + 4, size))));
+    }
+
+    function projectionBody(header, payload) {
+        const bytes = payload.subarray(header.rawFollow?.resultStart ?? header.protocol.resultStart, header.rawLineCuts?.start);
+        return bytes.byteOffset % 8 ? bytes.slice() : bytes;
+    }
+
+    function compatibleProjection(header, source) {
+        const meta = header.protocol, follow = header.rawFollow;
+        return { hasProtocol: meta && !source.restoreProtocolFormat && meta.revision === source.protocolRevision,
+            hasFollow: follow && !source.restoreRawFollow && follow.revision === source.rawFollowRevision };
     }
 
     function compactAnalysisTask(task) {
@@ -150,14 +183,82 @@
         return true;
     }
 
+    const scriptUrl = root.document?.currentScript?.src;
+    const defaultDecoderWorker = scriptUrl && typeof root.Worker === 'function'
+        ? name => new root.Worker(new URL('v3DecodeWorker.js', scriptUrl), { name }) : null;
+    const timestamp = () => performance.timeOrigin + performance.now();
+    const captureDecodeBytes = 64 * 1024, captureDecodeRecords = 64;
+    const analysisDecodeBytes = 256 * 1024, analysisDecodeMetadata = 16 * 1024;
+
+    class BackendDecoder {
+        constructor(name, createWorker) {
+            this.name = name;
+            this.createWorker = createWorker;
+            this.pending = new Map();
+            this.nextId = 0;
+        }
+
+        start() {
+            if (!this.createWorker || this.worker) return;
+            try {
+                const worker = this.worker = this.createWorker(this.name);
+                worker.onmessage = ({ data }) => {
+                    if (this.worker !== worker) return;
+                    if (data.ready) { this.ready = true; return; }
+                    const job = this.pending.get(data.id);
+                    if (!job) return;
+                    this.pending.delete(data.id);
+                    if (job.timing && data.timing) root.SerialPlotter.onBrowserWorkerTiming?.({
+                        worker: this.name, ...job.timing, ...data.timing, delivered: timestamp(), failed: Boolean(data.error)
+                    });
+                    if (data.error) job.reject(Object.assign(new Error(data.error.message), data.error));
+                    else job.resolve(data.result);
+                };
+                worker.onerror = worker.onmessageerror = () => {
+                    if (this.worker === worker) this.stop();
+                };
+            } catch {
+                this.stop();
+            }
+        }
+
+        stop() {
+            this.ready = false;
+            this.createWorker = null;
+            this.worker?.terminate();
+            this.worker = null;
+            for (const job of this.pending.values()) job.reject(new Error('后端数据解码线程已停止'));
+            this.pending.clear();
+        }
+
+        post(kind, operation, buffer, options) {
+            this.start();
+            if (!this.ready) return null;
+            const id = ++this.nextId;
+            const timing = root.SerialPlotter?.onBrowserWorkerTiming
+                ? { operation, sent: timestamp(), pending: this.pending.size } : null;
+            const result = new Promise((resolve, reject) => this.pending.set(id, { resolve, reject, timing }));
+            try {
+                this.worker.postMessage({ id, kind, operation, buffer, options, profile: Boolean(timing) }, [buffer]);
+            } catch {
+                this.pending.delete(id);
+                return null;
+            }
+            return result;
+        }
+    }
+
     class PythonBackendClient {
-        constructor({ WebSocketClass = root.WebSocket, fetchRequest = root.fetch?.bind(root), onState = () => {} } = {}) {
+        constructor({ WebSocketClass = root.WebSocket, fetchRequest = root.fetch?.bind(root), onState = () => {},
+            createDecoderWorker = defaultDecoderWorker } = {}) {
             Object.assign(this, { WebSocketClass, fetchRequest, onState, state: 'browser', session: null, socket: null });
             this.pending = new Map();
             this.sources = new Map();
             this.unsupportedProtocols = new WeakSet();
             this.stftClosures = null;
             this.nextId = 0;
+            this.analysisDecoder = new BackendDecoder('backend-analysis-decode', createDecoderWorker);
+            this.captureDecoder = new BackendDecoder('backend-capture-decode', createDecoderWorker);
         }
 
         setState(state) {
@@ -177,6 +278,8 @@
             const address = new URL('/api/v3/session', base);
             if (!['127.0.0.1', '[::1]', 'localhost'].includes(address.hostname))
                 throw new Error('本地后端地址必须指向本机');
+            this.analysisDecoder.start();
+            this.captureDecoder.start();
             const ws = this.socket = new this.WebSocketClass(address.href.replace(/^http/, 'ws'));
             ws.binaryType = 'arraybuffer';
             await new Promise((resolve, reject) => {
@@ -265,6 +368,20 @@
 
         async applyCaptureBatch(socket, header, payload, active, mayYield) {
             if (socket !== this.socket) throw new Error('交付采集数据时后端已掉线');
+            // Legacy replay may receive pushed live messages immediately after this batch.
+            let decode;
+            if (mayYield && header.lengths.length && (this.replaying || payload.byteLength >= captureDecodeBytes ||
+                header.lengths.length >= captureDecodeRecords)) {
+                const sources = new Map([...active].map(([stream, [source]]) => [stream, {
+                    protocolRevision: source.protocolRevision, restoreProtocolFormat: source.restoreProtocolFormat,
+                    rawFollowRevision: source.rawFollowRevision, restoreRawFollow: source.restoreRawFollow
+                }]));
+                decode = this.captureDecoder.post('capture', 'capture-batch', payload.buffer, {
+                    byteOffset: payload.byteOffset, byteLength: payload.byteLength, lengths: header.lengths, sources
+                });
+            }
+            const packets = decode ? await decode : capturePackets(payload, header.lengths);
+            if (socket !== this.socket) throw new Error('交付采集数据时后端已掉线');
             for (const [stream, cursor] of Object.entries(header.cleared ?? {})) {
                 const source = active.get(stream)?.[0];
                 if (source?.stream === stream) source.lastCursor = Math.max(cursor, source.lastCursor ?? 0);
@@ -273,20 +390,15 @@
                 const source = active.get(stream)?.[0], cursor = header.floors[stream] - 1;
                 if (source?.stream === stream && cursor > (source.lastCursor ?? 0)) source.replayGap(cursor);
             }
-            let offset = 0, started = performance.now();
-            for (const length of header.lengths) {
-                if (!Number.isSafeInteger(length) || length < 6 || offset + length > payload.length)
-                    throw new Error('后端采集记录长度无效');
-                const packet = decodeV3Packet(payload.subarray(offset, offset + length));
-                active.get(packet.header.stream)?.[0].receive(packet.header, packet.payload, true);
-                offset += Math.ceil(length / 8) * 8;
+            let started = performance.now();
+            for (const packet of packets) {
+                active.get(packet.header.stream)?.[0].receive(packet.header, packet.payload, true, decode ? packet : undefined);
                 if (mayYield && performance.now() - started >= 6) {
                     await new Promise(resolve => root.setTimeout(resolve, 0));
                     if (socket !== this.socket) throw new Error('交付采集数据时后端已掉线');
                     started = performance.now();
                 }
             }
-            if (offset !== payload.length) throw new Error('后端采集记录长度不一致');
         }
 
         startCaptureFeed() {
@@ -497,12 +609,19 @@
                     { code: detail.code });
             }
             const buffer = await response.arrayBuffer();
+            const outputBytes = buffer.byteLength;
+            const current = () => session === this.session && (socket === this.socket || task.kind === 'spectrogram-open');
             // An STFT open reply from the same session still identifies a subscription to close after a reconnect.
-            if (session !== this.session || socket !== this.socket && task.kind !== 'spectrogram-open')
-                throw new Error('本地后端会话已更换');
-            const result = decodeAnalysisJob(buffer);
+            if (!current()) throw new Error('本地后端会话已更换');
+            // Small responses are cheaper to decode here than to schedule another page callback.
+            const metadata = outputBytes >= 4 ? new DataView(buffer).getUint32(0, true) : 0;
+            const decode = (metadata >= analysisDecodeMetadata || outputBytes >= analysisDecodeBytes ||
+                outputBytes >= captureDecodeBytes && task.kind === 'workspace-sync' && task.operation === 'collect') &&
+                this.analysisDecoder.post('analysis', task.operation ? task.kind + '/' + task.operation : task.kind, buffer);
+            const result = decode ? await decode : decodeAnalysisJob(buffer);
+            if (!current()) throw new Error('本地后端会话已更换');
             this.onAnalysisTiming?.({ kind: task.kind, started, encodeMs: encoded - started,
-                totalMs: performance.now() - started, inputBytes: body.byteLength, outputBytes: buffer.byteLength,
+                totalMs: performance.now() - started, inputBytes: body.byteLength, outputBytes,
                 computeMs: Number(response.headers.get('Server-Timing')?.split('=')[1]) });
             if (task.kind === 'text-prepare') result.layouts = new Map(result.layouts);
             if (task.kind === 'trajectory') return result.map(({ pair, limits, stride, points, samples }) => {
@@ -611,7 +730,7 @@
                 if (this.visible !== visible) await this.client.request({ cmd: 'visibility', source: this.id, visible: this.visible });
                 this.statusCallback?.(true);
                 this.opening = false;
-                for (const [meta, data] of this.early) this.receive(meta, data);
+                for (const packet of this.early) this.receive(...packet);
             } catch (error) {
                 if (this.client.state === 'bound') await this.client.request({ cmd: 'close', source: this.id }).catch(() => {});
                 this.statusCallback?.(false, error);
@@ -623,9 +742,9 @@
             }
         }
 
-        receive(header, payload, replay = false) {
+        receive(header, payload, replay = false, decoded) {
             if (this.opening) {
-                if (this.early.length < 64) this.early.push([header, payload]);
+                if (this.early.length < 64) this.early.push([header, payload, replay, decoded]);
                 return;
             }
             if (header.stream !== this.stream) return;
@@ -661,7 +780,7 @@
                 if (rawLineCuts) payload = payload.subarray(0, rawLineCuts.start);
                 const rawSize = array?.bytes ?? header.protocol?.bytes ?? header.rawFollow?.bytes;
                 const raw = rawSize == null ? payload : payload.subarray(0, rawSize);
-                const { protocol, follow } = this.decodeProjection(header, payload);
+                const { protocol, follow } = this.decodeProjection(header, payload, decoded);
                 if (header.rawFollow) payload = payload.subarray(0, header.rawFollow.resultStart);
                 let numeric;
                 if (array && !this.restoreFormat && array.revision === this.arrayRevision) {
@@ -686,29 +805,26 @@
                 const compatible = !this.restoreRawFormat && header.revision === this.rawRevision;
                 if (strict || compatible) this.rawIdleCallback?.(header.sequence, stamp, compatible);
             } else if (header.event === 'protocol-idle') {
-                const { protocol, follow } = this.decodeProjection(header, payload);
+                const { protocol, follow } = this.decodeProjection(header, payload, decoded);
                 if (protocol || strict && header.protocol) this.protocolIdleCallback?.(protocol?.error ? null : protocol, stamp);
                 if (follow || strict && header.rawFollow) this.rawFollowIdleCallback?.(follow, stamp);
             } else if (header.event === 'pcm') {
-                const pcm = payload.byteOffset % 4 ? payload.slice() : payload;
-                const values = new Float32Array(pcm.buffer, pcm.byteOffset, pcm.byteLength / 4);
-                const count = values.length / header.channels;
-                if (!Number.isInteger(count) || !count) return;
-                const channels = Array.from({ length: header.channels }, () => new Float32Array(count));
-                for (let i = 0; i < count; i++) for (let ch = 0; ch < channels.length; ch++)
-                    channels[ch][i] = values[i * channels.length + ch];
-                this.audioCallback?.(channels, header.timestamp, header.rate, header);
+                const channels = decoded ? decoded.channels : decodePcmChannels(payload, header.channels);
+                if (channels) this.audioCallback?.(channels, header.timestamp, header.rate, header);
             }
         }
 
-        decodeProjection(header, payload) {
-            const meta = header.protocol, follow = header.rawFollow;
-            const hasProtocol = meta && !this.restoreProtocolFormat && meta.revision === this.protocolRevision;
-            const hasFollow = follow && !this.restoreRawFollow && follow.revision === this.rawFollowRevision;
+        decodeProjection(header, payload, decoded) {
+            const meta = header.protocol;
+            const { hasProtocol, hasFollow } = compatibleProjection(header, this);
             if (!hasProtocol && !hasFollow) return {};
             if (meta?.error) return { protocol: { error: meta.error } };
-            const body = payload.subarray(follow?.resultStart ?? meta.resultStart);
-            const result = decodeAnalysisJob(body.slice().buffer);
+            if (decoded?.projectionError) throw Object.assign(new Error(decoded.projectionError.message), decoded.projectionError);
+            let result = decoded?.projection;
+            if (result === undefined) {
+                const body = projectionBody(header, payload);
+                result = decodeAnalysisJob(body.buffer, body.byteOffset, body.byteLength);
+            }
             return { protocol: hasProtocol ? { ...(meta.combined ? result.protocol : result),
                 sequence: header.sequence, revision: meta.revision } : undefined, follow: hasFollow ? result.raw : undefined };
         }
@@ -855,7 +971,8 @@
     }
 
     const exports = { PythonBackendClient, PythonSource, PythonWaveletBackend, decodeV3Packet, encodeV3Packet,
-        decodeAnalysisJob, encodeAnalysisJob, pythonWorkspaceAddress };
+        decodeAnalysisJob, encodeAnalysisJob, pythonWorkspaceAddress, capturePackets, decodePcmChannels,
+        compatibleProjection, projectionBody };
     Object.assign(root.SerialPlotter ??= {}, exports);
     if (typeof module !== 'undefined') module.exports = exports;
 })(globalThis);
