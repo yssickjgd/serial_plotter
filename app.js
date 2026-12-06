@@ -1507,21 +1507,26 @@ async function startSerialPlotterApplication() {
         } });
     workspaceChannelView = new S.EngineChannelView({ document, root: el('workspace-channel-panel'), controller: widgets,
         capture: workspaceChannels, onChange: saveSoon });
+    function projectsNavigationTime(id) {
+        const source = id === 'primary' ? primarySource : connectionSources.get(id);
+        const applied = workspaceChannels.appliedTimebases[id]?.mode;
+        const configured = workspaceChannels.mappings.some(entry => entry.sourceId === id) && workspaceChannels.timebases[id]?.mode;
+        return Boolean(applied && applied !== 'receive' || configured && configured !== 'receive' ||
+            workspaceChannels.cursors.get(id)?.timebaseChanged || source && workspaceChannels.hasRetainedClockChanges(source));
+    }
     function resolveAlignedIndex({ target, origin, timestamp, byteOffset, originIndex }) {
         const sourceId = widget => widget?.settings.connectionSource ?? 'primary';
         const from = sourceId(origin), to = sourceId(target), shared = workspaceChannels.numericSource.frames;
-        const active = workspaceChannels.appliedTimebases;
-        const projected = id => Boolean(active[id]?.mode && active[id].mode !== 'receive' ||
-            workspaceChannels.cursors.get(id)?.timebaseChanged);
         const merged = from === 'workspace' || to === 'workspace';
-        if (!projected(from) && !projected(to) && !merged) return undefined;
+        const projectFrom = projectsNavigationTime(from), projectTo = projectsNavigationTime(to);
+        if (!projectFrom && !projectTo && !merged) return undefined;
         const originalFrames = origin?.source.frames;
         const sourceOffset = Number.isFinite(byteOffset) ? byteOffset : originalFrames?.rawByteOffsetAt?.(originIndex);
-        const time = from === 'workspace' ? timestamp : projected(from) ? shared.locateOrigin(from, sourceOffset, true)?.origin.alignedTime
+        const time = from === 'workspace' ? timestamp : projectFrom ? shared.locateOrigin(from, sourceOffset, true)?.origin.alignedTime
             : workspaceChannels.plotTime(timestamp) + (connectionSources.get(from)?.settings.timeOffsetMs ?? 0);
         const targetFrames = target?.source.frames;
         if (!targetFrames?.length || !Number.isFinite(time)) return -1;
-        if (projected(to)) {
+        if (projectTo) {
             const match = shared.locateOrigin(to, time);
             if (!match) return -1;
             const offset = match.origin.byteOffset;
@@ -1547,9 +1552,7 @@ async function startSerialPlotterApplication() {
         const mapped = new Set(workspaceChannels.mappings.map(entry => entry.sourceId));
         for (const { settings } of widgets.widgets.values()) {
             const id = settings.connectionSource ?? 'primary';
-            const timing = workspaceChannels.appliedTimebases[id];
-            if (mapped.has(id) && (timing?.mode && timing.mode !== 'receive' || workspaceChannels.cursors.get(id)?.timebaseChanged))
-                required.add(id);
+            if (mapped.has(id) && projectsNavigationTime(id)) required.add(id);
         }
         const missing = [...required].filter(id => !workspaceScope?.has(id));
         if (!missing.length) return null;

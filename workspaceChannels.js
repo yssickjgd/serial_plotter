@@ -762,8 +762,8 @@
                     needsClock ||= frames.isSignal(settings.channel);
                 }
             }
-            // A formula with no raw operands can still use the synchronization grid's time.
-            if (!required.size && needsClock && this.mappings.length) include(0);
+            // Any mapped source can drive a grid with no direct sample dependency.
+            if (!required.size && needsClock) for (const { sourceId } of this.mappings) required.add(sourceId);
             return required;
         }
 
@@ -850,14 +850,25 @@
                 resolveFrame: this.resolveFrame, memoryLimit: this.memoryLimit, sourceBacked: this.sourceBacked
             });
             replay.pauses = this.pauses;
-            if (preserveClockCuts) for (const [id, state] of this.clockCuts)
-                replay.clockCuts.set(id, { ...state, changes: state.changes.slice() });
-            for (const [id, state] of this.clockAnchors) {
-                if (JSON.stringify(this.timebases[id]) === state.policy)
-                    replay.clockAnchors.set(id, { policy: state.policy, anchors: S.cloneSourceTimebaseAnchors(state.anchors) });
+            if (preserveClockCuts) {
+                for (const [id, state] of this.clockCuts)
+                    replay.clockCuts.set(id, { ...state, changes: state.changes.slice() });
+                this.backendSync?.inheritReplayClocks?.(this, replay);
+            }
+            this.copyClockAnchorsTo(replay, preserveClockCuts);
+            return replay;
+        }
+
+        copyClockAnchorsTo(replay, preserveClockCuts) {
+            for (const [id, segments] of this.clockAnchors) {
+                const current = segments.get(this.cursors.get(id)?.clockFrom ?? -1);
+                const retained = preserveClockCuts ? segments : current?.policy === JSON.stringify(this.timebases[id])
+                    ? [[-1, current]] : [];
+                const copy = new Map(Array.from(retained, ([from, { policy, anchors }]) =>
+                    [from, { policy, anchors: S.cloneSourceTimebaseAnchors(anchors) }]));
+                if (copy.size) replay.clockAnchors.set(id, copy);
             }
             if (replay.clockAnchors.has(this.sharedAnchor.sourceId)) replay.sharedAnchor = { ...this.sharedAnchor };
-            return replay;
         }
 
         finishAlignmentReplay(replay) {
@@ -954,6 +965,12 @@
             return added;
         }
 
+        hasRetainedClockChanges({ settings, capture }) {
+            const source = alignmentInput(capture), clocks = this.clockCuts.get(settings.id);
+            return Boolean(source?.frames.length && clocks && clocks.epoch === capture.epoch &&
+                clocks.generation === source.generation);
+        }
+
         changeTimebaseForFuture({ settings, capture }, previousTiming, previousOffset) {
             const id = settings.id, timing = this.timebases[id];
             this.appliedTimebases[id] = timing;
@@ -970,15 +987,16 @@
             const change = { from, timing: engine.audioInput ? S.normalizeSourceTimebase() : timing, offset: settings.timeOffsetMs ?? 0 };
             let clocks = this.clockCuts.get(id);
             if (!clocks || clocks.epoch !== capture.epoch || clocks.generation !== source.generation) {
-                clocks = { epoch: capture.epoch, generation: source.generation, timing: initialTiming, offset: previousOffset, changes: [] };
+                clocks = { epoch: capture.epoch, generation: source.generation, from: existing?.clockFrom ?? -1,
+                    timing: initialTiming, offset: previousOffset, changes: [] };
                 this.clockCuts.set(id, clocks);
             }
             if (clocks.changes.at(-1)?.from === from) clocks.changes.pop();
             clocks.changes.push(change);
             const first = frames.frameOrdinalAt(0);
             while (clocks.changes[0]?.from <= first) {
-                const { timing, offset } = clocks.changes.shift();
-                Object.assign(clocks, { timing, offset });
+                const oldest = clocks.changes.shift();
+                Object.assign(clocks, oldest);
             }
             if (this.backendSync?.available) {
                 this.backendSync.changeTimebase(this, { id, from, timing, previousTiming, previousOffset,
@@ -992,28 +1010,36 @@
             cursor.timebaseChanged = true;
         }
 
-        setCursorClock(id, cursor, timing, offset) {
+        setCursorClock(id, cursor, timing, offset, from) {
             const policy = JSON.stringify(timing);
-            let state = this.clockAnchors.get(id);
+            const segments = this.clockAnchors.get(id) ?? new Map();
+            this.clockAnchors.set(id, segments);
+            let state = segments.get(from);
             if (!state || state.policy !== policy) {
-                state = { policy, anchors: new Map() };
-                this.clockAnchors.set(id, state);
+                const previous = segments.get(cursor.clockFrom);
+                state = { policy, anchors: previous?.policy === policy ? previous.anchors : new Map() };
+                segments.set(from, state);
             }
             cursor.clock = new S.SourceTimebase(timing, { offsetMs: offset, sharedAnchor: this.sharedAnchor,
                 anchors: state.anchors, estimateLoss: true });
             if (Number.isFinite(cursor.lastTime)) cursor.clock.lastTime = cursor.lastTime - offset;
-            Object.assign(cursor, { timing, batchStamp: null, prunedOrder: null });
+            Object.assign(cursor, { timing, clockFrom: from, batchStamp: null, prunedOrder: null });
         }
 
         createCursor(id, source, epoch, timing = S.normalizeSourceTimebase(this.timebases[id]), offset = 0) {
             const cursor = { source, generation: source.generation, epoch, readFrame: null, pending: [], timebaseChanges: [] };
             const clocks = this.clockCuts.get(id);
+            let from = -1;
             if (clocks && clocks.epoch === epoch && clocks.generation === source.generation) {
-                ({ timing, offset } = clocks);
-                cursor.timebaseChanges = clocks.changes.slice();
+                const first = source.frames.frameOrdinalAt(0);
+                const previous = clocks.changes.findLastIndex(change => change.from <= first);
+                const initial = clocks.changes[previous] ?? clocks;
+                ({ timing, offset } = initial);
+                from = initial.from ?? -1;
+                cursor.timebaseChanges = clocks.changes.slice(previous + 1);
                 cursor.timebaseChanged = true;
             }
-            this.setCursorClock(id, cursor, timing, offset);
+            this.setCursorClock(id, cursor, timing, offset, from);
             return cursor;
         }
 
@@ -1079,10 +1105,15 @@
                         const stream = capture.history?.streamStartAt?.(frames.rawByteOffsetAt(0)) ?? 0;
                         const prefix = cursor.epoch + ':' + cursor.generation + ':';
                         cursor.clock.pruneBefore(prefix + stream, firstOrder);
-                        const { anchors } = this.clockAnchors.get(settings.id);
+                        const segments = this.clockAnchors.get(settings.id);
+                        const { anchors } = segments.get(cursor.clockFrom);
                         for (const key of anchors.keys()) {
                             if (!key.startsWith(prefix) || Number(key.slice(prefix.length)) < stream) anchors.delete(key);
                         }
+                        const firstOrdinal = frames.frameOrdinalAt(0);
+                        let keepFrom = -1;
+                        for (const from of segments.keys()) if (from <= firstOrdinal) keepFrom = Math.max(keepFrom, from);
+                        for (const from of segments.keys()) if (from < keepFrom) segments.delete(from);
                     }
                 }
                 const first = frames.frameOrdinalAt(0);
@@ -1117,7 +1148,7 @@
                     let nextTimebase;
                     while (cursor.timebaseChanges[0]?.from <= frameIndex) nextTimebase = cursor.timebaseChanges.shift();
                     if (nextTimebase) {
-                        this.setCursorClock(lane.id, cursor, nextTimebase.timing, nextTimebase.offset);
+                        this.setCursorClock(lane.id, cursor, nextTimebase.timing, nextTimebase.offset, nextTimebase.from);
                         lane.markerIndex = this.markerIndex(nextTimebase.timing, lane.engine);
                     }
                     let projected, marker;

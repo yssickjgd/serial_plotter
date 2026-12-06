@@ -9,10 +9,11 @@
     // Leave room for settings and wire metadata under the 96 MiB analysis request limit.
     const sourceUploadBytes = 32 * 1048576;
     const packedRecordBytes = record => Math.ceil(record.byteLength / 8) * 8 + 80;
+    const workspaceCursorToken = (workspace, id) => [id, workspace.epoch, workspace.numericSource.frames.generation].join('/');
 
     function packWorkspaceDelta(workspace, id, since) {
         const { frames } = workspace.numericSource;
-        const token = [id, workspace.epoch, frames.generation].join('/');
+        const token = workspaceCursorToken(workspace, id);
         const reset = since?.token !== token;
         const sourceIds = [], knownSources = new Map(), origins = [], lookup = new Map(), sections = [], sectionIds = new Map();
         const packOrigin = origin => {
@@ -317,12 +318,18 @@
         constructor(backend) {
             this.backend = backend;
             this.workspaces = new WeakMap();
+            this.replayClockSources = new WeakMap();
             this.sequence = 0;
         }
         get available() {
             return this.backend.state === 'bound' && this.backend.supportsAnalysis({ kind: 'workspace-sync' });
         }
         attach(workspace) { workspace.backendSync = this; }
+        inheritReplayClocks(original, replay) {
+            const source = this.workspaces.get(original);
+            if (source?.cursor?.token && source.session === this.backend.session)
+                this.replayClockSources.set(replay, { key: source.key, token: source.cursor.token, session: source.session });
+        }
         stateFor(workspace) {
             const { session } = this.backend;
             let state = this.workspaces.get(workspace);
@@ -351,12 +358,15 @@
                 state.epoch = workspace.epoch; state.revision++;
             }
             const settings = workspace.settings;
+            const clockSource = this.replayClockSources.get(workspace);
             const inputBatch = useCaptureReads => connections && sourceInput(workspace, connections, state.firsts,
                 Math.max(4096, limit), boundaries, state.legacyMarkers, useCaptureReads);
             let data = inputBatch(backend.workspaceCaptureReads === true), result;
             const run = () => backend.runAnalysis({ kind: 'workspace-sync', operation: 'collect', key: state.key, revision: state.revision,
                 capacity: workspace.capacity, memoryLimit: workspace.memoryLimit(), settings, sources: data?.sources, cutoff, limit,
                 sourceBacked: workspace.sourceBacked,
+                clockSource: !state.cursor && clockSource && clockSource.session === session
+                    ? { key: clockSource.key, token: clockSource.token } : undefined,
                 inputPending: data?.pending, pauses: workspace.pauses, pauseStarted: workspace.pauseStarted,
                 since: state.cursor, controls: [...state.controls],
                 boundaries: boundaries && [...boundaries].map(([id, { generation, epoch, last }]) => [id, { generation, epoch, last }])
@@ -522,7 +532,7 @@
         }
     }
 
-    const api = { WorkspaceSyncClient, ProtocolTableClient, sourceFields, applyWorkspaceDelta, packWorkspaceDelta };
+    const api = { WorkspaceSyncClient, ProtocolTableClient, sourceFields, applyWorkspaceDelta, packWorkspaceDelta, workspaceCursorToken };
     root.SerialPlotter ??= {};
     Object.assign(root.SerialPlotter, api);
     if (typeof module !== 'undefined') module.exports = api;

@@ -134,6 +134,48 @@ test('newly needed lanes rebuild without retiming the earlier segment of an exis
     }
 });
 
+test('remote scope expansion reuses the original clock anchors after early frames have been evicted', async () => {
+    const nativeTrace = workspace => {
+        const { frames } = workspace.numericSource;
+        return frames.rawTraceAt(0, 0, frames.length);
+    };
+    const receive = normalizeSourceTimebase(), fixed = normalizeSourceTimebase({ mode: 'fixed', sampleRate: 1000 });
+    for (const transition of ['none', 'enter-fixed', 'leave-fixed']) {
+        const config = { mappings: [mapping('primary', 1), mapping('serial-2', 2)], waitMs: 0,
+            timebases: { primary: transition === 'enter-fixed' ? receive : fixed } };
+        const browser = new WorkspaceChannelCapture(config, 32, { sourceBacked: true });
+        const primary = connected('primary'), secondary = connected('serial-2');
+        const context = new Map(), wire = task => decodeAnalysisJob(encodeAnalysisJob(task));
+        const sync = new WorkspaceSyncClient({ session: 'test', state: 'bound', supportsAnalysis: () => true,
+            async runAnalysis(task) { return wire(await runWorkspace(wire(task), context)); } });
+        sync.attach(browser);
+        const collect = () => sync.collect(browser, [primary.connection], 2000);
+        primary.append(1000, 0);
+        await collect();
+        if (transition === 'enter-fixed') {
+            browser.timebases.primary = fixed;
+            browser.changeTimebaseForFuture(primary.connection, receive, 0);
+        }
+        for (let i = 1; i < 8; i++) primary.append(1000 + i, i);
+        await collect();
+        for (let i = 8; i < 40; i++) primary.append(1010 + i, i);
+        await collect();
+        if (transition === 'leave-fixed') {
+            browser.timebases.primary = receive;
+            browser.changeTimebaseForFuture(primary.connection, fixed, 0);
+            primary.append(1050, 40);
+            await collect();
+        }
+        const before = nativeTrace(browser);
+        assert.ok(before.times.includes(1038), transition);
+        secondary.append(before.times.at(-1), 60);
+        const replay = browser.createAlignmentReplay(browser.settings, true);
+        await sync.collect(replay, [primary.connection, secondary.connection], 2000);
+        assert.deepEqual(nativeTrace(replay).times, before.times, transition);
+        assert.deepEqual(nativeTrace(replay).values, before.values, transition);
+    }
+});
+
 test('source-backed workspace shares retained raw values and transports no duplicate channel events', async () => {
     const mappings = [mapping('primary', 1), mapping('serial-2', 2), mapping('serial-3', 3)];
     const config = { mappings, sampleRate: 1000, holdMs: 8, waitMs: 0,

@@ -1,6 +1,6 @@
 const { randomUUID } = require('node:crypto');
 const { WorkspaceChannelCapture } = require('../workspaceChannels');
-const { sourceFields, packWorkspaceDelta } = require('../workspaceProjection');
+const { sourceFields, packWorkspaceDelta, workspaceCursorToken } = require('../workspaceProjection');
 const { normalizeSourceTimebase } = require('../sourceTimebase');
 const { FrameBuffer } = require('../frameBuffer');
 const { ComputedFrames } = require('../computedFrames');
@@ -166,14 +166,16 @@ function setupLane(batch, previous, capacity) {
 function sourceClockCuts({ clocks, epoch, generation }) {
     if (clocks.epoch !== epoch || clocks.generation !== generation || !Number.isFinite(clocks.offset) || !Array.isArray(clocks.changes))
         throw new RangeError('同步来源的历史时基无效');
-    let previous = -1;
+    const first = clocks.from ?? -1;
+    if (!Number.isSafeInteger(first) || first < -1) throw new RangeError('同步来源的历史时基起点无效');
+    let previous = first;
     const changes = clocks.changes.map(({ from, timing, offset }) => {
         if (!Number.isSafeInteger(from) || from <= previous || !Number.isFinite(offset))
             throw new RangeError('同步来源的历史时基变化无效');
         previous = from;
         return { from, timing: normalizeSourceTimebase(timing), offset };
     });
-    return { epoch, generation, timing: normalizeSourceTimebase(clocks.timing), offset: clocks.offset, changes };
+    return { epoch, generation, from: first, timing: normalizeSourceTimebase(clocks.timing), offset: clocks.offset, changes };
 }
 
 async function runComputed(task, context) {
@@ -309,6 +311,9 @@ async function runWorkspace(task, context) {
         state.workspace = new WorkspaceChannelCapture(settings, capacity, {
             memoryLimit: () => state.budget, sourceBacked: task.sourceBacked === true
         });
+        const clocks = states.get(task.clockSource?.key);
+        if (clocks && task.clockSource.token === workspaceCursorToken(clocks.workspace, clocks.id))
+            clocks.workspace.copyClockAnchorsTo(state.workspace, true);
         states.set(key, state);
     }
     const { workspace, lanes } = state;

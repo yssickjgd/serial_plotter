@@ -27,6 +27,16 @@ test('workspace alignment uses bound signals, formula inputs and explicitly requ
     assert.deepEqual([...capture.requiredSources(widgets)].sort(), ['primary', 'serial-2', 'serial-3', 'serial-4']);
 });
 
+test('a formula without raw operands can use the clock of any mapped source', () => {
+    const capture = new WorkspaceChannelCapture({
+        mappings: [channel('primary', 1), channel('serial-2', 1)],
+        channelDefinitions: [{ id: 'constant', type: 'formula', number: 3, expression: '42' }]
+    }, 40);
+    assert.deepEqual([...capture.requiredSources([])].sort(), ['primary', 'serial-2']);
+    const widget = { type: 'wave', capture, settings: { channels: [{ visible: true }] } };
+    assert.deepEqual([...capture.requiredSources([widget])], ['primary']);
+});
+
 test('automatic mapping packs sources in order and preserves formula references by stable identity', () => {
     const first = channel('serial-2', 1), second = channel('primary', 1);
     const previous = { mappings: [first], channelDefinitions: [

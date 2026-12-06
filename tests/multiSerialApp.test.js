@@ -632,6 +632,52 @@ test('global alignment activates only demanded sources and backfills a later bin
     assert.equal(await closing, false, 'closing the page resolves pending history preparation');
 });
 
+test('paused navigation rebuilds an omitted source with retained clock changes after it returns to receive time', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const configureSource = async () => {
+        f.change('engine-mode', 'Data_Array'); f.change('chk-header', false); f.change('chk-footer', false);
+        f.change('data-type', 'uint8'); await f.app.engineView.apply();
+    };
+    await configureSource();
+    addSerial(f); f.selectConnection('serial-2', 'engine-parsing');
+    await configureSource();
+    f.click('serial-manager-close'); f.click('workspace-channel-auto-map');
+    const { service, serialSources, tools, widgets, workspaceChannels: workspace } = f.app;
+    const secondary = serialSources.get('serial-2');
+    const wave = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    widgets.setChannelVisible(0, true);
+    const standalone = widgets.create({ type: 'wave', settings: { connectionSource: 'serial-2' } });
+    widgets.setChannelVisible(0, true);
+    service.receive(Uint8Array.of(23), { timestamp: 1000 });
+    secondary.capture.receive(Uint8Array.of(9), { timestamp: 1000 });
+    await f.tick(20);
+
+    // A bound backend cannot apply clock changes to a lane it has not received.
+    const backendSync = workspace.backendSync;
+    workspace.backendSync = { available: true, changeTimebase() {} };
+    const receive = f.S.normalizeSourceTimebase(), fixed = f.S.normalizeSourceTimebase({ mode: 'fixed', sampleRate: 1000 });
+    workspace.timebases['serial-2'] = fixed;
+    workspace.changeTimebaseForFuture(secondary, receive, 0);
+    secondary.capture.receive(Uint8Array.of(17, 18), { timestamp: 1010 });
+    workspace.timebases['serial-2'] = receive;
+    workspace.changeTimebaseForFuture(secondary, fixed, 0);
+    workspace.backendSync = backendSync;
+    service.receive(Uint8Array.of(24), { timestamp: 1020 });
+    await f.tick(20);
+    assert.deepEqual([...workspace.cursors.keys()], ['primary']);
+    assert.equal(workspace.appliedTimebases['serial-2'].mode, 'receive');
+
+    f.click('btn-pause'); await f.tick(20);
+    const prepared = tools.prepareNavigation(wave);
+    assert.ok(prepared, 'the omitted source must be added even though its current clock is receive time');
+    await f.tick(20);
+    assert.equal(await prepared, true);
+    const offset = standalone.source.frames.rawByteOffsetAt(1);
+    const sample = wave.source.frames.locateOrigin('serial-2', offset, true);
+    assert.ok(sample);
+    assert.equal(tools.getAlignedIndex({ origin: wave, target: standalone, timestamp: sample.origin.alignedTime }), 1);
+});
+
 test('zoomed live workspace follows both native traces while the synchronous grid is waiting', async t => {
     const f = bootApplication();
     t.after(() => f.app.dispose());
