@@ -271,6 +271,10 @@ sequenceDiagram
 
 浏览器接收后端历史和较大的实时批次时，用 Worker 拆包、分离 PCM 声道和解码适用的投影。大型分析响应也可在 Worker 解码。小包由页面直接解码，减少一次线程往返。密集实时波形提前派发极值取点。到绘制时刻若 Worker 结果尚未送达，页面复用已选样点完成当前帧，随后忽略迟到的结果。图表交互和 Canvas 绘制仍由页面负责。[后端客户端](../v3Backend.js) · [浏览器解码 Worker](../v3DecodeWorker.js) · [波形取点 Worker](../waveformPointsWorker.js) · [性能对照](multisource-waveform-worker-load.md#2026-12-05-依赖筛选和浏览器-worker-复测)
 
+### 10.5　逐来源和逐控件独立线程的实测
+
+在 18 控件回放中，实验为三个来源各启动一个后端解析 Worker，并为每个控件各启动一个后端分析 Worker 和一个浏览器 Worker。组合模式的混合波形已绘样点 P95 为 185.91–186.25 ms，共用方案为 166.11–167.85 ms。组合模式的后端 18 个控件线程中有 10 个没有稳态分析任务。三个来源的解析积压 P95 为 0，浏览器混合波形的取点结果回到页面仍需约 39 ms（P95）。[同源回放、分项对照及复测入口](multisource-waveform-worker-load.md#2026-12-06-逐来源和逐控件分配-worker-的对照)
+
 后续同类问题按受影响的章节增补。遇到实测与设计有差异时，在此记录使用的采样率、控件绑定、任务配置和实际请求结果。这样可以将已经证实的路径与待复现的现场条件对应起来。
 
 另见 [后端使用范围](../backend/README.md) · [回放与性能记录](../backend/benchmark/README.md) · [节点服务测试](../tests/nodeService.test.js) · [总体模块索引](../architecture.md)
