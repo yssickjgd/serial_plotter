@@ -45,7 +45,7 @@ test('dense live waveform paints worker extrema with their own time window and p
         postMessage(job) { this.job = job; }
         terminate() {}
     }
-    const { plotter, frames, append } = fftFixture({ capacity: 8192, window: 4096, Worker, clock: { now: () => 0 },
+    const { plotter, frames, append } = fftFixture({ capacity: 16384, window: 8192, Worker, clock: { now: () => 0 },
         queueMicrotask: task => microtasks.push(task) });
     plotter.setDisplayOptions({ displayMode: 'time' });
     // Use nonuniform times and a source gap so a wrong axis or lost break is visible in the result.
@@ -55,8 +55,8 @@ test('dense live waveform paints worker extrema with their own time window and p
         const times = Float64Array.from(values, (_, i) => (start + i) * 2);
         return { values, times, recoveredIndices: new Set([101]), syntheticStart: true };
     };
-    frames.liveTimeBounds = () => ({ first: (frames.length - 4096) * 2, last: (frames.length - 1) * 2 });
-    append(4100);
+    frames.liveTimeBounds = () => ({ first: (frames.length - 8192) * 2, last: (frames.length - 1) * 2 });
+    append(8196);
     plotter.draw();
     const initial = plotter._drawState;
     append(10);
@@ -74,7 +74,7 @@ test('dense live waveform paints worker extrema with their own time window and p
     context.onmessage({ data: envelope });
     plotter.renderLoop();
     const { aligned, traces, plotW } = plotter._drawState;
-    assert.equal(aligned.last, 8218, 'the points use the frame submitted to the worker');
+    assert.equal(aligned.last, 16410, 'the points use the frame submitted to the worker');
     assert.equal(plotter.waveformWorkerPaints, 1);
     assert.equal(traces[0].points.at(-1).x, plotW);
     assert.ok(traces[0].points.some(point => point.break && point.recovered));
@@ -94,31 +94,31 @@ test('a late point Worker cannot delay a live waveform or redraw its synchronous
         postMessage(job) { this.job = job; requests++; }
         terminate() {}
     }
-    const { plotter, frames, append } = fftFixture({ capacity: 8192, window: 4096, Worker, clock: { now: () => now } });
-    frames.liveTimeBounds = () => ({ first: frames.length - 4096, last: frames.length - 1 });
+    const { plotter, frames, append } = fftFixture({ capacity: 16384, window: 8192, Worker, clock: { now: () => now } });
+    frames.liveTimeBounds = () => ({ first: frames.length - 8192, last: frames.length - 1 });
     frames.rawTraceAt = (_channel, start, end) => {
         reads++;
         const values = frames.copyChannel(0, start, end);
         return { values, times: Float64Array.from(values, (_, i) => start + i) };
     };
     plotter.setDisplayOptions({ displayMode: 'time' });
-    append(4100);
+    append(8196);
     plotter.draw();
     append(10);
     plotter.renderLoop();
     const readsBeforeFallback = reads;
-    assert.equal(plotter._drawState.aligned.last, 4099);
+    assert.equal(plotter._drawState.aligned.last, 8195);
     assert.equal(requests, 1);
     now = 1;
     plotter.renderLoop();
-    assert.equal(plotter._drawState.aligned.last, 4109);
+    assert.equal(plotter._drawState.aligned.last, 8205);
     assert.equal(reads, readsBeforeFallback, 'fallback reuses the already selected samples');
     assert.equal(plotter.waveformWorkerFallbacks, 1);
     const draws = plotter.completedDraws;
     worker.onmessage({ data: { id: worker.job.id, points: [Float64Array.of(0, -1, 0)] } });
     plotter.renderLoop();
     assert.equal(plotter.completedDraws, draws);
-    assert.equal(plotter._drawState.traces[0].points.at(-1).value, 4109);
+    assert.equal(plotter._drawState.traces[0].points.at(-1).value, 8205);
 });
 
 test('FFT overlap advances by actual sample count and uses the newest eligible window in both modes', () => {

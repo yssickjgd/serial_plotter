@@ -205,7 +205,7 @@
             if (!mapped.has(sourceId)) mapped.set(sourceId, new Set());
             mapped.get(sourceId).add(number - 1);
         }
-        for (const { settings, capture } of connections) {
+        for (const { settings, capture, workspaceColumns } of connections) {
             const { id } = settings, local = mapped.get(id), engine = capture.dataEngine, mode = engine.mode;
             if (!local || mode === 'Raw_Data') continue;
             const protocol = mode === 'Self_Defined_Frame';
@@ -214,7 +214,8 @@
             inputs.set(id, source);
             const { frames, generation } = source, { epoch } = capture;
             const boundary = boundaries?.get(id);
-            const columns = protocol ? [] : [...local], channelRecords = engine.globals.channelRecords ?? [];
+            const selected = workspaceColumns ? [...workspaceColumns] : [...local];
+            const columns = protocol ? [] : selected, channelRecords = engine.globals.channelRecords ?? [];
             const timing = workspace.timebases[id];
             const clockCuts = workspace.clockCuts.get(id);
             const clocks = clockCuts && clockCuts.epoch === epoch && clockCuts.generation === generation ? clockCuts : null;
@@ -240,7 +241,7 @@
             const rowBytes = stride * Float64Array.BYTES_PER_ELEMENT + markers.length * 64;
             const firstRecord = requested && protocol ? frames.rawBytesAt(start - available) : null;
             const firstRowBytes = requested ? rowBytes + (firstRecord ? packedRecordBytes(firstRecord) : 0) : 0;
-            lanes.push({ id, settings, capture, engine, source, epoch, generation, mode, protocol, columns, markers, activeRecords,
+            lanes.push({ id, settings, capture, engine, source, epoch, generation, mode, protocol, columns, workspaceColumns, markers, activeRecords,
                 clocks: sameSource ? null : clocks,
                 frames, available, end, keepFrom, start, stride, rate, boundary, requested, rowBytes, firstRecord, firstRowBytes });
         }
@@ -252,7 +253,7 @@
             !oldest || lane.frames.timestampAt(lane.start - lane.available) < oldest.frames.timestampAt(oldest.start - oldest.available)
                 ? lane : oldest, null);
         for (const lane of lanes) {
-            const { id, settings, capture, engine, source, epoch, generation, mode, protocol, columns, markers, activeRecords, clocks,
+            const { id, settings, capture, engine, source, epoch, generation, mode, protocol, columns, workspaceColumns, markers, activeRecords, clocks,
                 frames, available, end, keepFrom, start, stride, rate, boundary, requested, rowBytes, firstRecord, firstRowBytes } = lane;
             const allowance = !requested ? 0 : exclusive ? (lane === exclusive ? firstRowBytes : 0)
                 : firstRowBytes + Math.floor(spare / remaining);
@@ -275,7 +276,7 @@
                 spare += firstRowBytes - used;
             }
             if (start + count < end && (!boundaries || boundary?.last >= start + count)) pending = true;
-            const span = useCaptureReads && !protocol && count > 0 &&
+            const span = useCaptureReads && !protocol && count > 0 && columns.length > 0 &&
                 columns.every(channel => channel < (frames.rawSignalCount ?? frames.rawChannelCount ?? frames.channelCount)) &&
                 frames.waveletCaptureReads?.findLast(span => span.first <= start && span.end >= start + count &&
                     span.kind === (mode === 'PCM_Audio' ? 'pcm' : 'array'));
@@ -302,6 +303,7 @@
                 }
             }
             result.push({ id, first: start, keepFrom, epoch, generation, mode, columns, markers, frames: data, exact,
+                ...(workspaceColumns && { workspaceColumns: protocol ? [...workspaceColumns] : columns }),
                 ...(clocks && { clocks }),
                 ...(captureRead && { captureRead }),
                 ...(protocol && { rawPackets, schema: engine.compiled.schema, mappingKey: engine.protocolMappingKey,

@@ -632,6 +632,33 @@ test('global alignment activates only demanded sources and backfills a later bin
     assert.equal(await closing, false, 'closing the page resolves pending history preparation');
 });
 
+test('paused search backfills a hidden channel on the same source and CSV uses the selected history', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    f.change('engine-mode', 'Data_Array'); f.change('chk-header', false); f.change('chk-footer', false);
+    f.change('data-type', 'uint8'); f.change('channels-count', '3'); await f.app.engineView.apply();
+    f.click('workspace-channel-auto-map');
+    const { service, tools, widgets, workspaceChannels } = f.app;
+    const wave = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    widgets.setChannelVisible(0, true);
+    service.receive(Uint8Array.of(2, 9, 20), { timestamp: 1000 });
+    service.receive(Uint8Array.of(3, 10, 30), { timestamp: 1001 });
+    await f.tick(20);
+    f.click('btn-pause'); await f.tick(20);
+    const previous = workspaceChannels.numericSource.frames;
+    tools.syncSources({ referenceId: wave.id });
+    tools.selectedChannels = new Set([1]);
+    f.get('monitor-search-query').value = '9';
+    const search = tools.requestSearch();
+    await f.tick(20);
+    assert.equal(await search, true);
+    assert.notEqual(workspaceChannels.numericSource.frames, previous);
+    assert.deepEqual(Array.from(wave.source.frames.copyChannel(1)), [9, 10]);
+    widgets.setChannelVisible(1, true);
+    f.change('widget-export-format', 'csv');
+    assert.equal(await f.app.exportWidgetData(), true);
+    assert.match(await f.blobs.at(-1).text(), /2,9/);
+});
+
 test('paused navigation rebuilds an omitted source with retained clock changes after it returns to receive time', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const configureSource = async () => {

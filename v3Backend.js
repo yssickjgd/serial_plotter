@@ -108,6 +108,11 @@
     }
 
     function decodeAnalysisJob(buffer, byteOffset = 0, byteLength = buffer.byteLength) {
+        if (ArrayBuffer.isView(buffer)) {
+            const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset + byteOffset, byteLength);
+            return bytes.byteOffset % 8 ? decodeAnalysisJob(bytes.slice().buffer) :
+                decodeAnalysisJob(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        }
         if (byteLength < 8 || byteLength > analysisBodyLimit) throw new RangeError('任务数据大小无效');
         const size = new DataView(buffer, byteOffset, byteLength).getUint32(0, true), start = size + 4;
         if (size < 2 || size > analysisMetadataLimit || start > byteLength || (byteOffset + start) % 8)
@@ -189,6 +194,7 @@
     const timestamp = () => performance.timeOrigin + performance.now();
     const captureDecodeBytes = 64 * 1024, captureDecodeRecords = 64;
     const analysisDecodeBytes = 256 * 1024, analysisDecodeMetadata = 16 * 1024;
+    const liveAnalysisRequestLimit = 64 * 1024;
 
     class BackendDecoder {
         constructor(name, createWorker) {
@@ -308,6 +314,8 @@
                 this.rawFollowKernel = reply.rawFollowKernel === true;
                 this.strictCaptureProjection = reply.strictCaptureProjection === true;
                 this.workspaceCaptureReads = reply.workspaceCaptureReads === true;
+                this.workspaceCollectSocket = reply.workspaceCollectSocket === true;
+                this.stftReadSocket = reply.stftReadSocket === true;
                 this.captureArchive = Boolean(reply.captureReplay);
                 this.captureRetention = reply.captureReplay?.retention === true;
                 this.captureFeed = reply.captureReplay?.feed === true;
@@ -444,7 +452,9 @@
                 signal?.addEventListener('abort', abort, { once: true });
                 try {
                     const packet = { ...header, id };
-                    ws.send(bytes ? encodeV3Packet(packet, bytes) : JSON.stringify(packet));
+                    ws.send(bytes ? encodeV3Packet(packet, bytes, {
+                        align: header.cmd === 'workspace-collect' || header.cmd === 'spectrogram-read'
+                    }) : JSON.stringify(packet));
                 } catch (error) { finish(false, error); }
             });
         }
@@ -589,6 +599,36 @@
             const started = performance.now();
             const body = encodeAnalysisJob(compactAnalysisTask(task));
             const encoded = performance.now();
+            if (this.stftReadSocket && task.kind === 'spectrogram-read' && Number.isSafeInteger(task.latestFirst) &&
+                task.requestFirst == null && task.requestEnd == null && body.byteLength <= liveAnalysisRequestLimit) {
+                try {
+                    const { header, payload } = await this.request({ cmd: 'spectrogram-read' }, new Uint8Array(body), { signal });
+                    if (session !== this.session || socket !== this.socket) throw new Error('本地后端会话已更换');
+                    const result = decodeAnalysisJob(payload);
+                    this.onAnalysisTiming?.({ kind: task.kind, started, encodeMs: encoded - started,
+                        totalMs: performance.now() - started, inputBytes: body.byteLength, outputBytes: payload.byteLength,
+                        computeMs: header.computeMs });
+                    return result;
+                } catch (error) {
+                    if (error.code !== 'spectrogram-read-http') throw error;
+                }
+            }
+            if (this.workspaceCollectSocket && task.kind === 'workspace-sync' && task.operation === 'collect' &&
+                task.since && Number.isFinite(task.cutoff) && !task.boundaries && !task.inputPending &&
+                body.byteLength <= liveAnalysisRequestLimit) {
+                try {
+                    const { header, payload } = await this.request({ cmd: 'workspace-collect' }, new Uint8Array(body), { signal });
+                    if (session !== this.session || socket !== this.socket) throw new Error('本地后端会话已更换');
+                    const result = decodeAnalysisJob(payload);
+                    this.onAnalysisTiming?.({ kind: task.kind, started, encodeMs: encoded - started,
+                        totalMs: performance.now() - started, inputBytes: body.byteLength, outputBytes: payload.byteLength,
+                        computeMs: header.computeMs });
+                    return result;
+                } catch (error) {
+                    if (error.code !== 'workspace-collect-http') throw error;
+                    // The cursor lets HTTP retrieve the same delta after a large reply.
+                }
+            }
             const response = await this.fetchRequest(new URL('/api/v3/analysis', this.base), {
                 method: 'POST',
                 headers: { Authorization: 'Bearer ' + session, 'Content-Type': 'application/octet-stream' },

@@ -22,6 +22,9 @@ test('workspace alignment uses bound signals, formula inputs and explicitly requ
         { type: 'xy', capture, settings: { pairs: [{ x: 0, y: 1, visible: true }, { x: 2, y: 4, visible: false }] } }
     ];
     assert.deepEqual([...capture.requiredSources(widgets)].sort(), ['primary', 'serial-2', 'serial-4']);
+    assert.deepEqual(capture.requiredColumns(widgets, [], [2]), new Map([
+        ['primary', new Set([0])], ['serial-4', new Set([0])], ['serial-2', new Set([0])], ['serial-3', new Set([0])]
+    ]));
     assert.deepEqual([...capture.requiredSources(widgets, ['serial-3'])].sort(), ['primary', 'serial-2', 'serial-3', 'serial-4']);
     widgets[2].capture = capture;
     assert.deepEqual([...capture.requiredSources(widgets)].sort(), ['primary', 'serial-2', 'serial-3', 'serial-4']);
@@ -33,8 +36,19 @@ test('a formula without raw operands can use the clock of any mapped source', ()
         channelDefinitions: [{ id: 'constant', type: 'formula', number: 3, expression: '42' }]
     }, 40);
     assert.deepEqual([...capture.requiredSources([])].sort(), ['primary', 'serial-2']);
+    assert.deepEqual(capture.requiredColumns([]), new Map([['primary', new Set()], ['serial-2', new Set()]]));
     const widget = { type: 'wave', capture, settings: { channels: [{ visible: true }] } };
     assert.deepEqual([...capture.requiredSources([widget])], ['primary']);
+});
+
+test('a view and a formula on the same source exclude unused mapped columns', () => {
+    const capture = new WorkspaceChannelCapture({
+        mappings: [channel('primary', 1), channel('primary', 2), channel('primary', 3)],
+        channelDefinitions: [{ id: 'derived', type: 'formula', number: 4, expression: 'CH3 * 2' }]
+    }, 40);
+    const widgets = [{ type: 'wave', capture, settings: { channels: [{ visible: true }] } }];
+    assert.deepEqual(capture.requiredColumns(widgets), new Map([['primary', new Set([0, 2])]]));
+    assert.deepEqual(capture.requiredColumns(widgets, [], [1]), new Map([['primary', new Set([0, 1, 2])]]));
 });
 
 test('automatic mapping packs sources in order and preserves formula references by stable identity', () => {

@@ -135,9 +135,11 @@ class InputFrames {
 
 function setupLane(batch, previous, capacity) {
     const { id, epoch, generation, mode, offset, audio, rate, channelRecords, packetGroups } = batch;
+    const workspaceColumns = batch.workspaceColumns == null ? undefined : new Set(batch.workspaceColumns);
     const protocol = mode === 'Self_Defined_Frame';
     const identity = [id, epoch, generation, mode].join(':');
     if (previous?.identity === identity) {
+        previous.workspaceColumns = workspaceColumns;
         previous.settings.timeOffsetMs = offset;
         previous.capture.dataEngine.globals.channelRecords = channelRecords;
         previous.capture.dataEngine.syncSource.frames.channelPacketGroups = packetGroups;
@@ -159,7 +161,7 @@ function setupLane(batch, previous, capacity) {
         },
         projectRecord: ({ values, markers }, marker) => ({ values, marker: markers.get(marker) })
     };
-    return { identity, source, settings: { id, timeOffsetMs: offset },
+    return { identity, source, workspaceColumns, settings: { id, timeOffsetMs: offset },
         capture: { epoch, dataEngine: engine, history: { streamStartAt: offset => frames.streamStartAt(offset) } } };
 }
 

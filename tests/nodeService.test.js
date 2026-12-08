@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const { request: httpRequest } = require('node:http');
 const { WebSocket } = require('ws');
-const { encodeAnalysisJob, decodeAnalysisJob, decodeV3Packet, PythonBackendClient, PythonSource } = require('../v3Backend.js');
+const { encodeAnalysisJob, decodeAnalysisJob, decodeV3Packet, encodeV3Packet, PythonBackendClient, PythonSource } = require('../v3Backend.js');
 const { createBackendServer } = require('../backend/node_service.cjs');
 
 async function fixture(t, options = {}) {
@@ -22,7 +22,7 @@ async function connection(t, origin) {
     t.after(() => ws.terminate());
     await once(ws, 'open');
     let id = 0;
-    const request = async fields => {
+    const request = async (fields, bytes) => {
         const next = ++id;
         const result = new Promise(resolve => {
             const read = (data, binary) => {
@@ -33,7 +33,8 @@ async function connection(t, origin) {
             };
             ws.on('message', read);
         });
-        ws.send(JSON.stringify({ ...fields, id: next }));
+        const header = { ...fields, id: next };
+        ws.send(bytes ? encodeV3Packet(header, bytes, { align: true }) : JSON.stringify(header));
         return result;
     };
     const nextPacket = () => new Promise(resolve => {
@@ -75,6 +76,40 @@ test('V3 serves the existing page, negotiates its authenticated protocol and pre
     assert.equal(response.status, 200);
     assert.deepEqual(decodeAnalysisJob(await response.arrayBuffer()), { values: Float64Array.of(1, NaN, Infinity), exact: 2n ** 60n });
     assert.equal((await fetch(origin + '/api/v3/analysis', { method: 'POST', headers: { ...headers, Origin: 'https://example.com' }, body })).status, 403);
+});
+
+test('V3 delivers a bounded live STFT spectrum over the session with HTTP parity and fallback', async t => {
+    const { createStftSubscriptions } = require('../backend/node_analysis_stft.cjs');
+    const { origin } = await fixture(t, {
+        analysisFactory: () => ({
+            analysisKinds: ['spectrogram-open', 'spectrogram-read', 'spectrogram-close'],
+            ...createStftSubscriptions(), dispose: async () => {}
+        })
+    });
+    const client = await connection(t, origin);
+    const paired = await client.request({ cmd: 'pair', code: 'test-owner-code' });
+    assert.equal(paired.stftReadSocket, true);
+    const headers = { Authorization: 'Bearer ' + paired.session, 'Content-Type': 'application/octet-stream', Origin: origin };
+    const post = async task => decodeAnalysisJob(await (await fetch(origin + '/api/v3/analysis', {
+        method: 'POST', headers, body: encodeAnalysisJob(task)
+    })).arrayBuffer());
+    const { subscriptionId } = await post({ kind: 'spectrogram-open', sourceKey: 'test-audio', sampleRate: 48000,
+        windowPoints: 256, overlapPercent: 75 });
+    const task = { kind: 'spectrogram-read', subscriptionId, first: 0, latestFirst: 0,
+        values: Float32Array.from({ length: 256 }, (_, index) => Math.sin(2 * Math.PI * index / 16)) };
+    const socketRead = input => client.request({ cmd: 'spectrogram-read' }, new Uint8Array(encodeAnalysisJob(input)));
+    const expected = await post(task);
+    const actual = await socketRead(task);
+    assert.equal(actual.ok, true);
+    assert.deepEqual(decodeAnalysisJob(actual.payload), expected);
+    const cut = { ...task, first: 256, latestFirst: 256, cuts: [44] };
+    const cutResult = await socketRead(cut);
+    assert.equal(cutResult.ok, true, cutResult.error);
+    assert.deepEqual(decodeAnalysisJob(cutResult.payload), await post(cut));
+    assert.equal((await socketRead({ ...task, latestFirst: undefined, requestFirst: 0, requestEnd: 256 })).code, 'spectrogram-read-http');
+    assert.equal((await socketRead({ ...task, values: new Float32Array(65536) })).code, 'spectrogram-read-http');
+    await post({ kind: 'spectrogram-close', subscriptionId });
+    assert.equal((await socketRead(task)).code, 'spectrogram-subscription-stale');
 });
 
 test('V3 releases an STFT subscription when its HTTP response is abandoned', { timeout: 5000 }, async t => {
@@ -136,7 +171,11 @@ test('two fixed 48 kHz STFT channels recover from 80 same-session disconnects wi
                     dispose: async () => subscriptions.clear() };
             }
         });
-        const backend = new PythonBackendClient({ WebSocketClass: WebSocket });
+        const backend = new PythonBackendClient({ WebSocketClass: WebSocket,
+            // End each HTTP exchange with the fixture instead of leaving keep-alive timers in Node's shared fetch pool.
+            fetchRequest: (url, options) => fetch(url, {
+                ...options, headers: { ...options?.headers, Connection: 'close' }
+            }) });
         t.after(() => backend.socket?.terminate());
         await backend.bind(origin, 'test-owner-code');
         const { session } = backend;
@@ -166,7 +205,12 @@ test('two fixed 48 kHz STFT channels recover from 80 same-session disconnects wi
             assert.equal(backend.state, 'offline');
         }
         async function drawAndCheck() {
-            await Promise.all(views.map((_, channel) => draw(channel)));
+            await Promise.all(views.map(async (view, channel) => {
+                for (let attempt = 0; attempt < 8; attempt++) {
+                    await draw(channel);
+                    if (view.error || view.stream.liveColumn?.first + view.stream.windowPoints === frames.appendedFrames) break;
+                }
+            }));
             for (const [channel, view] of views.entries()) {
                 assert.equal(view.error, '', `channel ${channel}`);
                 assert.ok(view.stream.liveColumn, `channel ${channel} received an STFT column`);
@@ -220,8 +264,10 @@ test('two fixed 48 kHz STFT channels recover from 80 same-session disconnects wi
         views.forEach(view => view.clear());
         await backend.bind(origin);
         await allClosed.promise;
+        await backend.flushStftClosures();
         assert.equal(subscriptions.size, 0);
         assert.equal(closes, 82);
+        assert.equal(backend.stftClosures.ids.size, 0);
     });
 
 test('STFT close retries when the socket changes before acknowledgement and stays scoped to its session', async () => {
@@ -336,6 +382,14 @@ test('V3 prepares workspace sample references from authenticated capture before 
     assert.equal(stale.status, 400);
     assert.equal((await stale.json()).code, 'workspace-capture-stale');
     assert.equal(calls.length, 1);
+    assert.equal(paired.workspaceCollectSocket, true);
+    const reply = await client.request({ cmd: 'workspace-collect' }, new Uint8Array(encodeAnalysisJob({
+        kind: 'workspace-sync', operation: 'collect', sources: [batch], cutoff: 1000, since: { token: 'live' }
+    })));
+    assert.equal(reply.ok, true, reply.error);
+    assert.deepEqual(decodeAnalysisJob(reply.payload).samples, new Uint8Array(samples.buffer));
+    assert.equal(calls.length, 2);
+    assert.equal((await client.request({ cmd: 'workspace-collect' }, new Uint8Array(encodeAnalysisJob({ kind: 'echo' })))).ok, false);
 });
 
 test('V3 protects active sessions, resumes disconnected owners and releases over HTTP', async t => {
@@ -348,18 +402,29 @@ test('V3 protects active sessions, resumes disconnected owners and releases over
         } });
     const owner = await connection(t, origin);
     const paired = await owner.request({ cmd: 'pair', code: 'test-owner-code' });
+    const opened = await owner.request({ cmd: 'open', source: 'serial-a', settings: { mode: 'serial', path: 'COM3',
+        name: '测试串口', baudRate: 115200 } });
+    assert.equal(opened.ok, true);
+    assert.equal(logs.filter(line => line.includes('COM3') && line.includes('已连接')).length, 1);
     const second = await connection(t, origin);
     assert.equal((await second.request({ cmd: 'pair', code: 'test-owner-code', takeover: true })).code, 'workspace-busy');
     const closed = once(owner.ws, 'close');
     owner.ws.close();
     await closed;
     assert.equal((await second.request({ cmd: 'pair', code: 'test-owner-code' })).code, 'workspace-reserved');
+    assert.equal(closedSources, 0);
+    assert.ok(logs.some(line => line.includes('浏览器连接已断开') && line.includes('保留会话')));
     const resumed = await second.request({ cmd: 'pair', resume: paired.session, captureReplay: true });
     assert.equal(resumed.session, paired.session);
+    assert.ok(logs.some(line => line.includes('会话已恢复')));
     const done = once(second.ws, 'close');
     assert.equal((await fetch(origin + '/api/v3/release', { method: 'POST',
         headers: { Authorization: 'Bearer ' + paired.session, Origin: origin } })).status, 204);
     await done;
+    assert.equal(closedSources, 1);
+    assert.ok(logs.some(line => line.includes('COM3') && line.includes('已断开')));
+    assert.ok(logs.some(line => line.includes('退出登录') && line.includes('会话已释放')));
+    assert.ok(logs.every(line => !line.includes(paired.session) && !line.includes('test-owner-code')));
     const next = await connection(t, origin);
     const fresh = await next.request({ cmd: 'pair', code: 'test-owner-code' });
     assert.ok(fresh.session);
@@ -402,29 +467,18 @@ test('V3 captures aligned array values and replays retained data before live eve
 });
 
 test('V3 resumes a short audio history in the first batch alongside a larger serial backlog', async t => {
-    const opened = await owner.request({ cmd: 'open', source: 'serial-a', settings: { mode: 'serial', path: 'COM3',
-        name: '测试串口', baudRate: 115200 } });
-    assert.equal(opened.ok, true);
-    assert.equal(logs.filter(line => line.includes('COM3') && line.includes('已连接')).length, 1);
     const drivers = new Map();
     const { origin } = await fixture(t, { captureFactory: undefined,
         openTransport: async ({ mode }, callbacks) => {
             drivers.set(mode, callbacks);
             return { close: async () => {} };
         } });
-    assert.equal(closedSources, 0);
-    assert.ok(logs.some(line => line.includes('浏览器连接已断开') && line.includes('保留会话')));
     const client = new PythonBackendClient({ WebSocketClass: class extends WebSocket {
         constructor(url) { super(url, { origin }); }
-    assert.ok(logs.some(line => line.includes('会话已恢复')));
     } });
     t.after(() => client.socket?.terminate());
     const serial = new PythonSource(client, 'serial'), audio = new PythonSource(client, 'audio');
     const bytes = [], samples = [], progress = [];
-    assert.equal(closedSources, 1);
-    assert.ok(logs.some(line => line.includes('COM3') && line.includes('已断开')));
-    assert.ok(logs.some(line => line.includes('退出登录') && line.includes('会话已释放')));
-    assert.ok(logs.every(line => !line.includes(paired.session) && !line.includes('test-owner-code')));
     serial.onData(data => bytes.push(...data));
     audio.onAudio((channels, timestamp, rate, { first }) => samples.push([first, ...channels[0]]));
     client.onCaptureReplay = state => {

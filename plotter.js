@@ -21,8 +21,9 @@ const PlotWaveGpuRenderer = typeof module !== 'undefined'
 const WavePlotViewport = typeof module !== 'undefined' ? require('./plotViewport') : globalThis.SerialPlotter;
 const plotSampleMarkerSize = 3;
 const timeSummarySpectrumIntervalMs = 100;
-const minWorkspaceWorkerTracePoints = 2048;
-const minSourceWorkerTracePoints = 8192;
+// Copying a short trace to the Worker costs another delivery even when the
+// current animation frame could finish it on the page.
+const minWorkerTracePoints = 8192;
 const waveformPointWorkers = new WeakMap();
 
 function waveformClock() {
@@ -1395,16 +1396,12 @@ class Plotter {
 
     _scheduleWaveformPrepare() {
         if (!this.window.queueMicrotask || this._waveformPrepareQueued || this._waveformPending || this._waveformReady ||
-            !this._canPrepareWaveform() || this.frames.length < this._workerTraceThreshold()) return;
+            !this._canPrepareWaveform() || this.frames.length < minWorkerTracePoints) return;
         this._waveformPrepareQueued = true;
         this.window.queueMicrotask(() => {
             this._waveformPrepareQueued = false;
             if (this._dirty && !this._waveformReady && !this._waveformPending) this._prepareLiveTimeFrame();
         });
-    }
-
-    _workerTraceThreshold() {
-        return this.frames.rawTraceAt ? minWorkspaceWorkerTracePoints : minSourceWorkerTracePoints;
     }
 
     _rebaseWaveformFrame(request) {
@@ -1436,7 +1433,7 @@ class Plotter {
         const { start, end } = this._timeViewportRange();
         const width = this._plotWidth(), density = this._traceDensity;
         const pixels = Math.max(1, Math.floor(width * density));
-        const threshold = Math.max(this._workerTraceThreshold(), 2 * pixels);
+        const threshold = Math.max(minWorkerTracePoints, 2 * pixels);
         if (end - start < threshold) return undefined;
         const aligned = sampleTimeBounds(this, start, end);
         const series = this._collectWindowSeries(start, end, null, aligned);

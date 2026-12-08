@@ -790,13 +790,20 @@
         releaseSource() {}
 
         requiredSources(widgets, requestedSources = []) {
+            return new Set(this.requiredColumns(widgets, requestedSources).keys());
+        }
+
+        requiredColumns(widgets, requestedSources = [], requestedChannels = []) {
             const { frames } = this.numericSource;
-            const required = new Set(requestedSources);
+            const required = new Map(Array.from(requestedSources, id => [id, new Set()]));
             const include = index => {
                 const mapping = this.mappings[index];
-                if (mapping) required.add(mapping.sourceId);
+                if (!mapping) return;
+                if (!required.has(mapping.sourceId)) required.set(mapping.sourceId, new Set());
+                required.get(mapping.sourceId).add(mapping.number - 1);
             };
             for (const channel of frames._formulaInputs(frames.engine)) include(channel);
+            for (const channel of requestedChannels) include(channel);
             let needsClock = frames.definitions.some(definition => definition.type === 'formula');
             for (const { capture, type, settings } of widgets) {
                 if (capture !== this) continue;
@@ -817,7 +824,7 @@
                 }
             }
             // Any mapped source can drive a grid with no direct sample dependency.
-            if (!required.size && needsClock) for (const { sourceId } of this.mappings) required.add(sourceId);
+            if (!required.size && needsClock) for (const { sourceId } of this.mappings) required.set(sourceId, new Set());
             return required;
         }
 
@@ -1128,9 +1135,10 @@
             }
             const lanes = [];
             let maxValuesPerEvent = 1;
-            for (const { settings, capture } of connections) {
-                const columns = inputs.get(settings.id), engine = capture.dataEngine;
-                if (!columns) continue;
+            for (const { settings, capture, workspaceColumns } of connections) {
+                const mapped = inputs.get(settings.id), engine = capture.dataEngine;
+                if (!mapped) continue;
+                const columns = workspaceColumns ? mapped.filter(([, local]) => workspaceColumns.has(local)) : mapped;
                 const protocol = engine.mode === 'Self_Defined_Frame', source = alignmentInput(capture);
                 if (!source) continue;
                 const boundary = boundaries?.get(settings.id);
@@ -1242,7 +1250,7 @@
                         if (!projected || projected.values.has(local))
                             values.push([target, projected ? projected.values.get(local) : frames.getValue(local, index)]);
                     }
-                    if (!values.length && !ref) continue;
+                    if (lane.columns.length && !values.length && !ref) continue;
                     if (Number.isFinite(sample.gapStart) && sample.gapStart < sample.time) {
                         cursor.pending.push({ time: sample.gapStart, receivedAt: timestamp, values: ref ? values : lane.columns.map(([target]) => [target, NaN]),
                             origin: null, ref });

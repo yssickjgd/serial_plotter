@@ -237,6 +237,44 @@ test('source-backed workspace shares retained raw values and transports no dupli
     assert.deepEqual(copied, [[0, 0, 27]], 'the visible source span uses one bounded column copy');
 });
 
+test('the backend only receives demanded columns and can export a newly requested column from retained samples', async () => {
+    const config = { mappings: [1, 2, 3].map(number => ({ ...mapping('primary', number), number,
+        channelId: 'array:' + number })), sampleRate: 1000, waitMs: 0,
+        channelDefinitions: [{ type: 'formula', number: 4, expression: 'CH1 + CH3' }] };
+    const browser = new WorkspaceChannelCapture(config, 32, { sourceBacked: true });
+    const { connection } = connected('primary');
+    const raw = connection.capture.dataEngine.arraySource.frames = new FrameBuffer(3, 32);
+    for (const [index, values] of [[2, 9, 20], [3, 10, 30], [4, 11, 40]].entries())
+        raw.append(values, Uint8Array.from(values), '', index + 1, 1000 + index);
+    const context = new Map(), sent = [];
+    const sync = new WorkspaceSyncClient({ session: 'test', state: 'bound', supportsAnalysis: () => true,
+        async runAnalysis(task) {
+            if (task.sources) sent.push(task.sources[0].columns);
+            return runWorkspace(decodeAnalysisJob(encodeAnalysisJob(task)), context);
+        } });
+    sync.attach(browser);
+    await sync.collect(browser, [{ ...connection, workspaceColumns: new Set([0, 2]) }], 2000);
+    assert.deepEqual(sent, [[0, 2]]);
+    const before = browser.numericSource.frames;
+    assert.deepEqual(Array.from(before.copyChannel(3)), [22, 33, 44]);
+
+    const replay = browser.createAlignmentReplay(browser.settings, true);
+    await sync.collect(replay, [{ ...connection, workspaceColumns: new Set([0, 1, 2]) }], 2000);
+    browser.finishAlignmentReplay(replay);
+    sync.adopt(replay, browser);
+    assert.deepEqual(sent, [[0, 2], [0, 1, 2]]);
+    const frames = browser.numericSource.frames;
+    assert.deepEqual(frames.rawTraceAt(1, 0, frames.length).values, [9, 10, 11]);
+    assert.deepEqual(Array.from(frames.copyChannel(3)), [22, 33, 44]);
+    const columns = ['A', 'B', 'C', 'Sum'].map(name => ({ name }));
+    const options = { timestamps: true, syncStates: true, channelIndices: [1, 3] };
+    const expected = [...synchronizedCsvChunks(frames, columns, options)].join('');
+    let exported = '';
+    for await (const chunk of synchronizedCsvChunksInBackend(frames, columns, sync.backend, options)) exported += chunk;
+    assert.match(exported, /,9,new,0,primary,22,new,0,primary/);
+    assert.equal(exported, expected);
+});
+
 test('workspace requests capture columns by reference and retries retained samples after a stale read', async () => {
     const browser = new WorkspaceChannelCapture({ mappings: [mapping('primary', 1)], waitMs: 0 }, 16, { sourceBacked: true });
     const input = connected('primary'), source = input.connection.capture.dataEngine.arraySource;

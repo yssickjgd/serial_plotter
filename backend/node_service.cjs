@@ -11,6 +11,8 @@ const { decodeV3Packet, encodeV3Packet, decodeAnalysisJob, encodeAnalysisJob } =
 const { createAnalysis, analysisWorkerCount } = require('./node_analysis.cjs');
 
 const analysisLimit = 96 * 1048576;
+const liveAnalysisRequestLimit = 64 * 1024;
+const liveAnalysisReplyLimit = 256 * 1024;
 const workspaceCaptureBudget = 32 * 1048576;
 const messageLimit = 24 * 1048576;
 const queuePacketLimit = 256;
@@ -26,7 +28,7 @@ const workspaceRoot = resolve(__dirname, '..');
 const sourceId = /^[A-Za-z0-9_-]{1,64}$/;
 const sourceFields = ['stream', 'sequence', 'visible', 'arrayRevision', 'arrayFormat', 'rawRevision', 'rawFormat',
     'protocolRevision', 'protocolFormat', 'rawFollowRevision', 'rawFollowFormat'];
-const parallelCommands = new Set(['wavelet', 'decode-array-batch', 'capture-next']);
+const parallelCommands = new Set(['wavelet', 'decode-array-batch', 'capture-next', 'workspace-collect', 'spectrogram-read']);
 const error = (message, code = 'request') => Object.assign(new Error(message), { code });
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const token = bytes => randomBytes(bytes).toString('base64url');
@@ -223,11 +225,13 @@ class NodeBackend {
             peer.captureFeed = this.captureClient && captureFeed === true;
             this.capture.lineProjection = rawLineProjection === true;
             this.captureLive = !(resumes && this.captureClient && retained.length);
+            this.log?.(resumes ? '浏览器已重连，会话已恢复' : '浏览器已登录，后端会话已绑定');
             return { instance: this.instance, session: this.session, engine: this.engine,
                 analysisKinds: this.analysis.analysisKinds, protocolKernel: true, rawFollowKernel: true,
-            this.log?.(resumes ? '浏览器已重连，会话已恢复' : '浏览器已登录，后端会话已绑定');
                 strictCaptureProjection: true, workspaceCaptureReads: typeof this.capture.readWorkspaceBatch === 'function' &&
                     this.analysis.analysisKinds.includes('workspace-sync'),
+                workspaceCollectSocket: this.analysis.analysisKinds.includes('workspace-sync'),
+                stftReadSocket: this.analysis.analysisKinds.includes('spectrogram-read'),
                 captureReplay: { pending: !this.captureLive, retention: true, fairSources: true,
                     feed: peer.captureFeed },
                 sources: retained.map(source => ({ id: source.key, state: source.state, info: source.detail,
@@ -239,10 +243,6 @@ class NodeBackend {
         if (peer !== this.owner) return;
         this.owner = null;
         for (const source of this.sources.values()) source.traceGap = true;
-    }
-    sourceState(source, event, cause) {
-        if (this.sources.get(source.key) !== source) return;
-        if (event !== 'peer-disconnected') source.state = event;
         if (this.session && !this.releasing && !this.stopping)
             this.log?.('浏览器连接已断开，保留会话和现有设备连接，等待重连');
     }
@@ -262,16 +262,20 @@ class NodeBackend {
         } else endpoint = source.handle?.resource || mode || '通讯来源';
         const message = [label, endpoint, status, cause && (cause.message || cause)].filter(Boolean).join(' · ');
         this.log(message.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' '));
-        this.capture.record(source, { event: 'source', state: event, error: cause ? String(cause.message || cause) : null });
     }
-    async open(key, settings) {
+    sourceState(source, event, cause) {
+        if (this.sources.get(source.key) !== source) return;
         const previous = source.state;
-        const previous = this.sources.get(key);
-        if (previous && !['error', 'disconnected'].includes(previous.state)) {
+        if (event !== 'peer-disconnected') source.state = event;
+        this.capture.record(source, { event: 'source', state: event, error: cause ? String(cause.message || cause) : null });
         if (event === 'error') this.logSource(source, source.handle ? '连接错误' : '连接失败', cause);
         else if (event === 'disconnected' && previous !== event) this.logSource(source, '已断开');
         else if (event === 'peer-connected') this.logSource(source, '对端已连接');
         else if (event === 'peer-disconnected') this.logSource(source, '对端已断开');
+    }
+    async open(key, settings) {
+        const previous = this.sources.get(key);
+        if (previous && !['error', 'disconnected'].includes(previous.state)) {
             await previous.opening;
             return { info: previous.detail, state: previous.state, stream: previous.stream };
         }
@@ -312,6 +316,8 @@ class NodeBackend {
         try {
             await source.opening;
             if (this.sources.get(key) !== source) throw error('打开来源的请求已取消', 'source-closed');
+            if (source.state === 'listening') this.logSource(source, '正在监听');
+            else if (source.state === 'connected' || source.state === 'peer-connected') this.logSource(source, '已连接');
             return { info: source.detail, state: source.state, stream: source.stream };
         } catch (cause) {
             if (this.sources.get(key) === source) {
@@ -319,8 +325,6 @@ class NodeBackend {
                 await this.closeSource(key, Boolean(identical));
             }
             throw cause;
-            if (source.state === 'listening') this.logSource(source, '正在监听');
-            else if (source.state === 'connected' || source.state === 'peer-connected') this.logSource(source, '已连接');
         } finally { source.opening = null; }
     }
     closeSource(key, retain = false) {
@@ -335,11 +339,11 @@ class NodeBackend {
         this.sources.delete(key);
         const closing = (async () => {
             await source.opening?.catch(() => {});
+            const wasDisconnected = source.state === 'disconnected';
             try {
                 await this.capture.close(source, { retain });
                 if (retain) {
                     if (source.state !== 'disconnected') this.capture.record(source, { event: 'source', state: 'disconnected' });
-            const wasDisconnected = source.state === 'disconnected';
                     source.state = 'disconnected';
                     this.retired.set(key, source);
                 }
@@ -355,20 +359,20 @@ class NodeBackend {
     }
     release(reason = '退出登录') {
         if (this.releasing) return this.releasing;
+        const hadSession = Boolean(this.session);
         this.releasing = (async () => {
             await Promise.allSettled([...this.sources.keys()].map(key => this.closeSource(key)));
             await Promise.allSettled(this.closing);
             for (const source of this.retired.values()) this.capture.forget(source.stream);
-        const hadSession = Boolean(this.session);
             this.retired.clear();
             await Promise.allSettled([this.analysis?.dispose(), this.capture.clear()]);
             this.analysis = null;
             this.session = null;
+            if (hadSession) this.log?.(`${reason} · 会话已释放`);
         })().finally(() => { this.releasing = null; });
         return this.releasing;
     }
     replay(peer, header) {
-            if (hadSession) this.log?.(`${reason} · 会话已释放`);
         if (this.captureLive) throw error('当前连接未等待恢复采集', 'capture-live');
         const { header: result, payload, nextStream } = this.capture.replay(header.cursors, this.retainedSources(), {
             canGoLive: peer.canQueue(), fairSources: header.fairSources === true, nextStream: peer.replayNextStream,
@@ -429,6 +433,38 @@ class NodeBackend {
             return {};
         }
         if (cmd === 'decode-array-batch') return this.decodeArrayBatch(header, payload);
+        if (cmd === 'workspace-collect') {
+            const peer = this.owner;
+            if (payload.length > liveAnalysisRequestLimit) throw error('同步请求需要使用 HTTP', 'workspace-collect-http');
+            if (peer.collectingWorkspace) throw error('后台任务过多', 'busy');
+            const task = decodeAnalysisJob(payload);
+            if (task?.kind !== 'workspace-sync' || task.operation !== 'collect' || !task.since ||
+                !Number.isFinite(task.cutoff) || task.boundaries || task.inputPending)
+                throw error('实时同步消息无效');
+            peer.collectingWorkspace = true;
+            try {
+                const started = performance.now();
+                const body = encodeAnalysisJob(await this.analysis.run(prepareWorkspaceCapture(task, this.capture)));
+                if (body.byteLength > liveAnalysisReplyLimit) throw error('同步回复需要使用 HTTP', 'workspace-collect-http');
+                return { payload: new Uint8Array(body), computeMs: performance.now() - started };
+            } finally { peer.collectingWorkspace = false; }
+        }
+        if (cmd === 'spectrogram-read') {
+            const peer = this.owner;
+            const http = () => error('该 STFT 请求需要使用 HTTP', 'spectrogram-read-http');
+            if (payload.length > liveAnalysisRequestLimit || peer.readingStft || !peer.canQueue(liveAnalysisReplyLimit))
+                throw http();
+            const task = decodeAnalysisJob(payload);
+            if (task?.kind !== cmd || !Number.isSafeInteger(task.latestFirst) || task.latestFirst < 0 ||
+                task.requestFirst != null || task.requestEnd != null) throw http();
+            peer.readingStft = true;
+            try {
+                const started = performance.now();
+                const body = encodeAnalysisJob(await this.analysis.run(task));
+                if (body.byteLength > liveAnalysisReplyLimit || !peer.canQueue(body.byteLength)) throw http();
+                return { payload: new Uint8Array(body), computeMs: performance.now() - started };
+            } finally { peer.readingStft = false; }
+        }
         if (cmd === 'wavelet') {
             const { meta, payload: data } = await this.analysis.runWavelet(header, payload);
             return { ...meta, payload: data };
@@ -595,7 +631,7 @@ function createBackendServer({ accessCode = token(16), engine = 'cpu', root = wo
             wss.close();
             const stopped = server.listening ? new Promise(resolve => server.close(resolve)) : Promise.resolve();
             server.closeAllConnections();
-            closing = Promise.all([stopped, backend.release()]).then(() => backend.capture.dispose?.());
+            closing = Promise.all([stopped, backend.release('后端停止')]).then(() => backend.capture.dispose?.());
             return closing;
         }
     };

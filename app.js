@@ -232,7 +232,7 @@ async function startSerialPlotterApplication() {
     let batchingWorkspace = false, workspaceChanged = false;
     let workspaceSyncPending = null, workspaceSyncRequested = false;
     let workspaceScope = null, workspaceScopeDirty = false, historyScopeWaiter = null;
-    const historySources = new Set();
+    const historySources = new Set(), historyChannels = new Set();
     function publishWorkspaceChange() {
         if (!workspaceChanged || disposed) return;
         workspaceChanged = false;
@@ -276,10 +276,20 @@ async function startSerialPlotterApplication() {
     }
     function scheduleWorkspaceReplay() { replayWorkspace = true; scheduleSourceUi(); }
     function workspaceAlignmentScope() {
-        return workspaceChannels.requiredSources(widgets?.widgets.values() ?? [], historySources);
+        return workspaceChannels.requiredColumns(widgets?.widgets.values() ?? [], historySources, historyChannels);
     }
     function workspaceAlignmentInputs(scope = workspaceAlignmentScope()) {
-        return allConnections().filter(({ settings }) => scope.has(settings.id));
+        return allConnections().flatMap(connection => {
+            const workspaceColumns = scope.get(connection.settings.id);
+            return workspaceColumns ? [{ ...connection, workspaceColumns }] : [];
+        });
+    }
+    function expandsWorkspaceScope(scope, previous) {
+        for (const [id, columns] of scope) {
+            const priorColumns = previous?.get(id);
+            if (!priorColumns || [...columns].some(channel => !priorColumns.has(channel))) return true;
+        }
+        return false;
     }
     function scheduleWorkspaceScopeCheck() {
         if (!workspaceChannels.mappings.length) return;
@@ -382,7 +392,7 @@ async function startSerialPlotterApplication() {
             if (alignmentReplay && alignmentReplay.definitions !== workspaceChannels.settings.channelDefinitions)
                 restartAlignmentReplay(undefined, alignmentReplay.scoped);
             const previous = alignmentReplay?.scope ?? workspaceScope;
-            const expanding = previous && [...scope].some(id => !previous.has(id));
+            const expanding = previous && expandsWorkspaceScope(scope, previous);
             if (expanding && (alignmentReplay?.scope || !alignmentReplay && (service.paused || workspaceChannels.numericSource.frames.active)))
                 restartAlignmentReplay(alignmentReplay?.capture.settings, alignmentReplay?.scoped ?? true);
             workspaceScopeDirty = false;
@@ -397,7 +407,7 @@ async function startSerialPlotterApplication() {
             const replay = alignmentReplay?.capture, capture = replay ?? workspaceChannels;
             if (replay) {
                 if (replay.capacity !== workspaceChannels.capacity) replay.resize(workspaceChannels.capacity);
-                const scopeChanged = !alignmentReplay.scope || expanding || scope.size !== alignmentReplay.scope.size;
+                const scopeChanged = !alignmentReplay.scope || expanding || expandsWorkspaceScope(alignmentReplay.scope, scope);
                 if (scopeChanged) alignmentReplay.targets = null;
                 alignmentReplay.scope = scope;
                 alignmentReplay.targets ??= alignmentScanTargets(inputs, replay);
@@ -1539,24 +1549,24 @@ async function startSerialPlotterApplication() {
         return targetFrames.nearestTimestampIndex(targetTime);
     }
     function prepareWorkspaceNavigation(widget, channels) {
-        const required = workspaceAlignmentScope();
-        if (widget.capture === workspaceChannels && channels != null) {
-            if (channels === -1) for (const { sourceId } of workspaceChannels.mappings) required.add(sourceId);
-            else for (const index of channels) {
-                const mapping = workspaceChannels.mappings[index];
-                if (mapping) required.add(mapping.sourceId);
-            }
-        }
+        const searchChannels = widget.capture !== workspaceChannels || channels == null ? [] : channels === -1
+            ? workspaceChannels.mappings.map((_, index) => index) : channels;
+        const navigationSources = new Set();
         // A jump is applied to all charts. Standalone charts need a synchronized
         // history only if their clock differs from the ordinary receive clock.
         const mapped = new Set(workspaceChannels.mappings.map(entry => entry.sourceId));
         for (const { settings } of widgets.widgets.values()) {
             const id = settings.connectionSource ?? 'primary';
-            if (mapped.has(id) && projectsNavigationTime(id)) required.add(id);
+            if (mapped.has(id) && projectsNavigationTime(id)) navigationSources.add(id);
         }
-        const missing = [...required].filter(id => !workspaceScope?.has(id));
-        if (!missing.length) return null;
-        for (const id of missing) historySources.add(id);
+        return prepareWorkspaceHistory(navigationSources, searchChannels);
+    }
+    function prepareWorkspaceHistory(sources, channels) {
+        const required = workspaceChannels.requiredColumns(widgets.widgets.values(),
+            [...historySources, ...sources], [...historyChannels, ...channels]);
+        if (!expandsWorkspaceScope(required, workspaceScope)) return null;
+        for (const id of sources) historySources.add(id);
+        for (const channel of channels) historyChannels.add(channel);
         if (!alignmentReplay) restartAlignmentReplay(undefined, true);
         if (!historyScopeWaiter) {
             let resolve;
@@ -1847,7 +1857,14 @@ async function startSerialPlotterApplication() {
         if (exporting || disposed) return false;
         const options = widgetExportView.read(), format = options.format;
         const active = widgets.active, engine = active?.capture.dataEngine;
-        const selected = widgetSelectionForFormat(format, true);
+        let selected = widgetSelectionForFormat(format, true);
+        if ((format === 'csv' || format === 'engine-text') && active?.capture === workspaceChannels && selected?.channelIndices?.length) {
+            const preparation = prepareWorkspaceHistory([], selected.channelIndices);
+            if (preparation) {
+                if (!await preparation || active !== widgets.active || exporting || disposed) return false;
+                selected = widgetSelectionForFormat(format, true);
+            }
+        }
         if (widgetExportIssue(format, selected)) return false;
         if (format === 'svg') {
             let svg;
@@ -2436,6 +2453,7 @@ async function startSerialPlotterApplication() {
         syncExportAvailability();
         if (!paused) {
             historySources.clear();
+            historyChannels.clear();
             if (historyScopeWaiter && alignmentReplay?.scoped) cancelAlignmentReplay();
             else resolveHistoryScope(false);
             finishPauseDrain(); scheduleSourceUi();
@@ -2472,6 +2490,7 @@ async function startSerialPlotterApplication() {
         for (const { capture } of connectionSources.values()) capture.clear();
         workspaceChannels.clear();
         historySources.clear();
+        historyChannels.clear();
         finishPauseDrain();
         workspaceChannels.pauses.length = 0;
         visibilityPauses.length = 0;
@@ -2612,6 +2631,7 @@ async function startSerialPlotterApplication() {
         finishPauseDrain();
         cancelAlignmentReplay();
         historySources.clear();
+        historyChannels.clear();
         const wasRestoring = restoring, revision = ++importRevision; restoring = true;
         try {
             for (const source of allConnections()) if (source.pending && !source.connected)
