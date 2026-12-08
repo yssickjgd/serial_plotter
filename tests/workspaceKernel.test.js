@@ -223,6 +223,18 @@ test('source-backed workspace shares retained raw values and transports no dupli
     assert.deepEqual(Array.from(frames.rawEvents(0)).slice(-2).map(event => event.value), [24, 29]);
     assert.equal(frames.rawEvents(0).at(-1).origin.breakBefore, true);
     assert.equal(frames.rawEvents(0).at(-1).sampleSection, frames.rawEvents(0).at(-2).sampleSection);
+    const raw = primary.connection.capture.dataEngine.arraySource.frames;
+    const copy = raw.copyChannel, copied = [];
+    raw.copyChannel = function(channel, start, end) {
+        copied.push([channel, start, end]);
+        return copy.call(this, channel, start, end);
+    };
+    const trace = frames._readRawTrace(0, 1000, 1026);
+    const events = frames.rawEvents(0);
+    events.range = undefined;
+    assert.deepEqual(trace, frames._readRawTrace(0, 1000, 1026));
+    assert.ok(trace.values.includes(NaN), 'the explicit discontinuity remains visible');
+    assert.deepEqual(copied, [[0, 0, 27]], 'the visible source span uses one bounded column copy');
 });
 
 test('workspace requests capture columns by reference and retries retained samples after a stale read', async () => {

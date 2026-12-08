@@ -881,6 +881,41 @@ test('source-backed dense missing samples split native Welch runs', t => {
     assert.equal(view.spectra[0].blocks, 2);
 });
 
+test('cross-source pairing reuses nearby source observations without changing recovered values and cuts', t => {
+    const { CaptureHistory } = require('../captureHistory');
+    const ids = ['primary', 'serial-1'];
+    const capture = new WorkspaceChannelCapture({ mappings: ids.map((sourceId, index) => ({
+        sourceId, channelId: 'raw:0', number: 1, name: 'CH' + index, color: '#123abc'
+    })), methods: { primary: 'spline', 'serial-1': 'linear' }, holdMs: 10, waitMs: 0 }, 128, { sourceBacked: true });
+    t.after(() => capture.dispose());
+    let reads = 0;
+    const sources = ids.map((id, index) => {
+        const frames = new FrameBuffer(1, 128);
+        for (let i = 0; i < 64; i++) frames.append([i === 24 ? NaN : Math.sin(i / 3 + index)],
+            Uint8Array.of(i), '', i + 1, 1000 + 2 * i + index, { byteOffset: i, endByte: i + 1 });
+        const getValue = frames.getValue;
+        frames.getValue = function(...args) { reads++; return getValue.apply(this, args); };
+        return { settings: { id }, capture: { epoch: 1, history: new CaptureHistory(),
+            dataEngine: { mode: 'Data_Array', arraySource: { frames, generation: 1 }, globals: {} } } };
+    });
+    capture.collect(sources, 2000);
+    const frames = capture.numericSource.frames, pair = { x: 0, y: 1 };
+    frames.sourceHistories.get('primary').at(28).origin.breakBefore = true;
+    for (const channel of [0, 1]) assert.equal(frames.rawEvents(channel).length, 63);
+    reads = 0;
+    const actual = points(frames, pair, 0, frames.length, {});
+    const optimizedReads = reads;
+    const copy = frames.copyChannel;
+    frames.copyChannel = (channel, start, end) => Float64Array.from({ length: end - start },
+        (_, i) => frames.getValue(channel, start + i));
+    const reference = points(frames, pair, 0, frames.length, {});
+    frames.copyChannel = copy;
+    assert.deepEqual(actual, reference);
+    assert.ok(actual.some(row => row[3] && row[2] > actual[0][2]), 'an explicit cut remains visible');
+    assert.ok(actual.some(row => row[4]), 'recovered samples remain marked');
+    assert.ok(optimizedReads < 4 * 128, `nearby observations were re-read ${optimizedReads} times`);
+});
+
 test('direct PCM trajectory retains matching sample pairs across an explicit discontinuity', () => {
     const frames = new FrameBuffer(2, 5);
     frames.appendAudio([Float32Array.of(1, 2, 3), Float32Array.of(11, 12, 13)], 100, 1, 1);

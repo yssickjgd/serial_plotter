@@ -192,6 +192,33 @@
             const count = this.length;
             if (offset < 0) offset += count;
             if (!(offset >= 0 && offset < count)) return undefined;
+            return this.readAt(offset);
+        }
+
+        readAt(offset) {
+            const { lane } = this;
+            const skippedIndex = this.skippedAt(offset);
+            const event = lane.at(offset + skippedIndex - this.skippedFirst);
+            return { ...event, value: lane.valueAt(this.channel, event) };
+        }
+
+        readView() {
+            const length = this.length, cache = new Array(64);
+            const last = length ? this.readAt(length - 1) : undefined;
+            // A bulk interpolation revisits the same few observations and the lane tail.
+            // The view only lives during one synchronous read, before the source ring can change.
+            return { length, at: index => {
+                if (index < 0) index += length;
+                if (!(index >= 0 && index < length)) return undefined;
+                if (index === length - 1) return last;
+                const slot = index % cache.length;
+                let entry = cache[slot];
+                if (entry?.index !== index) cache[slot] = entry = { index, event: this.readAt(index) };
+                return entry.event;
+            } };
+        }
+
+        skippedAt(offset) {
             const { lane, skipped, skippedFirst } = this;
             const target = lane.firstOrdinal + offset;
             let low = skippedFirst, high = skipped.length;
@@ -199,8 +226,29 @@
                 const mid = (low + high) >>> 1;
                 if (skipped[mid] - (mid - skippedFirst) <= target) low = mid + 1; else high = mid;
             }
-            const event = lane.at(offset + low - skippedFirst);
-            return { ...event, value: lane.valueAt(this.channel, event) };
+            return low;
+        }
+
+        *range(start, end) {
+            if (start >= end) return;
+            const { lane, skipped, skippedFirst, channel } = this;
+            const first = lane.firstOrdinal;
+            let nextSkip = this.skippedAt(start);
+            let ordinal = first + start + nextSkip - skippedFirst;
+            const { frames } = lane;
+            const from = lane.at(ordinal - first).frameIndex;
+            const last = lane.at(end - 1 + this.skippedAt(end - 1) - skippedFirst).frameIndex;
+            const base = frames.frameOrdinalAt(0);
+            // Preserve sparse reads without copying the unrelated samples between them.
+            const column = lane.generation === lane.source.generation && frames === lane.source.frames &&
+                from >= base && last >= from && last < base + frames.length && last - from + 1 <= 2 * (end - start)
+                ? frames.copyChannel?.(channel, from - base, last - base + 1) : null;
+            for (let index = start; index < end; index++, ordinal++) {
+                while (skipped[nextSkip] === ordinal) { nextSkip++; ordinal++; }
+                const event = lane.at(ordinal - first);
+                const value = event.origin ? column?.[event.frameIndex - from] ?? lane.valueAt(channel, event) : NaN;
+                yield { ...event, value };
+            }
         }
 
         *[Symbol.iterator]() {
@@ -442,8 +490,8 @@
         }
 
         // A late observation can appear on its original curve without revising published grid values.
-        _estimate(channel, time, includeLate = false, cursor, deadline = Infinity) {
-            const list = this.rawEvents?.(channel) ?? this.events.get(channel);
+        _estimate(channel, time, includeLate = false, cursor, deadline = Infinity,
+            list = cursor?.events ?? this.rawEvents?.(channel) ?? this.events.get(channel)) {
             if (!list?.length) return null;
             const available = includeLate || list.at(-1).sealedThrough < time ? list.length
                 : eventBoundary(list, time, list.length, false, cursor?.available);
@@ -508,11 +556,13 @@
 
         _historyEvent(channel, time, cursor) {
             const committed = this._estimate(channel, time, false, cursor);
-            if (committed || !((this.rawEvents?.(channel) ?? this.events.get(channel))?.at(-1)?.sealedThrough >= time)) return committed;
+            if (committed) return committed;
+            const list = cursor?.events ?? this.rawEvents?.(channel) ?? this.events.get(channel);
+            if (!(list?.at(-1)?.sealedThrough >= time)) return committed;
             // An RX batch can be timestamped on time but reach the page late.
             // Repair missing historical raw samples while retaining committed formula inputs.
             const waitMs = this._samplingRule(time)?.waitMs ?? this.waitMs;
-            return this._estimate(channel, time, true, undefined, time + waitMs);
+            return this._estimate(channel, time, true, undefined, time + waitMs, list);
         }
 
         getValue(channel, index) {
@@ -524,7 +574,9 @@
         copyChannel(channel, start = 0, end = this.length) {
             if (channel < 0 || channel >= this.rawChannelCount) return super.copyChannel(channel, start, end);
             const first = Math.max(0, start), last = Math.min(this.length, end);
-            const values = new Float64Array(Math.max(0, last - first)), cursor = {};
+            const values = new Float64Array(Math.max(0, last - first));
+            if (!values.length) return values;
+            const cursor = { events: this.rawEvents?.(channel)?.readView?.() };
             for (let offset = 0; offset < values.length; offset++)
                 values[offset] = this._historyEvent(channel, this.timestampAt(first + offset), cursor)?.value ?? NaN;
             return values;
@@ -690,8 +742,10 @@
             };
             let previous = start ? entries.at(start - 1) : undefined;
             if (!entries.at(start)?.origin?.missingBefore) syntheticStart = boundary(previous, entries.at(start), first);
+            const sequential = entries.range?.(start, end);
             for (let i = start; i < end; i++) {
-                const entry = entries.at(i), time = sampleTime(entry), origin = entry.origin;
+                const entry = sequential ? sequential.next().value : entries.at(i);
+                const time = sampleTime(entry), origin = entry.origin;
                 const repaired = origin?.missingBefore && fillMissing(previous, entry);
                 if (!repaired && length && breaks(previous, entry, time)) append(time, NaN);
                 append(time, entry.value);

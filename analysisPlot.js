@@ -118,7 +118,8 @@
         const xs = frames.copyChannel?.(pair.x, start, end), ys = pair.y === pair.x ? xs : frames.copyChannel?.(pair.y, start, end);
         const events = [...new Set([pair.x, pair.y])].filter(c => native(frames, c)).map(channel => {
             const list = nativeChannelEvents(frames, channel);
-            return { list, cursor: eventBound(list, frames.timestampAt(start)) };
+            const cursor = eventBound(list, frames.timestampAt(start));
+            return { list, cursor, previous: cursor ? list.at(cursor - 1) : null, next: list.at(cursor) };
         });
         const sections = gridOnly ? frames.segments : null;
         const cuts = frameSampleCuts(frames, start, end);
@@ -132,13 +133,14 @@
             if (cuts[cut] === index - start) { cut++; gap = true; }
             let recovered = false;
             for (const lane of events) {
-                while (lane.cursor < lane.list.length) {
-                    const event = lane.list.at(lane.cursor);
+                while (lane.next) {
+                    const event = lane.next;
                     if (eventTime(event) > time) break;
                     if (event.origin?.breakBefore || !finite(event.value)) gap = true;
-                    lane.cursor++;
+                    lane.previous = event;
+                    lane.next = lane.list.at(++lane.cursor);
                 }
-                const prev = lane.cursor ? lane.list.at(lane.cursor - 1) : null;
+                const prev = lane.previous;
                 if (!prev?.origin || Math.abs(eventTime(prev) - time) > 1e-8) recovered = true;
             }
             if (frames.segments) {
