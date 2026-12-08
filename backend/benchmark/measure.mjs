@@ -2,9 +2,12 @@ export async function runInBrowser(options) {
     const S = globalThis.SerialPlotter, app = S.application;
     const { workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
-        webTrial, stftWindow, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource } = options;
+        webTrial, stftWindow, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource, verifyHistory, profileOriginUs,
+        liveCapture, stftTransport } = options;
     const paired = webTrial ? null : await app.python.bind(location.origin, accessCode);
     if (!webTrial && paired.engine !== engine) throw new Error('Paired backend selected ' + paired.engine);
+    if (stftTransport === 'http') app.python.stftReadSocket = false;
+    if (stftTransport === 'websocket' && !app.python.stftReadSocket) throw new Error('Backend did not advertise STFT over WebSocket');
     if (workspaceRelay) app.python.workspaceCaptureReads = false;
     app.applyConfig(workspace);
     const pcm = app.serialSources.get(pcmSource).capture;
@@ -18,8 +21,12 @@ export async function runInBrowser(options) {
         return response.json();
     };
     if (backendCapture) {
-        document.getElementById('btn-connect').click();
         const sourceIds = ['primary', secondSerial, pcmSource];
+        // Only those three drivers are backed by the recording. Saved layouts
+        // can contain additional sources used outside this replay.
+        for (const [id, source] of app.serialSources)
+            if (!sourceIds.includes(id)) source.connectionUnavailable = true;
+        document.getElementById('btn-connect').click();
         const deadline = performance.now() + 5000;
         while (!sourceIds.every(id => app.python.sources.get(id)?.connected)) {
             if (performance.now() > deadline) throw new Error('Replay sources failed to connect');
@@ -43,12 +50,17 @@ export async function runInBrowser(options) {
 
     const watch = app.widgets.widgets.get(waveletId).view;
     const fftView = app.widgets.widgets.get('wave-26').view;
+    const xy = workerProfile && [...app.widgets.widgets.values()].find(widget => widget.view.spectral)?.view;
+    const xyUpdate = xy?.updateSpectra, xyRender = xy?.renderNow;
+    const waveformStages = workerProfile ? [...app.widgets.widgets.values()].filter(widget => widget.type === 'wave')
+        .map(widget => ({ id: widget.id, view: widget.view, restore: [], timings: {} })) : [];
     const mixedViews = workspace.widgets.filter(widget =>
         widget.type === 'wave' && widget.settings.connectionSource === 'workspace').map(({ id }) =>
         ({ id, view: app.widgets.widgets.get(id)?.view })).filter(({ view }) => view?.displayMode === 'time');
     const mixedLags = mixedViews.map(({ id, view }) => ({ id, view, draw: view.draw,
         collectSeries: view._collectWindowSeries, prepareLiveFrame: view._prepareLiveTimeFrame,
         synchronizedMs: [], paintedMs: [], sampleLagMs: [], renderMs: [], collectSeriesMs: [], prepareLiveFrameMs: [],
+        publishToDrawMs: [], replyToDrawMs: [], stalePreparedDraws: 0,
         lastSample: NaN, updates: 0 }));
     const widgetNames = [...app.widgets.widgets.keys()];
     const visible = () => [...app.widgets.widgets.values()]
@@ -71,6 +83,17 @@ export async function runInBrowser(options) {
         name, bytes: capture.stats.rxBytes, frames: source.parser.frameCount,
         errors: source.parser.failCount ?? 0, retained: source.frames.length
     }));
+    const diagnostics = async () => {
+        const { header } = await app.python.request({ cmd: 'capture-diagnostics' });
+        const { queue, capture, sources } = header;
+        return { queue, capture, sources: Object.fromEntries(Object.entries(sources)
+            .map(([id, { state, driver, capture }]) => [id, { state, driver, capture }])) };
+    };
+    const waitFor = async (condition, message, timeout = 10000) => {
+        const deadline = performance.now() + timeout;
+        while (!condition() && performance.now() < deadline) await new Promise(resolve => requestAnimationFrame(resolve));
+        if (!condition()) throw new Error(message);
+    };
     const period = 1000 * pcmBlock / pcmRate;
     let worker;
     if (!backendCapture) {
@@ -102,24 +125,93 @@ export async function runInBrowser(options) {
         const analysisJobs = new Map();
         const workspaceExchanges = [], currentExchanges = new Map(), serialReadyLagMs = [[], []];
         const browserWorkerEntries = [], workspaceSourceCounts = new Map();
-        let fetchProfile, resourceNumber = 0;
+        const xyPrepareMs = [], xyLagMs = [], stftReads = [], stftReplies = new Map(), stftReadyToPaintMs = [];
+        const stftSocket = { turnaround: [], replyToBrowser: [], server: [], fallback: 0 };
+        let xyPainted = NaN, xyUpdates = 0, fetchProfile, resourceNumber = 0;
+        for (const { view, restore, timings } of waveformStages) {
+            for (const [method, label] of Object.entries({ _renderFrame: 'frame', _collectWindowSeries: 'read',
+                _prepareTracePoints: 'simplify', _drawTrace2D: 'trace2d', _drawGrid2D: 'grid2d', _drawXAxisLabels: 'xLabels',
+                _drawAxisText: 'tickText', _buildSummary: 'summary' })) {
+                const original = view[method], times = timings[label] = [];
+                view[method] = function(...args) {
+                    const start = performance.now(), result = original.apply(this, args);
+                    if (active(start)) times.push(performance.now() - start);
+                    return result;
+                };
+                restore.push(() => { view[method] = original; });
+            }
+            if (view.gpuRenderer) {
+                const { gpuRenderer } = view, render = gpuRenderer.render, times = timings.gpu = [];
+                gpuRenderer.render = function(...args) {
+                    const start = performance.now(), result = render.apply(this, args);
+                    if (active(start) && result) times.push(performance.now() - start);
+                    return result;
+                };
+                restore.push(() => { gpuRenderer.render = render; });
+            }
+        }
         if (workerProfile) {
             S.onBrowserWorkerTiming = entry => browserWorkerEntries.push(entry);
             performance.setResourceTimingBufferSize(32768);
             app.python.fetchRequest = function(url, ...args) {
                 if (!fetchProfile) return fetchRequest.call(this, url, ...args);
+                const profile = fetchProfile;
                 const tagged = new URL(url);
-                tagged.searchParams.set('benchmarkWorkspace', String(++resourceNumber));
-                fetchProfile.resource = tagged.href;
-                return fetchRequest.call(this, tagged, ...args);
+                tagged.searchParams.set('benchmarkRequest', String(++resourceNumber));
+                profile.resource = tagged.href;
+                const pending = fetchRequest.call(this, tagged, ...args);
+                if (profile.live === undefined) return pending;
+                return pending.then(response => {
+                    profile.headersDelivered = performance.now();
+                    const read = response.arrayBuffer.bind(response);
+                    response.arrayBuffer = async () => {
+                        const buffer = await read();
+                        profile.bodyDelivered = performance.now();
+                        return buffer;
+                    };
+                    return response;
+                });
             };
+            if (xy) {
+                xy.updateSpectra = function(...args) {
+                    const before = this.spectrumRequest, started = performance.now();
+                    const result = xyUpdate.apply(this, args);
+                    if (active(started) && this.spectrumRequest && this.spectrumRequest !== before)
+                        xyPrepareMs.push(performance.now() - started);
+                    return result;
+                };
+                xy.renderNow = function(...args) {
+                    const before = this.completedDraws, result = xyRender.apply(this, args);
+                    if (this.completedDraws !== before && active(performance.now())) {
+                        const times = this.spectra.filter(spectrum => spectrum.blocks >= 2).map(spectrum => {
+                            const window = this.spectrumProgress.get(spectrum.pair);
+                            if (!window) return NaN;
+                            const nativeEnd = window.bounds.nativeEnds?.[0];
+                            if (nativeEnd === undefined) return window.bounds.last;
+                            const event = S.AnalysisSamples.nativeChannelEvents(this.frames, window.pair.x)?.at(nativeEnd - 1);
+                            return event?.traceTime ?? event?.timestamp;
+                        }).filter(Number.isFinite);
+                        const latest = times.length ? Math.min(...times) : NaN;
+                        if (Number.isFinite(latest) && (!Number.isFinite(xyPainted) || latest > xyPainted)) {
+                            xyPainted = latest;
+                            xyUpdates++;
+                        }
+                    }
+                    return result;
+                };
+            }
             S.WorkspaceSyncClient.prototype.exchange = async function(capture, state, connections, ...args) {
+                const frames = capture.numericSource.frames, version = frames.version;
                 const profile = { started: performance.now(), requests: 0, inputPending: 0 };
                 currentExchanges.set(state.key, profile);
                 const inputs = workspaceOmitSource ? connections?.filter(({ settings }) => settings.id !== workspaceOmitSource) : connections;
                 try { return await exchange.call(this, capture, state, inputs, ...args); }
                 finally {
                     profile.finished = performance.now();
+                    if (frames.version !== version) for (const item of mixedLags) {
+                        if (item.view.frames === frames) item.published = { version: frames.version, at: profile.finished,
+                            reply: profile.replied };
+                    }
                     currentExchanges.delete(state.key);
                     if (profile.requests && active(profile.started)) workspaceExchanges.push(profile);
                 }
@@ -131,7 +223,7 @@ export async function runInBrowser(options) {
                 return result;
             };
             for (const item of mixedLags) {
-                item.view._collectWindowSeries = timeViewCall(item.collectSeries, item.collectSeriesMs);
+                item.view._collectWindowSeries = timeViewCall(item.view._collectWindowSeries, item.collectSeriesMs);
                 if (item.prepareLiveFrame)
                     item.view._prepareLiveTimeFrame = timeViewCall(item.prepareLiveFrame, item.prepareLiveFrameMs);
                 item.view.draw = function(...args) {
@@ -145,6 +237,13 @@ export async function runInBrowser(options) {
                     const last = axis.first + lastX * (axis.last - axis.first) / state.plotW;
                     if (active(started)) {
                         item.renderMs.push(performance.now() - started);
+                        const version = args[0]?.version ?? this.frames.version;
+                        if (version !== this.frames.version) item.stalePreparedDraws++;
+                        if (item.published?.version === version) {
+                            item.publishToDrawMs.push(performance.now() - item.published.at);
+                            if (Number.isFinite(item.published.reply)) item.replyToDrawMs.push(performance.now() - item.published.reply);
+                            item.published = null;
+                        }
                         if (!Number.isFinite(item.lastSample) || last > item.lastSample) item.updates++;
                     }
                     item.lastSample = last;
@@ -156,13 +255,17 @@ export async function runInBrowser(options) {
         app.python.runAnalysis = async function(task, ...args) {
             const collect = task.kind === 'workspace-sync' && task.operation === 'collect';
             const profile = collect && currentExchanges.get(task.key);
+            const started = performance.now();
+            const stft = workerProfile && task.kind === 'spectrogram-read' && active(started)
+                ? { started, live: Number.isFinite(task.latestFirst) } : null;
             if (profile) {
                 profile.submitted ??= performance.now();
                 profile.requests++;
                 profile.inputPending += Number(Boolean(task.inputPending));
                 if (active(profile.submitted)) for (const source of task.sources ?? []) {
-                    const count = workspaceSourceCounts.get(source.id) ?? { requests: 0, referencedFrames: 0 };
+                    const count = workspaceSourceCounts.get(source.id) ?? { requests: 0, referencedFrames: 0, maxColumns: 0 };
                     count.requests++;
+                    count.maxColumns = Math.max(count.maxColumns, (source.workspaceColumns ?? source.columns)?.length ?? 0);
                     if (source.captureRead) count.referencedFrames += source.captureRead.end - source.captureRead.first;
                     workspaceSourceCounts.set(source.id, count);
                 }
@@ -171,10 +274,16 @@ export async function runInBrowser(options) {
                 ? task.sources?.reduce((count, source) => count +
                     (source.captureRead ? source.captureRead.end - source.captureRead.first : 0), 0) : 0;
             try {
-                fetchProfile = profile;
+                fetchProfile = stft || profile;
                 const work = runAnalysis.call(this, task, ...args);
                 fetchProfile = null;
                 const reply = await work;
+                if (stft) {
+                    stft.replied = performance.now();
+                    stftReads.push(stft);
+                    if (stft.live && reply.columns?.some(column => column.first === task.latestFirst))
+                        stftReplies.set(task.latestFirst, stft.replied);
+                }
                 referencedFrames += direct || 0;
                 return reply;
             } catch (error) {
@@ -189,8 +298,12 @@ export async function runInBrowser(options) {
             if (!analysisJobs.has(entry.kind)) analysisJobs.set(entry.kind, []);
             analysisJobs.get(entry.kind).push(entry);
         };
-        const newestOrdinal = time => Math.min(sourceBlocks,
-            Math.max(0, Math.floor((time - inputStarts) / period))) * pcmBlock - 1;
+        const newestOrdinal = time => {
+            if (!liveCapture) return Math.min(sourceBlocks, Math.max(0, Math.floor((time - inputStarts) / period))) * pcmBlock - 1;
+            const { frames } = pcm.dataEngine.pcmSource, last = frames.length - 1;
+            const age = Math.max(0, performance.timeOrigin + time - frames.timestampAt(last));
+            return frames.frameOrdinalAt(last) + age * pcmRate / 1000;
+        };
         let deliveredPcm = 0;
         let completeInput;
         const inputComplete = new Promise(resolve => { completeInput = resolve; });
@@ -207,14 +320,22 @@ export async function runInBrowser(options) {
         let maxColumnCoverage = 0, firstNearFullWindowMs = null, currentFullWindow;
         const coverages = [], interiorMissingColumns = [], unavailableRightColumns = [];
         const lags = [], tailLags = [], inputLagMs = [], paintCellLagMs = [], frameGaps = [], paintMs = [], computeMs = [], roundTripMs = [], longTasks = [];
+        const profiledLongTasks = [];
         const requestTransitMs = [], replyTransitMs = [], serverHandlingMs = [], requestBytes = [];
         const plottedBackends = new Set(), badGrids = new Set(), waveletErrors = new Set();
         app.python.request = async function(header, ...args) {
             const start = performance.now();
             const profile = header.cmd === 'wavelet' && active(start);
-            if (profile) header = { ...header, clientSentMs: performance.timeOrigin + start };
+            const socketStft = workerProfile && header.cmd === 'spectrogram-read' && active(start);
+            if (profile || socketStft) header = { ...header, clientSentMs: performance.timeOrigin + start };
             try {
                 const reply = await request.call(this, header, ...args);
+                if (socketStft) {
+                    const finish = performance.now();
+                    stftSocket.turnaround.push(finish - start);
+                    stftSocket.replyToBrowser.push(performance.timeOrigin + finish - reply.header.serverReplyMs);
+                    stftSocket.server.push(reply.header.computeMs);
+                }
                 if (profile) {
                     const finish = performance.now(), meta = reply.header;
                     roundTripMs.push(finish - start);
@@ -225,6 +346,7 @@ export async function runInBrowser(options) {
                 }
                 return reply;
             } catch (error) {
+                if (socketStft && error.code === 'spectrogram-read-http') stftSocket.fallback++;
                 if (header.cmd === 'wavelet' && active(start)) waveletErrors.add(String(error));
                 throw error;
             }
@@ -254,6 +376,11 @@ export async function runInBrowser(options) {
             lastCell = cell;
             lastWindowTail = snapshot.lastColumnEnd - 1;
             if (active(start)) {
+                const first = snapshot.lastColumnEnd - this.spectrogram.stream.windowPoints;
+                if (stftReplies.has(first)) {
+                    stftReadyToPaintMs.push(performance.now() - stftReplies.get(first));
+                    for (const key of stftReplies.keys()) if (key <= first) stftReplies.delete(key);
+                }
                 updates++;
                 publishedColumns += advanced;
                 paintCellLagMs.push(1000 * (newestOrdinal(start) - cell) / pcmRate);
@@ -271,7 +398,12 @@ export async function runInBrowser(options) {
             return returned;
         };
         observer = new PerformanceObserver(list => {
-            for (const entry of list.getEntries()) if (active(entry.startTime)) longTasks.push(entry.duration);
+            for (const entry of list.getEntries()) if (active(entry.startTime)) {
+                longTasks.push(entry.duration);
+                if (Number.isFinite(profileOriginUs)) profiledLongTasks.push({
+                    startUs: profileOriginUs + entry.startTime * 1000, durationUs: entry.duration * 1000
+                });
+            }
         });
         observer.observe({ type: 'longtask' });
         function probe(now) {
@@ -295,7 +427,9 @@ export async function runInBrowser(options) {
                     if (Number.isFinite(currentFullWindow.right)) unavailableRightColumns.push(currentFullWindow.right);
                 }
                 inputLagMs.push(1000 * (newestOrdinal(now) - deliveredPcm + 1) / pcmRate);
-                const newestTime = inputEpoch + 1000 * newestOrdinal(now) / pcmRate;
+                const newestTime = liveCapture ? performance.timeOrigin + now :
+                    inputEpoch + 1000 * newestOrdinal(now) / pcmRate;
+                if (Number.isFinite(xyPainted)) xyLagMs.push(Math.max(0, newestTime - xyPainted));
                 if (workerProfile) serialReadyLagMs.forEach((values, i) => {
                     const { frames } = sources[i][2];
                     const received = frames.timestampAt(frames.length - 1);
@@ -324,9 +458,9 @@ export async function runInBrowser(options) {
         frameHandle = requestAnimationFrame(probe);
         let scheduledSerialBytes;
         if (worker) worker.postMessage({ start: inputEpoch });
-        else ({ scheduledSerialBytes } = await benchmarkRequest('start', { epochMs: inputEpoch }));
+        else if (!liveCapture) ({ scheduledSerialBytes } = await benchmarkRequest('start', { epochMs: inputEpoch }));
         await new Promise(resolve => setTimeout(resolve, measureEnds - performance.now()));
-        await Promise.race([inputComplete, new Promise(resolve => setTimeout(resolve, 1000))]);
+        if (!liveCapture) await Promise.race([inputComplete, new Promise(resolve => setTimeout(resolve, 1000))]);
         if (scheduledSerialBytes) {
             const receivedAllSerial = () => counters().slice(0, 2)
                 .every(({ bytes }, index) => bytes >= scheduledSerialBytes[index]);
@@ -337,7 +471,9 @@ export async function runInBrowser(options) {
                 throw new Error('The replay did not deliver its exact serial byte count');
         }
         if (workerError) throw new Error(workerError);
-        if (deliveredPcm !== sourceBlocks * pcmBlock) throw new Error('The replay did not deliver its complete input');
+        if (stftTransport === 'websocket' && !stftSocket.turnaround.length && workerProfile)
+            throw new Error('No live STFT replies were received over WebSocket during the measured interval');
+        if (!liveCapture && deliveredPcm !== sourceBlocks * pcmBlock) throw new Error('The replay did not deliver its complete input');
         if (!webTrial && app.python.state !== 'bound') throw new Error('Backend disconnected during replay');
         const expected = webTrial ? 'worker/stft' : nodeBackend ? 'node/stft' : 'python/stft';
         if (plottedBackends.size !== 1 || !plottedBackends.has(expected))
@@ -352,6 +488,8 @@ export async function runInBrowser(options) {
             await new Promise(resolve => requestAnimationFrame(resolve));
         const probeColumn = stream.columns.get(probeStart);
         if (!probeColumn) throw new Error('The end-of-input STFT probe did not arrive');
+        const finalCounters = counters(), finalPcm = deliveredPcm;
+        const hardware = liveCapture ? await diagnostics() : null;
 
         const summary = values => {
             const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
@@ -378,6 +516,40 @@ export async function runInBrowser(options) {
             .filter(entry => entry.name.startsWith(location.origin + '/api/v3/analysis') && active(entry.startTime) &&
                 entry.requestStart > 0 && entry.responseEnd > 0) : [];
         const resourceByUrl = new Map(resourceEntries.map(entry => [entry.name, entry]));
+        const stftStages = reads => {
+            const stage = get => summary(reads.map(read => get(read, resourceByUrl.get(read.resource))));
+            return { totalMs: stage(read => read.replied - read.started),
+                beforeRequestMs: stage((read, resource) => resource?.requestStart - read.started),
+                requestToHeadersMs: stage((read, resource) => resource?.responseStart - resource?.requestStart),
+                serverMs: stage((read, resource) => resource?.serverTiming.find(timing => timing.name === 'analysis')?.duration),
+                bodyMs: stage((read, resource) => resource?.responseEnd - resource?.responseStart),
+                responseToResultMs: stage((read, resource) => read.replied - resource?.responseEnd),
+                headersToCallbackMs: stage((read, resource) => read.headersDelivered - resource?.responseStart),
+                responseToBodyCallbackMs: stage((read, resource) => read.bodyDelivered - resource?.responseEnd),
+                decodeToResultMs: stage(read => read.replied - read.bodyDelivered) };
+        };
+        let xyProbe;
+        if (xy) {
+            const sample = () => {
+                xy.resetSpectrum();
+                xy.renderNow(true);
+                return xy.spectra.map(({ pair, samples, recovered, fftSize, blocks, rate, values }) =>
+                    ({ x: pair.x, y: pair.y, samples, recovered, fftSize, blocks, rate, values: Array.from(values) }));
+            };
+            xyProbe = sample();
+            const frames = xy.frames, originalCopy = frames.copyChannel;
+            if (frames.sourceHistories?.size && originalCopy && !Object.hasOwn(frames, 'copyChannel')) {
+                frames.copyChannel = (channel, start, end) => Float64Array.from({ length: end - start },
+                    (_, index) => frames.getValue(channel, start + index));
+                try {
+                    const scalar = sample();
+                    if (!xyProbe.some(result => result.blocks >= 2) || JSON.stringify(scalar) !== JSON.stringify(xyProbe))
+                        throw new Error('Lissajous bulk and scalar spectrum values differ on the same retained window');
+                } finally {
+                    delete frames.copyChannel;
+                }
+            }
+        }
         coverages.sort((a, b) => a - b);
         const steadyColumnCoverage = {
             samples: coverages.length, p05: coverages[Math.ceil(.05 * coverages.length) - 1] ?? null,
@@ -404,7 +576,12 @@ export async function runInBrowser(options) {
                 return { firstPaintMs: performance.now() - timestamp, engine: computed.computeEngine ?? computed.engine ?? 'worker',
                     range: paused.coverage, rows: computed.frequencies.length, columns: computed.columns,
                     referenceCells: computed.reference.reduce((sum, value) => sum + value, 0),
-                    missingCells: computed.magnitude.reduce((sum, value) => sum + Number(!Number.isFinite(value)), 0) };
+                    missingCells: computed.magnitude.reduce((sum, value) => sum + Number(!Number.isFinite(value)), 0),
+                    coefficientProbe: {
+                        frequencies: Array.from(computed.frequencies), positions: Array.from(computed.positions ?? []),
+                        magnitude: Array.from(computed.magnitude), phase: Array.from(computed.phase ?? []),
+                        reference: Array.from(computed.reference), runs: computed.runs
+                    } };
             };
             pausedWavelet = readPaused(start);
             const before = watch.waveletDrawSnapshot;
@@ -419,12 +596,83 @@ export async function runInBrowser(options) {
             if (!moved()) throw new Error('Paused history did not paint the requested range. ' + watch.wavelet.error);
             pausedWavelet.history = readPaused(jumped);
         }
+        let history;
+        if (verifyHistory) {
+            if (webTrial || !mixedViews.length) throw new Error('History check requires a bound multi-source waveform');
+            const { id, view } = mixedViews[0];
+            app.widgets.activate(id);
+            if (!app.service.paused) document.getElementById('btn-pause').click();
+            const timeout = performance.now() + 10000;
+            while (!app.tools.canNavigate() && performance.now() < timeout)
+                await new Promise(resolve => requestAnimationFrame(resolve));
+            const widget = app.widgets.widgets.get(id), frames = widget.source.frames;
+            const channel = widget.settings.channels.findIndex(item => item?.visible);
+            let index = Math.floor(frames.length / 2), value;
+            while (index < frames.length && !Number.isFinite(value = frames.getValue(channel, index))) index++;
+            const time = frames.timestampAt(index);
+            if (!app.tools.canNavigate() || !Number.isFinite(time) || !view.jumpToFrame(index))
+                throw new Error('Could not open retained waveform history');
+            if (!(view._drawState?.aligned?.first <= time && time <= view._drawState?.aligned?.last))
+                throw new Error('Paused waveform did not paint the requested time');
+            app.tools.syncSources({ referenceId: id });
+            app.tools.selectedChannels = new Set([channel]);
+            document.getElementById('monitor-search-query').value = String(S.transformChannelValue(value, widget.settings.channels[channel]));
+            document.getElementById('monitor-search-tolerance').value = '0';
+            if (!await app.tools.requestSearch()) throw new Error('Paused waveform search did not find a retained sample');
+            const retained = widget.source.frames, position = retained.indexAtTimeBoundary(time);
+            const options = { timestamps: true, syncStates: true };
+            const row = S.synchronizedCsvRow(retained, [channel], position, options);
+            const csv = await app.python.runAnalysis({ kind: 'workspace-sync', operation: 'workspace-csv',
+                key: retained.backendWorkspaceKey, token: retained.backendCursor.token, head: retained.head,
+                start: position, end: position + 1, indices: [channel], ...options });
+            if (csv !== row || retained.getValue(channel, position) !== value)
+                throw new Error('Retained value and backend CSV disagree');
+            history = { waveform: id, retainedRows: retained.length, searchedChannel: channel + 1,
+                historicalViewport: true, searchMatch: true, csvExact: true };
+        }
+        let hardwareChecks;
+        if (liveCapture) {
+            if (pcm.dataEngine.pcmSource.sampleRate.rate !== pcmRate ||
+                finalCounters.some(({ frames }, index) => frames <= initial[index].frames))
+                throw new Error('Expected both serial inputs and the negotiated 48 kHz PCM input to advance');
+            const beforePause = counters().map(source => source.frames);
+            await new Promise(resolve => setTimeout(resolve, 650));
+            if (counters().some((source, index) => source.frames !== beforePause[index]))
+                throw new Error('Samples entered the retained buffers during manual pause');
+            const mix = mixedViews[0].view;
+            const beforeColumn = watch.waveletDrawSnapshot?.lastColumnEnd ?? -Infinity;
+            const beforeTime = mix._drawState?.aligned?.last ?? -Infinity;
+            const resume = performance.now();
+            document.getElementById('btn-pause').click();
+            await waitFor(() => counters().every((source, index) => source.frames > beforePause[index]) &&
+                watch.waveletDrawSnapshot?.result?.stft && watch.waveletDrawSnapshot.lastColumnEnd > beforeColumn &&
+                mix._drawState?.aligned?.last > beforeTime,
+            'Sources or plots did not resume after pausing');
+            const resumedMs = performance.now() - resume;
+            const liveDraws = mix.completedDraws, last = mix._drawState.aligned.last;
+            if (!mix.jumpToFrame(Math.floor(mix.frames.length / 2))) throw new Error('Could not move the live waveform into history');
+            await waitFor(() => !mix.vp.time.autoFollow && mix.completedDraws > liveDraws && mix._drawState?.aligned?.last < last,
+                'Could not paint the live waveform history');
+            const live = performance.now();
+            const previous = mix.completedDraws;
+            mix.followLatest();
+            await waitFor(() => mix.vp.time.autoFollow && mix.completedDraws > previous &&
+                mix._drawState?.traces?.some(trace => trace.points.length), 'The live waveform did not redraw after returning to the latest point');
+            const followLatestMs = performance.now() - live;
+            const oldEpoch = app.service.epoch, clear = performance.now();
+            document.getElementById('btn-clear').click();
+            await waitFor(() => app.service.epoch !== oldEpoch && counters().every(source => source.frames > 0) &&
+                watch.waveletDrawSnapshot?.result?.stft && mix._drawState?.traces?.some(trace => trace.points.length),
+            'Plots did not recover after clearing capture buffers');
+            hardwareChecks = { diagnostics: hardware, pausePreservedCounters: true, resumedMs,
+                followLatestMs, clearToPaintMs: performance.now() - clear };
+        }
         return {
             requestedEngine: engine, plottedEngine: expected, updates, steadySeconds: seconds,
             effectiveUpdatesPerSecond: updates / seconds, lastCellLagMs: summary(lags), windowTailLagMs: summary(tailLags),
             publishedColumnsPerSecond: publishedColumns / seconds,
             coefficientProbe: { first: probeStart, magnitudes: Array.from(probeColumn.magnitude), phases: Array.from(probeColumn.phase) },
-            pausedWavelet,
+            pausedWavelet, history,
             wavelet: { ...latest, maxColumnCoverage, firstNearFullWindowMs, steadyColumnCoverage,
                 interiorMissingColumns: summary(interiorMissingColumns), unavailableRightColumns: summary(unavailableRightColumns),
                 computeMs: summary(computeMs), roundTripMs: summary(roundTripMs),
@@ -432,12 +680,24 @@ export async function runInBrowser(options) {
                 requestBytes: summary(requestBytes), requestTransitMs: summary(requestTransitMs),
                 serverHandlingMs: summary(serverHandlingMs), replyTransitMs: summary(replyTransitMs), paintMs: summary(paintMs) },
             animationIntervalMs: summary(frameGaps), longTaskMs: summary(longTasks), fftDraws,
+            ...(xy && { lissajous: { prepareMs: summary(xyPrepareMs), sampleLagMs: summary(xyLagMs),
+                effectiveUpdatesPerSecond: xyUpdates / seconds, probe: xyProbe } }),
+            ...(workerProfile && { waveformStages: Object.fromEntries(waveformStages.map(({ id, timings }) =>
+                [id, Object.fromEntries(Object.entries(timings).map(([stage, values]) => [stage,
+                    { ...summary(values), total: values.reduce((sum, value) => sum + value, 0) }]))])) }),
+            ...(workerProfile && { stftDelivery: { live: stftStages(stftReads.filter(read => read.live)),
+                history: stftStages(stftReads.filter(read => !read.live)), readyToPaintMs: summary(stftReadyToPaintMs),
+                socket: { turnaroundMs: summary(stftSocket.turnaround), replyToBrowserMs: summary(stftSocket.replyToBrowser),
+                    serverMs: summary(stftSocket.server), fallback: stftSocket.fallback } } }),
+            ...(Number.isFinite(profileOriginUs) && { profiledLongTasks }),
             workspaceSync: { captureReadsEnabled: app.python.workspaceCaptureReads === true, referencedFrames, staleReferences,
                 plots: mixedLags.map(item => ({
                     id: item.id,
                     synchronizedMs: summary(item.synchronizedMs), paintedMs: summary(item.paintedMs),
                     ...(workerProfile && { sampleLagMs: summary(item.sampleLagMs), renderMs: summary(item.renderMs),
                         collectSeriesMs: summary(item.collectSeriesMs), prepareLiveFrameMs: summary(item.prepareLiveFrameMs),
+                        publishToDrawMs: summary(item.publishToDrawMs), replyToDrawMs: summary(item.replyToDrawMs),
+                        stalePreparedDraws: item.stalePreparedDraws,
                         effectiveUpdatesPerSecond: item.updates / seconds,
                         workerPaints: item.workerPaints, workerFallbacks: item.workerFallbacks })
                 })),
@@ -464,14 +724,15 @@ export async function runInBrowser(options) {
                     .map(field => [field, summary(entries.map(entry => entry[field]))]))])),
             visibleWidgets: visible(), widgetNames, workspaceZoom: app.workspace.zoom,
             synchronizedRows: app.workspaceChannels.numericSource.frames.length,
-            sources: counters().map((value, index) => ({
+            sources: finalCounters.map((value, index) => ({
                 ...value, steadyFrames: value.frames - initial[index].frames,
                 steadyErrors: value.errors - initial[index].errors
             })),
-            scheduledPcmSamples: sourceBlocks * pcmBlock, deliveredPcmSamples: deliveredPcm,
+            scheduledPcmSamples: liveCapture ? null : sourceBlocks * pcmBlock, deliveredPcmSamples: finalPcm,
             viewport: { width: innerWidth, height: innerHeight, pixelRatio: devicePixelRatio },
             waveletErrors: [...waveletErrors],
-            ...(backendCapture && { backendCapture: await benchmarkRequest('diagnostics') })
+            ...(liveCapture ? { liveCapture: hardwareChecks } :
+                backendCapture && { backendCapture: await benchmarkRequest('diagnostics') })
         };
     } finally {
         worker?.terminate();
@@ -483,6 +744,10 @@ export async function runInBrowser(options) {
         app.python.runAnalysis = runAnalysis;
         app.python.fetchRequest = fetchRequest;
         S.onBrowserWorkerTiming = browserWorkerTiming;
+        if (xy) {
+            xy.updateSpectra = xyUpdate;
+            xy.renderNow = xyRender;
+        }
         if (workerProfile) {
             S.WorkspaceSyncClient.prototype.exchange = exchange;
             for (const item of mixedLags) {
@@ -491,5 +756,6 @@ export async function runInBrowser(options) {
                 if (item.prepareLiveFrame) item.view._prepareLiveTimeFrame = item.prepareLiveFrame;
             }
         }
+        for (const { restore } of waveformStages) for (const action of restore) action();
     }
 }

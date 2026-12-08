@@ -45,6 +45,138 @@ Windows 实机检查同时打开 COM3、COM518、48 kHz 双声道麦克风和系
 node backend/benchmark/replay.mjs --node-backend --backend-capture --engine cpu --config "$env:USERPROFILE/Desktop/serialplot-config.json" --recording tmp/stft-hardware-input-20261201.spr --warmup 7 --seconds 10 --stft-window 2048 --stft-view phaseSpectrogram --wavelet-points 2048 --wavelet-band 20,500 --output tmp/stft-node-phase.json
 ```
 
+## 2026-12-08 当前 CPU、CUDA 与 Web 试用版基线
+
+重放同一份 COM3、COM518 和默认 48 kHz 双声道麦克风录制 `tmp/worker-channel-live-20261208.spr`。沿用 [18 控件配置及录制摘要](../../docs/multisource-waveform-worker-load.md#2026-12-08-实时同步交付与通道依赖)、5 秒呈现窗和 1 kHz 同步表。实时使用 8192 点 STFT 相谱图、75% 重叠，暂停后查看 65,536 点计算窗的 20–500 Hz 小波相位图。Node.js 两档均从后端模拟驱动入口消费录制，Web 试用版从浏览器采集入口注入同批数据。显卡为 RTX 4060 Laptop GPU，驱动为 616.56。
+
+每轮预热 6 秒、计量 28 秒。A 组顺序为 CPU → CUDA → Web，B 组反序。窗尾滞后从最后已绘谱列使用的末样点算起，窗中心滞后包含额外的约 85.3 ms 半窗时长。「历史首张」从切至 1 秒历史视口算起，可利用已经缓存的系数。
+
+| 模式 | 有效 STFT 更新/秒 | 窗尾 P95（ms） | 窗中心 P95（ms） | 暂停首张 / 历史首张（ms） | 主线程长任务数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Node.js CPU A | 17.61 | 149.33 | 234.66 | 109.4 / 7.9 | 0 |
+| Node.js CUDA A | 16.46 | 170.67 | 255.99 | 224.1 / 7.9 | 0 |
+| Web Worker A | 22.79 | 106.67 | 191.99 | 74.2 / 7.2 | 3 |
+| Web Worker B | 17.86 | 170.67 | 255.99 | 95.9 / 6.3 | 228 |
+| Node.js CUDA B | 10.96 | 298.67 | 383.99 | 142.1 / 7.2 | 171 |
+| Node.js CPU B | 11.54 | 298.67 | 383.99 | 114.9 / 7.8 | 144 |
+
+六轮两条串口均各解析 33,983 帧，PCM 各收齐 1,631,232 帧。反序组三条路径的 4097 个 STFT 幅度、相位探针值完全一致。暂停后 34 × 468 的网格和历史 34 × 95 的网格都逐格比较。时间位置、频率、断点、缺失格点、边缘参考和弱相位掩码相同。以 Node.js CPU 为参照，五秒窗口的最大幅度绝对误差为 CUDA `2.43e-17`、Web `3.47e-18`。超过弱相位阈值的相位最大圆周误差分别为 `9.90e-13 rad` 和 `1.75e-13 rad`。CUDA 两轮均确认由 cuFFT 计算暂停小波，实时 STFT 在两种 Node.js 档位均由 CPU 执行。
+
+反序组三个模式都出现主线程长任务。两档 Node.js 的 STFT Worker 排队 P95 为 0.01 ms，计算 P95 为 1.30–2.65 ms，应用请求往返 P95 为 69.50–121.20 ms。相谱图单次绘制的 P95 为 4.40–7.70 ms。在这组配置下可优先检查结果交付和主线程，实时 STFT 的 FFT 执行本身只占较小一段。
+
+```powershell
+$layout = 'tmp/channel-user-layout-20261208.json'
+$recording = 'tmp/worker-channel-live-20261208.spr'
+$common = @('--node-backend', '--config', $layout, '--recording', $recording, '--warmup', '6', '--seconds', '28', '--stft-window', '8192', '--stft-view', 'phaseSpectrogram', '--wavelet-points', '65536', '--wavelet-band', '20,500')
+node backend/benchmark/replay.mjs @common --backend-capture --worker-profile --engine cpu --output tmp/retest-cpu.json
+node backend/benchmark/replay.mjs @common --backend-capture --worker-profile --engine cuda --output tmp/retest-cuda.json
+node backend/benchmark/replay.mjs @common --web-trial --engine cpu --output tmp/retest-web.json
+```
+
+逐轮结果保留在本机 `tmp/next-baseline-*-20261208.json`，B 组包含暂停后两段的系数和掩码。
+
+### 连续回放和平台验收
+
+- 将新实采录制按原批次拼接三次，同一 Chrome 页面预热 6 秒、连续计量 100 秒。两路串口各解析 105,981 和 105,987 帧，PCM 交付 5,087,232 帧；同步输入待交付及过期引用计数均为 0。多来源波形每秒更新 19.11 次，已绘样点 P95 为 171.25 ms。STFT 每秒更新 15.08 次，窗尾和窗中心 P95 分别为 213.33 和 298.66 ms。动画帧间隔 P95 为 42.50 ms，最长 102.80 ms。Chrome 报告 150 个主线程长任务。暂停后在 105,967 行保留记录中验证历史波形、搜索及带来源的 CSV。`tmp/next-long-cpu-20261208.json` 保存本轮数据。
+- 用相同的后端解析器离线逐批核对失败计数。原始录制中，COM3 的 103 次和 COM518 的 35 次候选帧拒绝都只出现在首批。100 秒回放里，COM518 额外的 64 次候选拒绝全部出现在人工拼接的两个接缝，每处 32 次。现场 COM518 的持续解析错误需要用更长的未拼接录制和设备帧序号复核。
+- 另做 44 秒 Chrome CPU 采样，将 PerformanceObserver 长任务时间与 Chrome CPU Profile 对齐。两次长任务分别为 51 ms 和 54 ms。合计 63.0 ms 的采样落在 Lissajous 的 `readSpectrumInput` → `readPairs` 调用栈内，其中 `ComputedFrames` 的读访问代理占 28.2 ms 自身时间。该轮只捕获这两次长任务。结果定位到一个主线程热点，100 秒回放的其他长任务还需要同样归因。逐事件时间和调用栈分别保存在 `tmp/next-stft-stalls-20261208.json` 和同名 `.cpuprofile`。
+- Ubuntu 22.04 WSL 中，从项目文件复制到不含运行时和依赖的临时目录。`start-v3.sh --engine cpu --no-open --port 0` 下载并校验了固定版 Node.js 24.11.1，安装锁定的 npm 依赖。通过 Linux 伪串口、TCP 客户端与 UDP 分别接收已知字节，并验证退出释放会话。实体串口留待 Linux 主机实测。
+- 在 Windows 实机上，WASAPI 枚举的五个播放端点都能按设备 ID 打开并释放。五个端点均为双声道，四个协商为 48 kHz，一个虚拟端点为 44.1 kHz。默认播放端点在 850 ms 内交付了 40,320 个 Float32 PCM 样本帧。其余四个端点已核对打开和协商格式，有信号时的频谱和热拔插仍需实机检查。
+
+## 2026-12-08 Lissajous 频谱读样与 STFT 交付复测
+
+沿用同一份 COM3、COM518 和 48 kHz 双声道麦克风录制、同一个 18 控件布局、5 秒呈现窗口与 8192 点 STFT 相谱图。用 Node.js CPU 后端和 Chrome 在 1920 × 1080 的视口中回放，前后各两轮，均预热 6 秒并计量 28 秒，同时采样 Chrome 主线程的 CPU 调用栈。四轮两路串口各解析 33,983 帧、PCM 各交付 1,631,232 帧，测量段串口候选帧拒绝、同步待交付和过期引用计数均为 0。
+
+跨来源 Lissajous 使用发布的同步时间网格。5,000 点窗口原先由浏览器读取两列同步值并整理成 Welch 输入，插值和断点扫描对同一个原始观测有重复取值。现在批量插值时复用相邻观测，配对时沿各来源的观测序列顺序推进。原有到达时限、插值、失效与断点判断继续应用于同一份数据。
+
+| 指标 | 优化前 A / B | 优化后 A / B |
+| --- | ---: | ---: |
+| Lissajous 频谱准备 P95（ms） | 41.3 / 41.4 | 10.7 / 11.8 |
+| Lissajous 有效更新／秒 | 11.86 / 12.29 | 19.71 / 19.46 |
+| Lissajous 已绘末样点 P95（ms） | 741.1 / 733.0 | 645.6 / 649.8 |
+| 多来源波形有效更新／秒 | 16.96 / 17.61 | 28.96 / 28.96 |
+| 多来源波形已绘末样点 P95（ms） | 189.8 / 190.0 | 112.3 / 122.5 |
+| 主线程长任务次数（至少 50 ms） | 79 / 55 | 0 / 0 |
+| 浏览器动画间隔 P95（ms） | 54.5 / 48.6 | 24.3 / 24.3 |
+| STFT 有效更新／秒 | 13.29 / 13.57 | 21.57 / 21.36 |
+| STFT 已绘窗尾滞后 P95（ms） | 234.7 / 234.7 | 128.0 / 128.0 |
+| STFT 已绘窗中心滞后 P95（ms） | 320.0 / 320.0 | 213.3 / 213.3 |
+| STFT 实时 HTTP 请求到响应头 P95（ms） | 2.7 / 2.6 | 2.3 / 2.4 |
+| STFT 实时请求收完响应体到结果可用 P95（ms） | 97.8 / 95.0 | 54.6 / 58.4 |
+| STFT 结果可用到上屏 P95（ms） | 39.0 / 37.8 | 19.8 / 19.5 |
+
+Lissajous 延迟包含配置中的 500 ms 跨来源公式等待时间以及同步数据交付。多来源波形还可读取已经发布的原始通道轨迹，两类图的时间点含义不同。STFT 的频谱窗沿用原配置，所以窗中心统计包含约 85.3 ms 的半窗时长。
+
+优化前后固定样点的 4097 个 STFT 幅值和相位相同。另在同一份录制的冻结同步窗口逐点取值，Lissajous 的 1,025 个相位频点、输入样点数及 Welch 分段数与批量读样结果一致。跨轮的同步窗口位置会随实时到达时序改变，数值核对使用同一窗口。跨来源断点用回归用例核对，覆盖插值、缺失样点和显式断点。
+
+补充的 14 秒回放共测量 292 个实时 STFT 请求。HTTP 响应头到页面 Fetch 回调 P95 为 29.5 ms，响应体传完到页面取得缓冲 P95 为 55.3 ms，页面取得缓冲到解码返回 P95 为 0.1 ms。优化后的主要剩余开销位于浏览器交付回调的等待。该回放与冻结窗口核对的数据在本机 `tmp/xy-trim-same-window.json`。
+
+```powershell
+node backend/benchmark/replay.mjs --node-backend --backend-capture --worker-profile --engine cpu --config tmp/channel-user-layout-20261208.json --recording tmp/worker-channel-live-20261208.spr --warmup 6 --seconds 28 --stft-window 8192 --stft-view phaseSpectrogram --cpu-profile tmp/lissajous-retest.cpuprofile --output tmp/lissajous-retest.json
+```
+
+四轮原始数据在本机 `tmp/xy-trim-{before,after}-{a,b}.json`，同名 `.cpuprofile` 保存浏览器采样。
+
+### 实机长采集
+
+Node.js CPU 后端通过真实 COM3、COM518 和默认 48 kHz 双声道麦克风运行同一布局。预热 6 秒、计量 105 秒。页面在计量段收到两路串口的 105,120 和 105,122 个有效帧，以及 5,045,760 个 PCM 样本帧。两路串口的测量段分帧拒绝均为 0。设备报告过一次音频连续性标志，缺少的音频样点数和队列淘汰均为 0。同步待交付、过期引用和后端队列溢出均为 0。
+
+Lissajous 为 14.25 次有效更新／秒，输入准备 P95 为 19.2 ms，已绘末样点 P95 为 700.7 ms。多来源波形为 24.74 次／秒和 154.5 ms。STFT 为 14.19 次／秒，窗尾和窗中心 P95 分别为 214.2 和 299.6 ms。Chrome 记录 34 次主线程长任务，最长 98 ms，动画间隔 P95 为 42.4 ms。实机的 STFT 响应体接收完毕到页面取得缓冲 P95 为 86.5 ms，解码和返回仍为 0.1 ms。
+
+暂停后的历史定位、搜索和 CSV 在 111,750 条保留同步记录上通过。暂停后连续 650 ms 核对三路保留计数均未增长。恢复后重新收数，历史视口可以回到最新点，清空缓冲后约 410 ms 恢复出图。把独立测试页切到后台超过 5 秒后采集暂停，回到前台后自动恢复。退出会话完成设备释放。结果保存在本机 `tmp/xy-trim-live-105.json`。
+
+另做 60 秒实机 Chrome CPU 采样。同机测试套件同时运行了一段时间，这组数据用于定位调用栈。29 次长任务共覆盖 1,573 ms，其中约 489 ms 落在 Lissajous 配对调用栈、547 ms 落在波形绘制调用栈。实机卡顿仍涉及多种主线程工作。该轮核实恢复后新样点上屏为 98.4 ms，历史视口回到最新并重绘为 25.0 ms，清空缓冲到重新出图为 453.9 ms。前后台切换和退出释放再次通过。结果保存在本机 `tmp/xy-trim-live-stalls.json` 和对应 CPU 采样文件。
+
+```powershell
+node backend/benchmark/replay.mjs --node-backend --live-capture --worker-profile --engine cpu --config tmp/channel-user-layout-20261208.json --warmup 6 --seconds 105 --stft-window 8192 --stft-view phaseSpectrogram --output tmp/lissajous-live.json
+```
+
+## 2026-12-08 波形读样和实时 STFT 交付收尾
+
+### 多来源波形实机分段计时
+
+两轮均使用 COM3、COM518、48 kHz 麦克风、18 控件和 5 秒窗口，预热 6 秒并计量 42 秒。STFT 两轮固定使用 HTTP，以便观察波形读样改动的影响。改动前所有波形的取值耗时累计 4,513 ms，简化 3,509 ms，其中混合波形一项占取值时间的 3,695 ms。波形轨迹走 WebGL。改动后记录的 WebGL 主线程提交为累计 705 ms，Canvas 2D 回退轨迹调用为 0；该指标不包含 GPU 异步执行。
+
+| 混合波形 | 改动前 | 改动后 |
+| --- | ---: | ---: |
+| 数据读取 P95（ms） | 4.1 | 1.7 |
+| 轨迹简化 P95（ms） | 0.2 | 0.2 |
+| 单次绘制 P95（ms） | 4.8 | 2.3 |
+| 有效更新／秒 | 31.38 | 31.86 |
+| 已绘样点滞后 P95（ms） | 113.7 | 113.7 |
+| Chrome 主线程长任务数 | 1 | 0 |
+
+绘图从来源环形缓冲整列读入有界区间。稀疏跨度保留按样点读取，显式断点、无效值和视口边缘按原有规则生成。测试用同一窗比较逐点读数和批量读数，轨迹及断点相同。两轮串口稳态均无分帧拒绝，暂停、回看、搜索、CSV、清空、前后台切换及释放通过。短实机两轮的长任务数只反映当时负载。结果保留在本机 `tmp/closeout-wave-{before,after}-live.json` 和对应 CPU 采样文件。
+
+### HTTP 与 WebSocket 同源对照
+
+沿用上述布局、5 秒呈现窗口和 8192 点 STFT 相谱图。四轮各预热 6 秒、计量 25 秒，按 HTTP、WebSocket、WebSocket、HTTP 顺序。每轮完整解析 COM3 的 30,996 帧、COM518 的 31,000 帧和 1,487,872 个音频样本帧。预热后分帧拒绝和服务发送队列溢出计数均为 0。
+
+| 指标 | HTTP 两轮 | WebSocket 两轮 |
+| --- | ---: | ---: |
+| 实时谱列请求往返 P95（ms） | 50.9 / 52.1 | 31.1 / 33.3 |
+| STFT 有效更新／秒 | 22.68 / 22.52 | 23.28 / 23.20 |
+| STFT 已绘窗尾滞后 P95（ms） | 106.7 / 106.7 | 85.3 / 85.3 |
+| Chrome 主线程长任务数 | 0 / 0 | 0 / 0 |
+
+固定样点的 4097 个幅值和相位逐项一致。默认采用可用的会话内单列读取，每会话最多一个此类请求在途。建订阅、关订阅和历史批次使用 HTTP。连接不支持该命令、请求超过 64 KiB、回复超过 256 KiB 或发送队列空间不足时也使用 HTTP。回归核对了断点列和 HTTP 数值等价、请求回退，以及两路固定音频经过 80 次同会话重连仍能恢复与释放订阅。
+
+```powershell
+$common = @('--node-backend', '--backend-capture', '--worker-profile', '--engine', 'cpu', '--config', 'tmp/channel-user-layout-20261208.json', '--recording', 'tmp/worker-channel-live-20261208.spr', '--warmup', '6', '--seconds', '25', '--stft-window', '8192', '--stft-view', 'phaseSpectrogram')
+node backend/benchmark/replay.mjs @common --stft-transport http --output tmp/stft-http.json
+node backend/benchmark/replay.mjs @common --stft-transport websocket --output tmp/stft-websocket.json
+```
+
+逐轮数据保留在本机 `tmp/closeout-stft-{http,websocket}-{a,b}.json`。
+
+双串口和麦克风另外在默认 WebSocket 模式下实机计量 25 秒。收到 422 个实时 WebSocket 谱列回复，无 HTTP 回退或队列溢出，两路串口各收到约 25,000 个有效帧，计量段均无分帧拒绝。暂停、CSV、切回前台及退出释放通过。本机全量测试与该轮部分重叠，数据用于核对功能。结果为 `tmp/closeout-stft-live-websocket.json`。
+
+### 非默认 Windows 播放端点与 Linux 串口
+
+对五个非默认播放端点分别用 WASAPI 共享模式播放短时低幅测试信号并回录，两次打开和释放均成功。44.1 kHz 的 ToDesk 虚拟端点测得 1501.94 Hz，两个 48 kHz Realtek 端点测得 1500.00 Hz，均落在 8192 点分析的预期频点。两个 48 kHz HDMI 端点回录到 1500 Hz，第二次改变激励后均随之变成 2250 Hz，谱线幅度约为 `1.98e-7`。端点查询时两个 HDMI 都为静音、−96 dB。测试保持系统音量和静音设置。原始测试只保存汇总，见本机 `tmp/closeout-wasapi-{tone,hdmi,volume}.json`。
+
+已确认应用关闭和重新打开音频端点。实际拔插设备仍待物理操作。Ubuntu 22.04 WSL 2 中未出现可用的 USB 串口设备，上轮的伪串口验收仍适用，实体串口需要连接到 Linux 主机或透传给 WSL。
+
 ## 专用同步 Worker 与后端样点直读
 
 2026-12-04 使用同一份本地合成记录及 18 控件配置回放两路 1 kHz 串口、48 kHz 双声道音频。每轮预热 6 秒、测量 8 秒。两条路径都开启专用同步 Worker。通过 `--workspace-relay` 保留网页上传数值的方式作对照，四轮按上传、直读、直读、上传的顺序执行。每轮均收齐 671,744 个 PCM 样本帧。

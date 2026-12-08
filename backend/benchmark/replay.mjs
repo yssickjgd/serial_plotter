@@ -16,38 +16,49 @@ const cli = parseArgs({ options: {
     engine: { type: 'string', default: 'cpu' }, python: { type: 'string' }, chrome: { type: 'string' },
     seconds: { type: 'string', default: '45' }, warmup: { type: 'string', default: '14' },
     output: { type: 'string' }, config: { type: 'string' }, recording: { type: 'string' }, 'cpu-profile': { type: 'string' },
-    'backend-capture': { type: 'boolean' }, 'node-backend': { type: 'boolean' }, 'wavelet-band': { type: 'string' }, 'wavelet-points': { type: 'string' },
+    'backend-capture': { type: 'boolean' }, 'node-backend': { type: 'boolean' }, 'live-capture': { type: 'boolean' },
+    'wavelet-band': { type: 'string' }, 'wavelet-points': { type: 'string' },
     'web-trial': { type: 'boolean' }, 'stft-window': { type: 'string', default: '2048' },
     'stft-view': { type: 'string', default: 'phaseSpectrogram' },
+    'stft-transport': { type: 'string', default: 'auto' },
     'expect-compute-engine': { type: 'string' }, 'workspace-relay': { type: 'boolean' },
-    'worker-profile': { type: 'boolean' }, 'workspace-omit-source': { type: 'string' },
+    'worker-profile': { type: 'boolean' }, 'workspace-omit-source': { type: 'string' }, 'verify-history': { type: 'boolean' },
     'check-fixture': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
 } }).values;
 if (cli.help) {
     console.log('Usage: node backend/benchmark/replay.mjs --engine cpu|cuda --python PATH [--chrome PATH] ' +
         '[--warmup 14] [--seconds 45] [--config FILE] [--recording FILE] [--output FILE] [--cpu-profile FILE] [--backend-capture]\n' +
         'Use --stft-view spectrogram|phaseSpectrogram and --stft-window 0|2–65536.\n' +
+        'Use --stft-transport http|websocket to compare live column delivery with the same input.\n' +
         'Use --web-trial with browser injection to replay without pairing, or --node-backend to invoke Node V3.\n' +
+        'Use --node-backend --live-capture --config FILE to open the configured devices and check pause, history and clear.\n' +
         'Use --wavelet-band LOW,HIGH and --wavelet-points N for the paused transform.\n' +
         'Use --workspace-relay with Node back-end capture to compare browser sample uploads with capture references.\n' +
         'Use --worker-profile with Node back-end capture to measure worker timing and workspace stages.\n' +
         'Use --workspace-omit-source SOURCE with --worker-profile to isolate its alignment cost without stopping device replay.\n' +
+        'Use --verify-history to check paused waveform, search and CSV after a bound replay.\n' +
         'Use --check-fixture to validate the shared replay fixture without starting Python or Chrome.');
     process.exit(0);
 }
 
 const { engine } = cli;
 const expectedComputeEngine = cli['expect-compute-engine'] ?? engine;
-const backendCapture = cli['backend-capture'] === true;
+const liveCapture = cli['live-capture'] === true;
+const backendCapture = liveCapture || cli['backend-capture'] === true;
 const nodeBackend = cli['node-backend'] === true;
 const webTrial = cli['web-trial'] === true;
 const workspaceRelay = cli['workspace-relay'] === true;
 const workerProfile = cli['worker-profile'] === true;
 const workspaceOmitSource = cli['workspace-omit-source'];
+if (liveCapture && (!nodeBackend || !cli.config || cli.recording || cli['backend-capture']))
+    throw new Error('--live-capture requires Node and a device configuration, without a replay recording');
 if (workspaceRelay && (!nodeBackend || !backendCapture)) throw new Error('--workspace-relay requires Node back-end capture');
 if (workerProfile && (!nodeBackend || !backendCapture)) throw new Error('--worker-profile requires Node back-end capture');
 if (workspaceOmitSource && !workerProfile) throw new Error('--workspace-omit-source requires --worker-profile');
 const stftWindow = Number(cli['stft-window']), stftView = cli['stft-view'];
+const stftTransport = cli['stft-transport'];
+if (!['auto', 'http', 'websocket'].includes(stftTransport) || stftTransport === 'websocket' && (!nodeBackend || webTrial))
+    throw new Error('Invalid STFT transport');
 if (webTrial && backendCapture) throw new Error('Web trial uses browser injection');
 if (!['spectrogram', 'phaseSpectrogram'].includes(stftView) || !Number.isSafeInteger(stftWindow) ||
     stftWindow < 0 || stftWindow === 1 || stftWindow > 65536) throw new Error('Invalid STFT mode or window');
@@ -76,7 +87,7 @@ if (cli.config) {
         throw new Error('The imported configuration does not match the replay source bindings');
     Object.assign(wavelet.settings, { frequencyRows: 96, timeColumns: 0, timeStride: 0 });
 }
-if (backendCapture) {
+if (backendCapture && !liveCapture) {
     rawWorkspace.global.pythonSerialPath = 'primary';
     rawWorkspace.serialSources.entries.find(source => source.id === secondSerial).pythonSerialPath = secondSerial;
 }
@@ -97,8 +108,10 @@ const fixture = {
     layout: cli.config ? 'imported' : 'built-in', widgets: workspace.widgets.length, serialChannelsPerSource: 25, serialRate, pcmRate,
     pcmChannels: 2, pcmBlock, sourceBlocks, warmup, seconds,
     synchronizedCapacity: Number(workspace.global.maxPoints), synchronizationRate: workspace.workspaceChannels.sampleRate,
-    inputPath: backendCapture ? nodeBackend ? 'node-capture-drivers' : 'python-capture-drivers' : 'browser-injection',
-    frequencyBand, computePoints, stftView, stftWindow, webTrial, workspaceRelay, workerProfile, workspaceOmitSource
+    inputPath: liveCapture ? 'node-live-devices' :
+        backendCapture ? nodeBackend ? 'node-capture-drivers' : 'python-capture-drivers' : 'browser-injection',
+    frequencyBand, computePoints, stftView, stftWindow, stftTransport, webTrial, workspaceRelay, workerProfile, workspaceOmitSource,
+    verifyHistory: cli['verify-history'] === true
 };
 if (cli['check-fixture']) {
     console.log(JSON.stringify(fixture, null, 2));
@@ -182,11 +195,11 @@ async function connectDevTools(url, timeout) {
     return { ws, call, evaluate, timeout, get lastPageError() { return lastPageError; } };
 }
 
-const backendArgs = nodeBackend ? backendCapture
+const backendArgs = nodeBackend ? backendCapture && !liveCapture
     ? ['backend/benchmark/nodeCapture.cjs', '--engine', engine, '--seconds', String(warmup + seconds),
         ...(workerProfile ? ['--profile-warmup', String(warmup)] : []),
         ...(cli.recording ? ['--recording', path.resolve(cli.recording)] : [])]
-    : ['scripts/start-v3.cjs', '--engine', engine, '--no-open']
+    : ['scripts/start-v3.cjs', '--engine', engine, '--no-open', '--port', '0']
     : backendCapture
     ? ['-m', 'backend.benchmark.capture', '--serve', '--engine', engine, '--seconds', String(warmup + seconds),
         ...(cli.recording ? ['--recording', path.resolve(cli.recording)] : [])]
@@ -236,15 +249,43 @@ try {
         }
     }
 
+    let profileOriginUs;
     if (cli['cpu-profile']) {
+        await devtools.call('Performance.enable');
+        const { metrics } = await devtools.call('Performance.getMetrics');
+        const origin = metrics.find(metric => metric.name === 'NavigationStart')?.value;
+        if (Number.isFinite(origin) && origin > 0) profileOriginUs = origin * 1_000_000;
         await devtools.call('Profiler.enable');
         await devtools.call('Profiler.start');
     }
     const result = await devtools.evaluate('(' + runInBrowser.toString() + ')(' + JSON.stringify({
         workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
-        webTrial, stftWindow, stftView, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource
+        webTrial, stftWindow, stftView, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource,
+        verifyHistory: cli['verify-history'] === true || liveCapture, profileOriginUs, liveCapture, stftTransport
     }) + ')', devtools.timeout);
+    if (liveCapture) {
+        const targetId = (await devtools.call('Target.getTargetInfo')).targetInfo.targetId;
+        const { targetId: backgroundTestTab } = await devtools.call('Target.createTarget', { url: 'about:blank' });
+        try {
+            await devtools.call('Target.activateTarget', { targetId: backgroundTestTab });
+            await until(() => devtools.evaluate('document.hidden'), 'Chrome did not put the capture page in the background', 3000);
+            await delay(6500);
+            const paused = await devtools.evaluate('SerialPlotter.application.service.paused');
+            if (!paused) throw new Error('Capture did not pause after the background grace period');
+            await devtools.call('Target.activateTarget', { targetId });
+            await until(() => devtools.evaluate('!document.hidden && !SerialPlotter.application.service.paused'),
+                'Capture did not resume in the foreground', 5000);
+            result.liveCapture.backgroundPauseAndResume = true;
+        } catch (error) {
+            result.liveCapture.backgroundPauseAndResume = false;
+            result.liveCapture.backgroundCheckError = error.message;
+        } finally {
+            await devtools.call('Target.closeTarget', { targetId: backgroundTestTab });
+        }
+        await devtools.evaluate('SerialPlotter.application.python.fallback()', 15000);
+        result.liveCapture.released = await devtools.evaluate('SerialPlotter.application.python.state === "browser"');
+    }
     if (cli['cpu-profile']) {
         const { profile: sample } = await devtools.call('Profiler.stop');
         writeFileSync(path.resolve(cli['cpu-profile']), JSON.stringify(sample), { flag: 'wx' });

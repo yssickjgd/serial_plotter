@@ -11,6 +11,8 @@
 
 默认自动探测 CUDA。启动器优先复用兼容的 NVIDIA 运行库，驱动兼容且缺少运行库时会准备官方 CUDA Runtime 和 cuFFT。CUDA 不可用或初始化失败时提示并使用 CPU。指定 `--engine cpu` 可跳过 CUDA 探测。Node.js 后端运行无需 Python。
 
+Ubuntu 22.04 WSL 已在干净目录核对首次安装、伪串口、TCP、UDP 和会话释放。Windows 音频端点的验收范围及当前 CPU、CUDA、Web 性能数据见[回放记录](benchmark/README.md#2026-12-08-当前-cpucuda-与-web-试用版基线)。
+
 默认使用 `http://127.0.0.1:7820/`，同一浏览器配置文件会自动恢复这个地址保存的工作区。默认端口被占用时，新实例会使用临时端口，浏览器为它单独保存配置。需要长期多开时，可为每个实例指定固定的 `--port PORT`。可用 `--port 0` 每次分配临时端口，或用 `--no-open` 仅启动服务。
 
 ## 通讯
