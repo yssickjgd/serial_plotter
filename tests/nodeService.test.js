@@ -339,7 +339,13 @@ test('V3 prepares workspace sample references from authenticated capture before 
 });
 
 test('V3 protects active sessions, resumes disconnected owners and releases over HTTP', async t => {
-    const { origin } = await fixture(t);
+    const logs = [];
+    let closedSources = 0;
+    const { origin } = await fixture(t, { captureFactory: undefined, log: message => logs.push(message),
+        openTransport: async (_settings, { onStatus }) => {
+            onStatus('connected');
+            return { close: async () => { closedSources++; } };
+        } });
     const owner = await connection(t, origin);
     const paired = await owner.request({ cmd: 'pair', code: 'test-owner-code' });
     const second = await connection(t, origin);
@@ -396,18 +402,29 @@ test('V3 captures aligned array values and replays retained data before live eve
 });
 
 test('V3 resumes a short audio history in the first batch alongside a larger serial backlog', async t => {
+    const opened = await owner.request({ cmd: 'open', source: 'serial-a', settings: { mode: 'serial', path: 'COM3',
+        name: '测试串口', baudRate: 115200 } });
+    assert.equal(opened.ok, true);
+    assert.equal(logs.filter(line => line.includes('COM3') && line.includes('已连接')).length, 1);
     const drivers = new Map();
     const { origin } = await fixture(t, { captureFactory: undefined,
         openTransport: async ({ mode }, callbacks) => {
             drivers.set(mode, callbacks);
             return { close: async () => {} };
         } });
+    assert.equal(closedSources, 0);
+    assert.ok(logs.some(line => line.includes('浏览器连接已断开') && line.includes('保留会话')));
     const client = new PythonBackendClient({ WebSocketClass: class extends WebSocket {
         constructor(url) { super(url, { origin }); }
+    assert.ok(logs.some(line => line.includes('会话已恢复')));
     } });
     t.after(() => client.socket?.terminate());
     const serial = new PythonSource(client, 'serial'), audio = new PythonSource(client, 'audio');
     const bytes = [], samples = [], progress = [];
+    assert.equal(closedSources, 1);
+    assert.ok(logs.some(line => line.includes('COM3') && line.includes('已断开')));
+    assert.ok(logs.some(line => line.includes('退出登录') && line.includes('会话已释放')));
+    assert.ok(logs.every(line => !line.includes(paired.session) && !line.includes('test-owner-code')));
     serial.onData(data => bytes.push(...data));
     audio.onAudio((channels, timestamp, rate, { first }) => samples.push([first, ...channels[0]]));
     client.onCaptureReplay = state => {

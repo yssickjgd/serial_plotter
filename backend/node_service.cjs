@@ -165,8 +165,8 @@ class Peer {
 }
 
 class NodeBackend {
-    constructor({ accessCode, engine, openTransport, listDevices, captureFactory, analysisFactory, decodeArrayBatch }) {
-        Object.assign(this, { accessCode, engine, openTransport, listDevices, analysisFactory, decodeArrayBatch });
+    constructor({ accessCode, engine, openTransport, listDevices, captureFactory, analysisFactory, decodeArrayBatch, log }) {
+        Object.assign(this, { accessCode, engine, openTransport, listDevices, analysisFactory, decodeArrayBatch, log });
         this.instance = randomBytes(12).toString('hex');
         this.sources = new Map();
         this.retired = new Map();
@@ -200,7 +200,7 @@ class NodeBackend {
             if (!resumes && !matchesSecret(code, this.accessCode)) throw error('本地后端访问码无效', 'access-code');
             if (this.session && !resumes) {
                 if (takeover !== true) throw error('原会话仍持有设备，请使用原网页恢复', 'workspace-reserved');
-                await this.release();
+                await this.release('接管会话');
             }
             if (!peer.open || this.stopping) throw error('打开会话的请求已取消', 'workspace-releasing');
             if (!this.session) {
@@ -225,6 +225,7 @@ class NodeBackend {
             this.captureLive = !(resumes && this.captureClient && retained.length);
             return { instance: this.instance, session: this.session, engine: this.engine,
                 analysisKinds: this.analysis.analysisKinds, protocolKernel: true, rawFollowKernel: true,
+            this.log?.(resumes ? '浏览器已重连，会话已恢复' : '浏览器已登录，后端会话已绑定');
                 strictCaptureProjection: true, workspaceCaptureReads: typeof this.capture.readWorkspaceBatch === 'function' &&
                     this.analysis.analysisKinds.includes('workspace-sync'),
                 captureReplay: { pending: !this.captureLive, retention: true, fairSources: true,
@@ -242,11 +243,35 @@ class NodeBackend {
     sourceState(source, event, cause) {
         if (this.sources.get(source.key) !== source) return;
         if (event !== 'peer-disconnected') source.state = event;
+        if (this.session && !this.releasing && !this.stopping)
+            this.log?.('浏览器连接已断开，保留会话和现有设备连接，等待重连');
+    }
+    logSource(source, status, cause) {
+        if (!this.log) return;
+        const { mode, name, path, pythonSerialPath, audioKind } = source.settings;
+        const label = typeof name === 'string' && name.trim() ? `${name} (${source.key})` : source.key;
+        let endpoint;
+        if (mode === 'serial' || mode === 'bridge-serial') endpoint = `串口 ${path || pythonSerialPath || '未选择端口'}`;
+        else if (mode === 'microphone') {
+            const { label, sampleRate, channels } = source.detail ?? {};
+            endpoint = [audioKind === 'output' ? '音频输出' : '音频输入', label,
+                sampleRate && `${sampleRate} Hz`, channels && `${channels} 声道`].filter(Boolean).join(' · ');
+        } else if (source.handle?.localAddress && (mode === 'tcp-server' || mode === 'udp')) {
+            const [address, port] = source.handle.localAddress;
+            endpoint = `${mode === 'udp' ? 'UDP' : 'TCP 服务端'} ${address.includes(':') ? `[${address}]` : address}:${port}`;
+        } else endpoint = source.handle?.resource || mode || '通讯来源';
+        const message = [label, endpoint, status, cause && (cause.message || cause)].filter(Boolean).join(' · ');
+        this.log(message.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' '));
         this.capture.record(source, { event: 'source', state: event, error: cause ? String(cause.message || cause) : null });
     }
     async open(key, settings) {
+        const previous = source.state;
         const previous = this.sources.get(key);
         if (previous && !['error', 'disconnected'].includes(previous.state)) {
+        if (event === 'error') this.logSource(source, source.handle ? '连接错误' : '连接失败', cause);
+        else if (event === 'disconnected' && previous !== event) this.logSource(source, '已断开');
+        else if (event === 'peer-connected') this.logSource(source, '对端已连接');
+        else if (event === 'peer-disconnected') this.logSource(source, '对端已断开');
             await previous.opening;
             return { info: previous.detail, state: previous.state, stream: previous.stream };
         }
@@ -258,7 +283,9 @@ class NodeBackend {
         const identical = old && ['mode', 'audioDeviceId', 'audioKind'].every(field => settings[field] === old.settings[field]);
         const source = { key, settings, stream: identical ? old.stream : token(16), sequence: identical ? old.sequence : 0,
             visible: settings.visible !== false, state: 'opening', detail: null };
-        await this.capture.open(source);
+        this.logSource(source, '正在连接');
+        try { await this.capture.open(source); }
+        catch (cause) { this.logSource(source, '连接失败', cause); throw cause; }
         if (this.releasing || session !== this.session) {
             await this.capture.close(source);
             throw error('会话正在退出', 'workspace-releasing');
@@ -287,8 +314,13 @@ class NodeBackend {
             if (this.sources.get(key) !== source) throw error('打开来源的请求已取消', 'source-closed');
             return { info: source.detail, state: source.state, stream: source.stream };
         } catch (cause) {
-            if (this.sources.get(key) === source) await this.closeSource(key, Boolean(identical));
+            if (this.sources.get(key) === source) {
+                if (source.state !== 'error') this.logSource(source, '连接失败', cause);
+                await this.closeSource(key, Boolean(identical));
+            }
             throw cause;
+            if (source.state === 'listening') this.logSource(source, '正在监听');
+            else if (source.state === 'connected' || source.state === 'peer-connected') this.logSource(source, '已连接');
         } finally { source.opening = null; }
     }
     closeSource(key, retain = false) {
@@ -307,21 +339,27 @@ class NodeBackend {
                 await this.capture.close(source, { retain });
                 if (retain) {
                     if (source.state !== 'disconnected') this.capture.record(source, { event: 'source', state: 'disconnected' });
+            const wasDisconnected = source.state === 'disconnected';
                     source.state = 'disconnected';
                     this.retired.set(key, source);
                 }
-            } finally { await source.handle?.close(); }
+            } finally {
+                try { await source.handle?.close(); }
+                catch (cause) { this.logSource(source, '断开失败', cause); throw cause; }
+                if (source.handle && !wasDisconnected) this.logSource(source, '已断开');
+            }
         })();
         this.closing.add(closing);
         closing.finally(() => this.closing.delete(closing)).catch(() => {});
         return closing;
     }
-    release() {
+    release(reason = '退出登录') {
         if (this.releasing) return this.releasing;
         this.releasing = (async () => {
             await Promise.allSettled([...this.sources.keys()].map(key => this.closeSource(key)));
             await Promise.allSettled(this.closing);
             for (const source of this.retired.values()) this.capture.forget(source.stream);
+        const hadSession = Boolean(this.session);
             this.retired.clear();
             await Promise.allSettled([this.analysis?.dispose(), this.capture.clear()]);
             this.analysis = null;
@@ -330,6 +368,7 @@ class NodeBackend {
         return this.releasing;
     }
     replay(peer, header) {
+            if (hadSession) this.log?.(`${reason} · 会话已释放`);
         if (this.captureLive) throw error('当前连接未等待恢复采集', 'capture-live');
         const { header: result, payload, nextStream } = this.capture.replay(header.cursors, this.retainedSources(), {
             canGoLive: peer.canQueue(), fairSources: header.fairSources === true, nextStream: peer.replayNextStream,
@@ -414,7 +453,7 @@ class NodeBackend {
 }
 
 function createBackendServer({ accessCode = token(16), engine = 'cpu', root = workspaceRoot, openTransport, listDevices,
-    captureFactory, analysisFactory, decodeArrayBatch, benchmarkRoute } = {}) {
+    captureFactory, analysisFactory, decodeArrayBatch, benchmarkRoute, log } = {}) {
     if (!openTransport) openTransport = (...args) => require('./node_transport.cjs').openTransport(...args);
     if (!listDevices) listDevices = (...args) => require('./node_transport.cjs').listDevices(...args);
     if (!captureFactory) captureFactory = options => new (require('./node_capture.cjs').NodeCapture)(options);
@@ -423,7 +462,7 @@ function createBackendServer({ accessCode = token(16), engine = 'cpu', root = wo
         const result = require('./node_capture.cjs').decodeArrayBatch(header, payload);
         return { ...result.header, payload: result.payload };
     };
-    const backend = new NodeBackend({ accessCode, engine, openTransport, listDevices, captureFactory, analysisFactory, decodeArrayBatch });
+    const backend = new NodeBackend({ accessCode, engine, openTransport, listDevices, captureFactory, analysisFactory, decodeArrayBatch, log });
     const clients = new Set();
     const wss = new WebSocketServer({ noServer: true, maxPayload: messageLimit, perMessageDeflate: false });
     const maxAnalysis = analysisWorkerCount();

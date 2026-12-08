@@ -136,7 +136,10 @@ async function main(argv = process.argv.slice(2)) {
     await setupDependencies();
     const engine = await selectEngine(values.engine, probeCuda);
     const { createBackendServer } = require('../backend/node_service.cjs');
-    const service = createBackendServer({ engine });
+    const service = createBackendServer({ engine, log: message => {
+        const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        console.log(`[${time} 通讯] ${message}`);
+    } });
     const closing = () => service.close().catch(cause => { console.error(cause.message); process.exitCode = 1; });
     process.once('SIGINT', closing);
     process.once('SIGTERM', closing);
