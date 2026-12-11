@@ -1,6 +1,6 @@
 /** Serialize the geometry and tick labels of a presented waveform frame. */
 function renderWaveSvg({ width, height, plotW, plotH, traces, labels, navigation }, options) {
-    const { title, fontFamily, lineWidth, markerSize } = options;
+    const { title, fontFamily, lineWidth, markerSize, recoveredMarker } = options;
     const escape = value => String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/gu, '')
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     const n = value => Number(value.toFixed(3));
@@ -30,7 +30,8 @@ function renderWaveSvg({ width, height, plotW, plotH, traces, labels, navigation
             move = false;
             if (!dots || synthetic) continue;
             if (recovered) markers.push('<circle cx="' + n(x) + '" cy="' + n(y) + '" r="' +
-                ((markerSize - .75) / 2) + '" fill="none" stroke="' + escape(color) + '" stroke-width=".75"/>');
+                n(recoveredMarker.radius) + '" fill="none" stroke="' + escape(color) + '" stroke-width="' +
+                n(recoveredMarker.strokeWidth) + '"/>');
             else markers.push('<rect x="' + n(x - half) + '" y="' + n(y - half) + '" width="' +
                 markerSize + '" height="' + markerSize + '"/>');
         }

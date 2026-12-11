@@ -183,11 +183,12 @@ class CaptureService {
     receiveAudio(channels, timestamp, sampleRate, timing) {
         const source = this.dataEngine?.pcmSource, count = channels[0]?.length;
         if (this.disposed || this.paused || !source || !count) return;
-        const frames = source.frames, bytes = count * channels.length * Float32Array.BYTES_PER_ELEMENT;
+        const probe = timing?.encoding === 'probe-f64';
+        const frames = source.frames, bytes = count * channels.length * (probe ? 8 : 4);
         const gap = timing?.discontinuity
             ? Math.min(frames.capacity, Math.max(Number(frames.length > 0), Number(timing.droppedFrames) || 0)) : 0;
-        if (!this.memory.enforce(frames.estimateAppendMemory(count + gap, 0, 0, channels.length))) {
-            this.memory.blockedReason = '预算无法容纳麦克风样本块，已安全暂停';
+        if (!this.memory.enforce(frames.estimateAppendMemory(count + gap, 0, 0, channels.length, probe))) {
+            this.memory.blockedReason = probe ? '预算无法容纳探针采样块，已安全暂停' : '预算无法容纳麦克风样本块，已安全暂停';
             this.pause(true);
             this._safeNotify(this.onMemoryPressure, { ...this.memoryUsage(), blocked: true });
             return;
@@ -204,11 +205,16 @@ class CaptureService {
         if (!frames.length) frames.waveletCaptureReads = [];
         if (gap) {
             const missing = new Float32Array(gap).fill(NaN);
-            frames.appendAudio(channels.map(() => missing), timestamp - gap * 1000 / sampleRate, 1000 / sampleRate, this.nextOrder);
+            const previousTime = frames.timestampAt(frames.length - 1);
+            const fillStart = timestamp - gap * 1000 / sampleRate;
+            const wouldOverlap = probe && Number.isFinite(previousTime) && fillStart <= previousTime && previousTime < timestamp;
+            const step = wouldOverlap ? (timestamp - previousTime) / (gap + 1) : 1000 / sampleRate;
+            const start = wouldOverlap ? previousTime + step : fillStart;
+            frames.appendAudio(channels.map(() => missing), start, step, this.nextOrder, undefined, probe ? { gap: true } : undefined);
             this.nextOrder += gap;
         }
         const first = frames.appendedFrames;
-        frames.appendAudio(channels, timestamp, 1000 / sampleRate, this.nextOrder);
+        frames.appendAudio(channels, timestamp, 1000 / sampleRate, this.nextOrder, timing?.timestamps, probe ? timing : undefined);
         if (Number.isSafeInteger(timing?.pcmEpoch)) recordWaveletCapture(frames, first, count,
             { ...timing, epoch: timing.pcmEpoch }, 'pcm', sampleRate);
         this.nextOrder += count;
@@ -349,6 +355,11 @@ class CaptureService {
             lane.error = null;
             this._drainBackend(lane);
         }
+    }
+
+    hasPendingBackendProjection(source) {
+        const lane = this.backendLanes.get(source);
+        return Boolean(lane?.isCurrent() && lane.next < lane.items.length);
     }
 
     waitForBackendProjections() {

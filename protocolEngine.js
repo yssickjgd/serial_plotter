@@ -80,6 +80,17 @@
     const LIMITS = Object.freeze({ frame: 1024 * 1024, fields: 8192, array: 4096,
         depth: 16, expression: 256, messages: 2048 });
     const FORBIDDEN = new Set(['__proto__', 'prototype', 'constructor']);
+    const identifier = protocolSymbols.identifier;
+    const identifierPrefix = new RegExp('^' + identifier, 'u');
+    const selectorPathPattern = new RegExp('^' + identifier + '(?:\\.' + identifier + ')*$', 'u');
+    const expressionToken = new RegExp('\\s*(0[xX][\\da-fA-F]+|(?:\\d+(?:\\.\\d*)?|\\.\\d+)|' + protocolSymbols.path +
+        '|>>>|===|!==|<<|>>|<=|>=|==|!=|&&|\\|\\||[()+\\-*/%<>&^|!~,])', 'uy');
+    const boundaryPattern = names => new RegExp('(?<![' + protocolSymbols.identifierCharacters + '])(?:' +
+        names.join('|') + ')(?![' + protocolSymbols.identifierCharacters + '])', 'u');
+    const frameLengthNames = boundaryPattern(['FRAME_LENGTH', 'PAYLOAD_LENGTH']);
+    const boundaryLengthNames = boundaryPattern(['REMAINING', 'FRAME_LENGTH', 'PAYLOAD_LENGTH']);
+    const streamContextNames = boundaryPattern(['FRAME_LENGTH', 'PAYLOAD_LENGTH', 'REMAINING', 'PARENT_REMAINING']);
+    const lengthFunction = new RegExp('(?<![' + protocolSymbols.identifierCharacters + '])LEN\\s*\\(', 'u');
     const legacyEncodingMaps = new Map();
     const compiledProtocols = new WeakSet();
     const TYPES = Object.freeze({ uint8: [1, 'getUint8', 'setUint8'], int8: [1, 'getInt8', 'setInt8'],
@@ -106,7 +117,7 @@
         return Uint8Array.from(value);
     }
     function safeName(name) {
-        return typeof name === 'string' && /^[A-Za-z_$][\w$]*$/.test(name) && !FORBIDDEN.has(name);
+        return typeof name === 'string' && protocolSymbols.fieldName.test(name) && !FORBIDDEN.has(name);
     }
     function lookup(object, path) {
         if (Object.hasOwn(object, path)) return object[path];
@@ -129,16 +140,16 @@
         }
         if (typeof source !== 'string' || source.length > LIMITS.expression)
             fail('schema', 'Expression exceeds safe length limit');
-        const tokens = [], pattern = /\s*(0x[\da-f]+|(?:\d+(?:\.\d*)?|\.\d+)|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*|>>>|===|!==|<<|>>|<=|>=|==|!=|&&|\|\||[()+\-*/%<>&^|!~,])/igy;
+        const tokens = [];
         let position = 0;
         while (position < source.trimEnd().length) {
-            pattern.lastIndex = position;
-            const match = pattern.exec(source);
+            expressionToken.lastIndex = position;
+            const match = expressionToken.exec(source);
             if (!match) fail('schema', `Unsafe expression: ${source}`);
             const token = match[1];
             if (token.split(/[.\[\]]/).some(part => FORBIDDEN.has(part)))
                 fail('schema', `Unsafe expression identifier: ${token}`);
-            tokens.push(token); position = pattern.lastIndex;
+            tokens.push(token); position = expressionToken.lastIndex;
             if (tokens.length > 128) fail('schema', 'Expression token limit exceeded');
         }
         let index = 0, depth = 0;
@@ -148,7 +159,7 @@
             if (token === '(') { node = parse(); if (tokens[index++] !== ')') fail('schema', 'Unclosed expression'); }
             else if (['+', '-', '!', '~'].includes(token)) node = { op: token, unary: parse(11) };
             else if (/^(?:\d|\.)/.test(token || '')) node = { literal: !token.includes('.') && !Number.isSafeInteger(Number(token)) ? BigInt(token) : Number(token) };
-            else if (/^[A-Za-z_$]/.test(token || '')) {
+            else if (identifierPrefix.test(token ?? '')) {
                 if (tokens[index] === '(') {
                     if (!reservedNames.protocolFunctions.includes(token)) fail('schema', `Unsafe expression function: ${token}`);
                     index++; const args = [];
@@ -265,7 +276,7 @@
         if (typeof schema.id !== 'string' || !schema.id.trim()) fail('schema', 'Protocol requires a stable id');
         if (!Array.isArray(schema.messages) || !schema.messages.length) fail('schema', 'Protocol requires messages');
         const compiled = { _compiledProtocol: true, schema, id: schema.id, messages: [], diagnostics: [], unified: schema.schemaVersion >= 3,
-            usesLengthFunction: /\bLEN\s*\(/.test(JSON.stringify(schema)),
+            usesLengthFunction: lengthFunction.test(JSON.stringify(schema)),
             messageById: new Map(), layoutWrites: [], symbolRenames, maxLength: schema.framing?.maxLength ?? LIMITS.frame, fieldCount: 0 };
         bounded(compiled.maxLength, LIMITS.frame, 'Frame length limit', 1);
         const framing = schema.framing ||= {};
@@ -507,7 +518,7 @@
             const trees = [...Object.values(field.expressions), field.selectorExpression,
                 ...Object.entries(field.checksumConfig ?? {}).filter(([key]) => key.endsWith('Expression')).map(([, value]) => value),
                 ...(field.branches ?? []).map(branch => branch.expressionTree)];
-            if (!field.expressionBoundaryScope && trees.some(tree => variables(tree).some(name => /\b(?:FRAME_LENGTH|PAYLOAD_LENGTH|REMAINING|PARENT_REMAINING)\b/.test(name)))) compiled.streamFrameContext = true;
+            if (!field.expressionBoundaryScope && trees.some(tree => variables(tree).some(name => streamContextNames.test(name)))) compiled.streamFrameContext = true;
             if (field.fields) prepareScan(field.fields);
             if (field.headerFields) prepareScan(field.headerFields);
             for (const branch of field.branches ?? []) prepareScan(branch.fields);
@@ -940,7 +951,7 @@
         compiled.frameAliases = new Map();
         const selectorPath = field => {
             if (field.selectorFieldId) return entries.get(field.selectorFieldId)?.path;
-            if (typeof field.selector !== 'string' || !/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(field.selector)) return null;
+            if (typeof field.selector !== 'string' || !selectorPathPattern.test(field.selector)) return null;
             const direct = [...entries.values()].find(entry => entry.path === field.selector);
             return direct?.path ?? field.selector;
         };
@@ -1055,7 +1066,7 @@
         const framing = compiled.framing, root = compiled.rootMessages[0];
         const needsEnd = (fields, boundedScope = false) => fields.some(field => {
             const repeatToEnd=elementRepeatToEnd(field);
-            const dependent = typeof (field.lengthFrom ?? field.length) === 'string' && /\b(?:REMAINING|FRAME_LENGTH|PAYLOAD_LENGTH)\b/.test(field.lengthFrom ?? field.length) || field.until === 'end' && (repeatToEnd||!field.expressions.length);
+            const dependent = typeof (field.lengthFrom ?? field.length) === 'string' && boundaryLengthNames.test(field.lengthFrom ?? field.length) || field.until === 'end' && (repeatToEnd||!field.expressions.length);
             const boundedChild = boundedScope || Boolean(field.lengthRelation) || field.byteLength > 0 || Boolean(field.lengthSource || field.boundary) || Boolean(field.lengthFrom && field.lengthFrom !== 'contents' && !dependent);
             return dependent && !boundedScope && (repeatToEnd||!field.lengthRelation) || field.fields && needsEnd(field.fields, boundedChild) || (field.branches || []).some(branch => needsEnd(branch.fields, boundedChild));
         });
@@ -2358,7 +2369,7 @@
                 if (field.expressions.offset) cursor = (field.offsetBase === 'frame' ? 0 : base) + bounded(evaluate(field.expressions.offset, local), compiled.maxLength, 'Field offset');
                 if (cursor < base || cursor > end) fail('boundary', 'Field offset is outside its containing segment', { nodeId: field.id });
                 const storage = { field, offset: cursor, path }; encodedOffsets.set(path, storage);
-                const unknownFrameLength = !context.FRAME_LENGTH && typeof field.lengthFrom === 'string' && /\b(?:FRAME_LENGTH|PAYLOAD_LENGTH)\b/.test(field.lengthFrom);
+                const unknownFrameLength = !context.FRAME_LENGTH && typeof field.lengthFrom === 'string' && frameLengthNames.test(field.lengthFrom);
                 const unboundedRemaining = field.lengthFrom === 'REMAINING' && (parentContext._inferLength || end === compiled.maxLength && !context.FRAME_LENGTH);
                 const inferredLength = compiled.unified && (field.autoLengthSource || field.lengthRelationCandidate && field.length === 'REMAINING' || unboundedRemaining || field.lengthFrom === 'contents' || field.legacyPayload || field.endBytes || unknownFrameLength);
                 const boundedLength = !inferredLength && field.expressions.length ? bounded(evaluate(field.expressions.length, local), compiled.maxLength, 'Field length') : undefined;

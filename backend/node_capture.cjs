@@ -55,6 +55,11 @@ function countFrames(source, header, payload) {
     add('archivedEvents', 1);
     if (header.protocol?.error) add('protocolErrorEvents', 1);
     if (header.event === 'pcm') {
+        if (header.encoding === 'probe-f64') {
+            add('probeFrames', header.count);
+            add('probeMissedFrames', header.droppedFrames ?? 0);
+            return header.count;
+        }
         const frames = payload.length / (4 * header.channels);
         add('audioFrames', frames);
         add('audioDroppedFrames', header.droppedFrames ?? 0);
@@ -193,6 +198,47 @@ class NodeCapture {
             { first, frames, channels, discontinuity: Boolean(discontinuity) });
     }
 
+    receiveProbe(source, batch) {
+        if (!this.activeState(source) || !source.visible) return;
+        const { first, count, rate, channelCount: channels, timestamps, values, clock, deviceTicks, timing } = batch;
+        if (!Number.isSafeInteger(first) || first < 0 || !Number.isInteger(count) || count < 1 || count > 4096 ||
+            !Number.isFinite(rate) || rate <= 0 || !Number.isInteger(channels) || channels < 1 || channels > 128 ||
+            !(timestamps instanceof Float64Array) || timestamps.length !== count ||
+            !(values instanceof Float64Array) || values.length !== count * channels ||
+            !['host-observation', 'mcu'].includes(clock)) throw new RangeError('探针采样块格式无效');
+        if (clock === 'mcu' && timing?.arrivedAt < source.captureAfter) return;
+        let trim = 0;
+        if (clock === 'host-observation') while (trim < count && timestamps[trim] < source.captureAfter) trim++;
+        const deviceFirst = timing?.deviceFirst;
+        const previous = source.previousProbePosition;
+        const sameDeviceEpoch = previous && clock === 'mcu' && timing?.epoch === previous.epoch && Number.isSafeInteger(deviceFirst);
+        let epochDelta = 0;
+        if (sameDeviceEpoch) {
+            epochDelta = (deviceFirst - previous.deviceEnd) | 0;
+            trim = Math.max(trim, -epochDelta);
+        }
+        if (trim >= count) return;
+        const restarting = source.probeOffset === undefined && source.sequence > 0;
+        if (source.probeOffset === undefined)
+            source.probeOffset = restarting ? source.sequence + Math.max(0, epochDelta + trim) - (first + trim) : 0;
+        source.previousProbePosition = null;
+        if (Number.isSafeInteger(deviceFirst)) source.probePosition = { epoch: timing.epoch, deviceEnd: deviceFirst + count };
+        const bytes = view => Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+        const frames = count - trim, start = first + trim + source.probeOffset, timestamp = timestamps[trim];
+        const hasTicks = deviceTicks?.length === count;
+        const tickBytes = hasTicks ? Buffer.allocUnsafe(frames * 8) : null;
+        if (tickBytes) for (let i = 0; i < frames; i++) tickBytes.writeDoubleLE(Number(deviceTicks[trim + i]), i * 8);
+        const parts = [bytes(values.subarray(trim * channels)), bytes(timestamps.subarray(trim))];
+        if (tickBytes) parts.push(tickBytes);
+        const discontinuity = Boolean(batch.discontinuity || trim || restarting);
+        source.sequence = start + frames;
+        this.record(source, { event: 'pcm', encoding: 'probe-f64', first: start, count: frames, rate, channels,
+            timestamp, clock, deviceTicks: hasTicks, discontinuity,
+            timing: { ...timing, deviceFirst: (deviceFirst ?? first) + trim },
+            droppedFrames: restarting ? Math.max(0, epochDelta + trim) : batch.droppedFrames ?? 0 }, Buffer.concat(parts),
+        { first: start, frames, channels, discontinuity, width: 8 });
+    }
+
     record(source, fields, payload = null, sample) {
         const stream = source.stream;
         const header = { ...fields, source: source.key, stream, cursor: this.journal.head(stream) + 1 };
@@ -314,7 +360,7 @@ class NodeCapture {
     readWorkspaceBatch(batch, remainingBytes = WORKSPACE_CAPTURE_BYTES) {
         const { id, first: ordinal, keepFrom, mode, frames, columns, markers, exact, captureRead, rawPackets } = batch ?? {};
         const { stream, epoch, first, end } = captureRead ?? {};
-        const width = mode === 'PCM_Audio' ? 4 : mode === 'Data_Array' ? 8 : 0;
+        const width = mode === 'PCM_Audio' ? this.samples.width(stream, epoch) : mode === 'Data_Array' ? 8 : 0;
         if (!width || typeof id !== 'string' || typeof stream !== 'string' || Reflect.ownKeys(captureRead).length !== 4 ||
             ![epoch, first, end, ordinal, keepFrom, remainingBytes].every(Number.isSafeInteger) ||
             first < 0 || keepFrom < 0 || keepFrom > ordinal || remainingBytes < 0 ||
@@ -334,7 +380,7 @@ class NodeCapture {
     }
 
     replay(requested, retained, { canGoLive = true, fairSources, nextStream, feed = false, respectClear } = {}) {
-        const { missing, ...batch } = this.journal.replay(requested, retained, canGoLive, { fairSources, nextStream, respectClear });
+        const { missing, ...batch } = this.journal.replay(requested, retained, canGoLive, { fairSources, nextStream, respectClear, feed });
         if (!feed) this.replayCounts.sentEvents += batch.header.lengths.length;
         this.replayCounts.reportedMissingEvents += missing;
         return batch;

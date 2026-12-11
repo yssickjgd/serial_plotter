@@ -2,14 +2,16 @@
 (function (root) {
     'use strict';
     const clone = value => JSON.parse(JSON.stringify(value));
-    const identifier = /^[A-Za-z_$][\w$]*$/;
+    const { identifier, identifierCharacters, fieldName, pathToken } = typeof module !== 'undefined' && module.exports
+        ? require('./protocolSymbols').ProtocolSymbols : root.SerialPlotter.ProtocolSymbols;
+    const identifierPrefix = new RegExp('^' + identifier, 'u');
     const reservedNames = typeof module !== 'undefined' && module.exports ? require('./reservedNames').ReservedNames : root.SerialPlotter.ReservedNames;
     const expressionKeys = new Set(['condition', 'count', 'length', 'lengthFrom', 'offset', 'selector', 'lengthField', 'until', 'expression', 'value', 'checksum.start', 'checksum.end']);
     const wireWidths = { uint8: 1, int8: 1, bool: 1, uint16: 2, int16: 2, uint32: 4,
         int32: 4, float32: 4, uint64: 8, int64: 8, float64: 8 };
 
-    function safeName(value) { return typeof value === 'string' && identifier.test(value) && !reservedNames.error(value, 'field'); }
-    function assertName(value) { const conflict = reservedNames.error(value, 'field'); if (conflict) throw new Error(conflict); if (!safeName(value)) throw new Error(`Invalid machine name: ${value}`); }
+    function safeName(value) { return typeof value === 'string' && fieldName.test(value) && !reservedNames.error(value, 'field'); }
+    function assertName(value) { const conflict = reservedNames.error(value, 'field'); if (conflict) throw new Error(conflict); if (!safeName(value)) throw new Error('变量名可用中文或其他字母、数字、下划线及 $，开头不能是数字。'); }
     function usedIds(protocol) {
         const ids = new Set([protocol.id]);
         visit(protocol, entry => { if (entry.node.id) ids.add(entry.node.id); });
@@ -63,6 +65,13 @@
                 depth: entry.depth, path: entry.path });
         });
         return rows;
+    }
+    function displayFieldPart(field) {
+        const repeated = field.count !== undefined || field.until === 'end' || ['repeat', 'tlv'].includes(field.type);
+        return field.name + (repeated ? '[0]' : '');
+    }
+    function displayBranchPart(branch) {
+        return String(branch.label || branch.legacyMessage?.name || branch.id).replace(/[\\[\]]/g, '\\$&');
     }
     function normalizeIds(input) {
         const protocol = clone(input), ids = new Set([protocol.id]);
@@ -261,7 +270,7 @@
         changes.sort((a, b) => b[0].length - a[0].length);
         for (const rule of after.rules) for (const [owner, key] of [[rule, 'expression'], [rule, 'value'], [rule, 'condition'], [rule.checksum, 'start'], [rule.checksum, 'end']]) {
             if (typeof owner?.[key] !== 'string') continue;
-            owner[key] = owner[key].replace(/\b[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*/g, token => {
+            owner[key] = owner[key].replace(pathToken, token => {
                 const prefix = token.startsWith('CURRENT.') ? 'CURRENT.' : '', path = token.slice(prefix.length);
                 const plain = path.replace(/\[\d+\]/g, '');
                 const change = changes.find(([oldPath]) => plain === oldPath || plain.startsWith(oldPath + '.'));
@@ -301,7 +310,7 @@
         if (typeof source !== 'string') return source;
         const escaped = before.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const qualifiers = strict ? 'CURRENT|PARENT' : 'CURRENT|PARENT|current|parent';
-        const pattern = new RegExp(`(^|[^A-Za-z0-9_$.])(?:(${qualifiers})\\.)?${escaped}(?![A-Za-z0-9_$])`, 'g');
+        const pattern = new RegExp(`(^|[^${identifierCharacters}.])(?:(${qualifiers})\\.)?${escaped}(?![${identifierCharacters}])`, 'gu');
         return source.replace(pattern, (match, prefix, qualifier) => {
             if (qualifier?.toUpperCase() === 'PARENT' && depth !== 1 && !(parentInCurrent && depth === 0) || qualifier?.toUpperCase() === 'CURRENT' && depth !== 0)
                 return match;
@@ -310,7 +319,7 @@
         });
     }
     function renameField(input, id, changes, external = []) {
-        const protocol = clone(input), entry = findEntry(protocol, id, 'field');
+        const protocol = clone(input), entry = findEntry(protocol, id, 'field') ?? findEntry(protocol, id, 'bit');
         if (!entry) throw new Error(`Unknown field: ${id}`);
         const before = entry.node.name, name = changes.name ?? before;
         assertName(name);
@@ -342,7 +351,7 @@
                 if (field.name === before) shadowed = true;
             }
         }
-        rewriteFields(entry.array.slice(entry.index + 1), 0);
+        if (entry.kind === 'field') rewriteFields(entry.array.slice(entry.index + 1), 0);
         // TLV value fields share the item scope with its already-read header.
         // The owner selector and automatic length binding are consumers too.
         const tlv = findField(protocol, entry.parentId);
@@ -369,9 +378,7 @@
             const property = nested ? reference.property.slice(9) : reference.property, container = nested ? consumer?.checksum : consumer;
             if (!container || typeof container[property] !== 'string') continue;
             const previous = container[property];
-            const pattern = /(^|[^A-Za-z0-9_$.])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*)/g;
-            container[property] = previous.replace(pattern, (match, prefix, token) =>
-                prefix + (reference.replacements[token] || token));
+            container[property] = previous.replace(pathToken, token => reference.replacements[token] ?? token);
             const found = references.find(item => item.kind === 'expression' &&
                 item.nodeId === reference.nodeId && item.property === reference.property);
             if (found) Object.assign(found, { previous: found.previous ?? previous, value: container[property] });
@@ -388,15 +395,16 @@
     function hasQualifiedIdentifier(source, before, qualifier) {
         if (typeof source !== 'string') return false;
         const escaped = before.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        return new RegExp(`(^|[^A-Za-z0-9_$.])${qualifier}\\.${escaped}(?![A-Za-z0-9_$])`).test(source);
+        return new RegExp(`(^|[^${identifierCharacters}.])${qualifier}\\.${escaped}(?![${identifierCharacters}])`, 'u').test(source);
     }
     function qualifiedReferences(protocol, targetId, after) {
-        const results = [], target = findField(protocol, targetId);
+        const results = [], target = findNode(protocol, targetId);
         if (!target) return results;
-        const nameOf = part => /^[A-Za-z_$][\w$]*/.exec(part)?.[0];
+        const nameOf = part => identifierPrefix.exec(part)?.[0];
         const childFields = field => [
             ...(field.ref ? protocol.structures?.[field.ref] || [] : field.fields || []),
             ...(field.headerFields || []),
+            ...(field.bits || []),
             ...(field.branches || []).flatMap(branch => branch.fields || [])
         ];
         function rewriteToken(token, available, current, parent, replacements, ambiguous) {
@@ -425,9 +433,8 @@
             for (const [property, source] of Object.entries(node)) {
                 if (!expressionKeys.has(property) || typeof source !== 'string') continue;
                 const replacements = Object.create(null), ambiguous = new Set();
-                const pattern = /(^|[^A-Za-z0-9_$.])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*)/g;
-                source.replace(pattern, (_, prefix, token) =>
-                    prefix + rewriteToken(token, available, current, parent, replacements, ambiguous));
+                for (const token of source.match(pathToken) ?? [])
+                    rewriteToken(token, available, current, parent, replacements, ambiguous);
                 if (Object.keys(replacements).length) results.push({ kind: 'expression', nodeId: node.id,
                     property, replacements });
                 for (const token of ambiguous) results.push({ kind: 'unresolved', nodeId: node.id,
@@ -478,10 +485,9 @@
         return results;
     }
     function inspectReferences(protocol, id, external = []) {
-        const target = findField(protocol, id), result = [];
-        if (!target) return result;
-        const before = target.name;
-        const owner = findEntry(protocol, id, 'field');
+        const owner = findEntry(protocol, id, 'field') ?? findEntry(protocol, id, 'bit'), result = [];
+        if (!owner) return result;
+        const target = owner.node, before = target.name;
         function scan(value, nodeId, depth, shadowed = false, parentInCurrent = false) {
             if (!value || typeof value !== 'object') return;
             for (const [key, child] of Object.entries(value)) {
@@ -504,7 +510,7 @@
                 if (field.name === before) shadowed = true;
             }
         }
-        scanFields(owner.array.slice(owner.index + 1), 0);
+        if (owner.kind === 'field') scanFields(owner.array.slice(owner.index + 1), 0);
         const tlv = findField(protocol, owner.parentId);
         if (tlv?.type === 'tlv' && tlv.headerFields === owner.array) {
             scan({ selector: tlv.selector, lengthField: tlv.lengthField }, tlv.id, 0);
@@ -924,7 +930,7 @@
                     { id: 'tlv-unknown', label: '其它类型 / 保留原始字节', default: true, fields: [] }] }
             ] }] });
     }
-    const ProtocolModel = { normalizeIds, findNode, findField, flattenFields, insertField, removeField,
+    const ProtocolModel = { normalizeIds, findNode, findField, flattenFields, displayFieldPart, displayBranchPart, insertField, removeField,
         moveField, reorderBranch, duplicateField, makeStructureIndependent, renameField, inspectReferences,
         getLengthBindings, getLengthTargets, bindLengthTarget, unbindLengthTarget, isLengthSource,
         createHistory, pushHistory, undo, redo, createProtocol, duplicateProtocol, deleteProtocol,

@@ -31,6 +31,8 @@ class ChannelConfigView {
                 if (input.value !== name) input.value = name;
                 input.title = name; input.removeAttribute('aria-invalid'); input.setCustomValidity?.('');
             }
+            const error = this.field(list, index, 'channel-name-error');
+            if (error) { error.textContent = ''; error.hidden = true; }
             this.field(list, index, 'channel-visible')?.setAttribute('aria-label',
                 `显示 ${globalThis.SerialPlotter.formatChannelId(index)} ${name}`);
             this.windows.get(list)?.refilter();
@@ -109,29 +111,39 @@ class ChannelConfigView {
                 const name = this.document.createElement('input'); name.type = 'text'; name.className = 'channel-readonly-name channel-name-editor';
                 name.value = channel.name; name.title = channel.name; name.setAttribute('data-role', 'channel-name');
                 name.setAttribute('aria-label', `${label.textContent} 名称（来源共用）`);
-                const clearError = () => { name.removeAttribute('aria-invalid'); name.setCustomValidity?.(''); name.title = channel.name; this.showError(widget, ''); };
+                const feedback = this.document.createElement('div'); feedback.className = 'channel-definition-error';
+                feedback.id = `widget-${widget.type}-name-error-${index}`;
+                feedback.setAttribute('data-role', 'channel-name-error'); feedback.setAttribute('role', 'status'); feedback.hidden = true;
+                name.setAttribute('aria-describedby', feedback.id);
+                const showNameError = (message = '') => {
+                    if (message) name.setAttribute('aria-invalid', 'true'); else name.removeAttribute('aria-invalid');
+                    name.setCustomValidity?.(message); name.title = message || channel.name;
+                    feedback.textContent = message; feedback.hidden = !message;
+                    this.showError(widget, message);
+                };
+                const checkName = () => this.controller.checkChannelNames?.(widget.capture, [[index + 1, name.value]]).get(index + 1);
                 const commitName = () => {
                     try {
                         if (name.value !== channel.name) { this.controller.setChannelName(index, name.value, widget.capture); channel.name = name.value; }
-                        clearError();
+                        showNameError();
                     } catch (error) {
-                        name.setAttribute('aria-invalid', 'true'); name.setCustomValidity?.(error.message); name.title = error.message;
-                        this.showError(widget, error.message); name.reportValidity?.();
+                        showNameError(error.message); name.reportValidity?.();
                     }
                 };
+                listenRow(name, 'input', event => { if (!event.isComposing) showNameError(checkName()); });
                 listenRow(name, 'change', commitName);
                 listenRow(row, 'pointerleave', () => { if (name.value !== channel.name) commitName(); });
                 listenRow(name, 'keydown', event => {
                     if (event.isComposing || event.keyCode === 229) return;
                     if (event.key === 'Enter') { event.preventDefault(); commitName(); }
-                    if (event.key === 'Escape') { event.preventDefault(); name.value = channel.name; clearError(); }
+                    if (event.key === 'Escape') { event.preventDefault(); name.value = channel.name; showNameError(); }
                 });
                 const visible = this.document.createElement('input'); visible.type = 'checkbox';
                 visible.checked = this.controller.channelVisible(widget, index); visible.disabled = !channel.signal;
                 visible.setAttribute('data-role', 'channel-visible'); visible.setAttribute('aria-label', `显示 ${label.textContent} ${channel.name}`);
                 visible.title = channel.signal ? '当前控件的可见性' : '此通道不是当前显示方式的信号';
                 listenRow(visible, 'change', () => this.controller.setChannelVisible(index, visible.checked));
-                row.append(label, color, name, visible); rows.push(row);
+                row.append(label, color, name, visible, feedback); rows.push(row);
             }
             if (end < channels.length) rows.push(spacer((channels.length - end) * this.rowHeight));
             if (!channels.length) {

@@ -54,6 +54,18 @@ test('source sidebar drag order and width are restored without changing source i
     assert.equal(restored.get('serial-source-resizer').getAttribute('aria-valuenow'), '340');
 });
 
+test('canceling the ELF file chooser keeps the communications dialog and current source open', t => {
+    const f = communications(t, { wide: true });
+    f.click('serial-source-add');
+    const dialog = f.get('serial-config-dialog');
+    const name = f.get('serial-config-name').value;
+    f.get('probe-elf').dispatchEvent({ type: 'cancel', bubbles: true });
+    assert.equal(dialog.open, true);
+    assert.equal(f.get('serial-config-name').value, name);
+    dialog.dispatchEvent({ type: 'cancel' });
+    assert.equal(dialog.open, false);
+});
+
 test('the selected source has its binding and connection actions at the bottom of connection parameters', t => {
     const f = communications(t, { wide: true });
     const footer = f.get('serial-config-form').children.at(-1);
@@ -72,7 +84,7 @@ test('the selected source has its binding and connection actions at the bottom o
     assert.equal(f.get('serial-2-bind').hidden, true);
     assert.equal(f.get('serial-2-binding').hidden, true);
     assert.equal(second.hidden, false);
-    f.click('serial-2-remove');
+    f.click('serial-2-remove'); f.click('widget-delete-confirm');
     assert.equal(footer.contains(second), false);
     assert.equal(primary.hidden, false);
 });
@@ -138,7 +150,17 @@ test('deleting another source from the source list preserves the selected source
     assert.equal(f.get('serial-2-remove').closest('#serial-source-nav'), f.get('serial-source-nav'));
     assert.equal(f.get('serial-primary-remove'), null);
     assert.equal(scope.textContent, '来源共用');
+    const name = f.app.serialSources.get('serial-2').settings.name;
     f.click('serial-2-remove');
+    assert.equal(f.get('widget-delete-dialog').open, true);
+    assert.equal(f.get('widget-delete-heading').textContent, '删除通讯来源');
+    assert.ok(f.get('widget-delete-message').textContent.includes(name));
+    assert.equal(f.app.serialSources.has('serial-2'), true);
+    f.click('widget-delete-cancel');
+    assert.equal(f.get('widget-delete-dialog').open, false);
+    assert.equal(f.get('serial-config-dialog').open, true);
+    assert.equal(f.app.serialSources.has('serial-2'), true);
+    f.click('serial-2-remove'); f.click('widget-delete-confirm');
     assert.equal(f.app.serialSources.has('serial-2'), false);
     assert.equal(f.get('serial-config-name').value, primaryName);
     assert.equal(scope.textContent, '全局共用');
@@ -149,15 +171,18 @@ test('deleting the selected source confirms retained records before rebinding th
     f.click('serial-source-add');
     const secondary = f.app.serialSources.get('serial-2');
     secondary.capture.receive(Uint8Array.of(7));
-    let confirmationCount = 0;
-    f.window.confirm = () => ++confirmationCount === 2;
-
-    f.click('serial-2-remove');
-    assert.equal(f.app.serialSources.get('serial-2'), secondary);
-    assert.equal(f.app.engineView.engine, secondary.capture.dataEngine);
     f.get('serial-2-remove').focus();
     f.click('serial-2-remove');
-    assert.equal(confirmationCount, 2);
+    const confirmation = f.get('widget-delete-dialog');
+    assert.equal(confirmation.open, true);
+    assert.match(f.get('widget-delete-message').textContent, /接收记录/);
+    confirmation.dispatchEvent({ type: 'cancel' });
+    assert.equal(confirmation.open, false);
+    assert.equal(f.get('serial-config-dialog').open, true);
+    assert.equal(f.app.serialSources.get('serial-2'), secondary);
+    assert.equal(secondary.capture.history.endByte, 1);
+    assert.equal(f.app.engineView.engine, secondary.capture.dataEngine);
+    f.click('serial-2-remove'); f.click('widget-delete-confirm');
     assert.equal(f.app.serialSources.has('serial-2'), false);
     assert.equal(f.app.engineView.engine, f.app.dataEngine);
     assert.equal(f.document.activeElement.getAttribute('aria-controls'), 'serial-primary-details');
@@ -168,7 +193,7 @@ test('synchronized grid settings belong to the main channel tab and plot help fo
     assert.ok(f.get('workspace-grid-settings').closest('#tab-channel-configuration'));
     assert.equal(f.get('workspace-grid-settings').closest('#engine-communication'), null);
     f.click('serial-manager-close');
-    f.click('workspace-channel-auto-map');
+    f.applyCommunicationSettings();
     const single = f.app.widgets.create({ type: 'wave' });
     const multi = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
     f.app.widgets.activate(multi.id);
@@ -198,8 +223,6 @@ test('alignment and sampling are separate groups with matching resync help and m
     assert.match(summaries[0], /同时/);
     f.change('sidebar-timebase-mode', 'fixed');
     assert.equal(f.get('sidebar-timebase-fixed').hidden, false);
-    assert.equal(f.get('sidebar-resync-fixed').hidden, true);
-    f.get('sidebar-time-alignment-group').dispatchEvent({ type: 'pointerleave' });
     assert.equal(f.get('sidebar-resync-fixed').hidden, false);
     assert.equal(f.get('channel-resync-fixed').hidden, false);
     f.change('channel-timebase-mode', 'receive');
@@ -228,9 +251,10 @@ test('sidebar selections keep independent drafts and survive changes to the sour
         f.get(id).dispatchEvent(enter);
         assert.equal(enter.defaultPrevented, undefined, 'Enter remains available to the source picker');
     }
-    f.change('sidebar-config-offset', '-12');
+    const offset = f.get('sidebar-config-offset');
+    offset.value = '-12';
+    offset.dispatchEvent({ type: 'input', bubbles: true });
     f.change('sidebar-grid-method', 'linear');
-    f.get('sidebar-sampling-group').dispatchEvent({ type: 'pointerleave' });
     assert.equal(f.app.getConfig().workspaceChannels.methods['serial-2'], 'linear');
     assert.equal(f.get('sidebar-config-offset').value, '-12');
     assert.equal(f.app.serialSources.get('serial-2').settings.timeOffsetMs, 0);
@@ -248,7 +272,7 @@ test('sidebar selections keep independent drafts and survive changes to the sour
     f.click('serial-source-add');
     assert.equal(f.get('sidebar-sampling-source').value, 'serial-2');
     assert.equal(f.get('sidebar-alignment-source').value, 'primary');
-    f.click('serial-2-remove');
+    f.click('serial-2-remove'); f.click('widget-delete-confirm');
     assert.equal(f.get('sidebar-sampling-source').value, 'primary');
     assert.equal(f.get('sidebar-alignment-source').value, 'primary');
     assert.deepEqual(f.get('sidebar-sampling-source').options.map(option => option.value), ['primary', 'serial-3']);
@@ -271,13 +295,17 @@ test('sidebar timing settings apply from the main view and confirm the saved val
     assert.equal(f.get('sidebar-alignment-status').classList.contains('is-error'), false);
 
     f.change('sidebar-grid-method', 'quadratic');
-    f.change('sidebar-resync-batches', '0');
-    f.get('sidebar-sampling-group').dispatchEvent({ type: 'pointerleave' });
+    const batches = f.get('sidebar-resync-batches');
+    batches.value = '0';
+    batches.dispatchEvent({ type: 'input', bubbles: true });
+    batches.dispatchEvent({ type: 'pointerleave' });
     assert.match(f.get('sidebar-sampling-status').textContent, /连续批次数/);
     assert.equal(f.get('sidebar-sampling-status').classList.contains('is-error'), true);
-    assert.equal(f.app.getConfig().workspaceChannels.methods['serial-2'], 'hold');
-    f.change('sidebar-resync-batches', '5');
-    f.get('sidebar-sampling-group').dispatchEvent({ type: 'pointerleave' });
+    assert.equal(f.app.getConfig().workspaceChannels.methods['serial-2'], 'quadratic');
+    assert.equal(f.app.getConfig().workspaceChannels.timebases['serial-2'].resyncBatches, 3);
+    batches.value = '5';
+    batches.dispatchEvent({ type: 'input', bubbles: true });
+    batches.dispatchEvent({ type: 'blur' });
     assert.equal(f.app.getConfig().workspaceChannels.timebases['serial-2'].resyncBatches, 5);
     assert.equal(f.app.getConfig().workspaceChannels.methods['serial-2'], 'quadratic');
     assert.equal(f.get('sidebar-sampling-status').textContent, '设置已应用');
@@ -361,6 +389,46 @@ test('the sidebar and communication dialog edit one persistent resync policy per
     assert.equal(restored.get('channel-resync-confirmation').value, '36.5');
 });
 
+test('main-view synchronization and buffer inputs commit at the edited field', async t => {
+    const f = communications(t);
+    const events = [];
+    const workspace = f.app.workspaceChannels;
+    const apply = workspace.changeGridForFuture.bind(workspace);
+    workspace.changeGridForFuture = grid => { events.push(grid.waitMs); return apply(grid); };
+    const edit = (id, value, trigger) => {
+        const input = f.get(id);
+        input.value = value;
+        input.dispatchEvent({ type: 'input', bubbles: true });
+        input.dispatchEvent({ type: trigger, key: trigger === 'keydown' ? 'Enter' : undefined });
+        return input;
+    };
+    const input = edit('workspace-wait-ms', '500', 'pointerleave');
+    assert.equal(workspace.waitMs, 500);
+    assert.equal(f.get('workspace-grid-state').textContent, '同步表设置已应用');
+    input.dispatchEvent({ type: 'change', bubbles: true });
+    input.dispatchEvent({ type: 'blur' });
+    assert.deepEqual(events, [500], 'the later native events must not reapply the saved value');
+    edit('workspace-wait-ms', '750', 'blur');
+    assert.equal(workspace.waitMs, 750);
+    edit('workspace-wait-ms', '800', 'keydown');
+    assert.equal(workspace.waitMs, 800);
+    edit('workspace-wait-ms', '-1', 'pointerleave');
+    assert.equal(workspace.waitMs, 800);
+    assert.match(f.get('workspace-grid-state').textContent, /等待后点/);
+
+    f.click('serial-source-add');
+    f.click('serial-manager-close');
+    f.change('sidebar-alignment-source', 'serial-2');
+    f.change('sidebar-sampling-source', 'serial-2');
+    f.change('sidebar-timebase-mode', 'fixed');
+    edit('sidebar-config-offset', '-20', 'pointerleave');
+    edit('sidebar-resync-confirmation', '123', 'blur');
+    edit('capture-memory-mib', '2048', 'pointerleave');
+    assert.equal(f.app.serialSources.get('serial-2').settings.timeOffsetMs, -20);
+    assert.equal(f.app.getConfig().workspaceChannels.timebases['serial-2'].resyncConfirmationMs, 123);
+    assert.equal(f.app.getConfig().global.captureMemoryMiB, 2048);
+});
+
 test('main-view waveform and buffer fields apply on Enter or pointerleave without opening the dialog', t => {
     const f = bootApplication();
     t.after(() => f.app.dispose());
@@ -372,7 +440,8 @@ test('main-view waveform and buffer fields apply on Enter or pointerleave withou
     assert.equal(f.app.getConfig().global.plotWindowSeconds, '2');
     const memory = f.get('capture-memory-mib');
     memory.value = '2048';
-    f.get('board-toolbar').dispatchEvent({ type: 'pointerleave' });
+    memory.dispatchEvent({ type: 'input' });
+    memory.dispatchEvent({ type: 'pointerleave' });
     assert.equal(f.app.getConfig().global.captureMemoryMiB, 2048);
     assert.equal(f.get('serial-config-dialog').open, undefined);
 });
@@ -428,8 +497,10 @@ test('connection fields apply independently while the footer commits the other s
 
     f.change('serial-config-offset', '-30');
     f.click('serial-manager-close');
-    f.change('sidebar-config-offset', '-14');
-    f.get('sidebar-time-alignment-group').dispatchEvent({ type: 'pointerleave' });
+    const offset = f.get('sidebar-config-offset');
+    offset.value = '-14';
+    offset.dispatchEvent({ type: 'input', bubbles: true });
+    offset.dispatchEvent({ type: 'pointerleave' });
     f.selectConnection('serial-2');
     assert.equal(f.get('serial-config-offset').value, '-14');
     f.click('engine-apply');

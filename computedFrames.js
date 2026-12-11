@@ -49,8 +49,8 @@ class ComputedFrames {
         this.revision++;
         return removed;
     }
-    estimateAppendMemory(count, byteLength, frameLength, activeChannels) {
-        let bytes = this.raw.estimateAppendMemory(count, byteLength, frameLength, activeChannels);
+    estimateAppendMemory(count, byteLength, frameLength, activeChannels, probe) {
+        let bytes = this.raw.estimateAppendMemory(count, byteLength, frameLength, activeChannels, probe);
         count = Math.min(this.capacity, Math.max(1, Math.ceil(count)));
         const start = (this.raw.head + this.length) % this.raw.storageCapacity;
         for (let offset = 0; offset < count;) {
@@ -272,26 +272,29 @@ class ComputedFrames {
         this.backendEdit = pending;
         return pending;
     }
-    appendAudio(channels, timestamp, stepMs, order) {
+    appendAudio(channels, timestamp, stepMs, order, timestamps, probe) {
         const count = channels[0].length;
         const backend = this.formulaBackend();
         if (backend && this.definitions.some(definition => definition.type === 'formula')) {
             this.getBackendState(backend);
-            this.raw.appendAudio(channels, timestamp, stepMs, order);
+            this.raw.appendAudio(channels, timestamp, stepMs, order, timestamps, probe);
             this.serial += count;
             this.scheduleBackendFormulas(backend);
             return;
         }
         if (!backend) this._resumeLocalFormulas();
         if (!this.definitions.some(definition => definition.type === 'formula')) {
-            this.raw.appendAudio(channels, timestamp, stepMs, order);
+            this.raw.appendAudio(channels, timestamp, stepMs, order, timestamps, probe);
             this.serial += count;
             return;
         }
         const samples = new Float64Array(this.rawChannelCount).fill(NaN), bytes = new Uint8Array(0);
         for (let i = 0; i < count; i++) {
             for (let c = 0; c < channels.length; c++) samples[c] = channels[c][i];
-            this.append(samples, bytes, '', order + i, timestamp + i * stepMs);
+            const probeMetadata = probe?.gap ? probe : probe ? { ...probe, first: probe.first + i,
+                deviceTicks: probe.deviceTicks?.subarray(i, i + 1),
+                timing: { ...probe.timing, deviceFirst: (probe.timing?.deviceFirst ?? NaN) + i } } : undefined;
+            this.append(samples, bytes, '', order + i, timestamps?.[i] ?? timestamp + i * stepMs, { probeMetadata });
         }
     }
     append(samples, ...metadata) {

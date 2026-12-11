@@ -14,7 +14,7 @@ const widgetSymbolUtils = () => typeof module !== 'undefined' ? require('./confi
 const GLOBAL_DEFAULTS = {
     symbolVersion: 2,
     connType: 'serial', serialName: '主串口', serialBaud: '115200', serialData: '8', serialStop: '1', serialParity: 'none',
-    microphoneDeviceId: '', microphoneChannels: '1', audioKind: 'input', audioDeviceId: '', pythonSerialPath: '',
+    microphoneDeviceId: '', microphoneChannels: '1', audioKind: 'input', audioDeviceId: '', pythonSerialPath: '', probeSettings: null,
     netHost: '127.0.0.1', netPort: '8081', netLocalPort: '', maxPoints: '60000', plotWindowSeconds: '5',
     maxRawFrameBytes: widgetLimits.defaultMaxRawFrameBytes, captureMemoryMiB: widgetLimits.maxCaptureMemoryMiB,
     captureVisibleOnly: false, rebuildHistory: true, channelsCount: '1', dataType: 'float32',
@@ -192,6 +192,43 @@ function isSerialConnectionMode(mode) {
     return mode === 'serial' || mode === 'bridge-serial';
 }
 
+const probeVariableLimit = 128;
+const probeScalarSizes = { int8: 1, uint8: 1, int16: 2, uint16: 2, int32: 4, uint32: 4, float32: 4, float64: 8 };
+
+function normalizeProbeSettings(input = {}) {
+    const { probeAdapter = 'st-link', probeSpeed = 4000, probeRate = 1000,
+        probeTarget = '', probeSerial = '', probeVariables = [], probeEndian = 'little',
+        probeFingerprint = '', probeRamRanges = [], probeElfPath = '' } = input;
+    if (!['st-link', 'cmsis-dap', 'jlink'].includes(probeAdapter) || !['little', 'big'].includes(probeEndian) ||
+        ![probeTarget, probeSerial, probeFingerprint].every(value => typeof value === 'string' && value.length <= 1024))
+        throw new Error('探针连接参数无效');
+    if (typeof probeElfPath !== 'string' || probeElfPath.length > 4096 || /[\x00-\x1f]/.test(probeElfPath))
+        throw new Error('ELF 文件路径无效');
+    const integer = (value, min, max, label) => widgetConfigUtils.parseIntInRange(value, min, max, label);
+    const address = value => {
+        if (typeof value === 'string' && /^0x[0-9a-f]+$/i.test(value.trim())) value = Number(value);
+        return integer(value, 0, 0xffffffff, '探针地址');
+    };
+    const ranges = (Array.isArray(probeRamRanges) && probeRamRanges.length <= 64) ? probeRamRanges.map(({ start, end }) => ({
+        start: address(start), end: integer(end, 1, 0x100000000, 'RAM 区间终点')
+    })) : null;
+    if (!ranges || ranges.some(({ start, end }) => start >= end ||
+        !((start >= 0x20000000 && end <= 0x40000000) || end <= 0x10000)))
+        throw new Error('ELF 中的 RAM 区间无效');
+    if (!Array.isArray(probeVariables) || probeVariables.length > probeVariableLimit) throw new Error('探针变量数超出范围');
+    const variables = probeVariables.map(({ id, name, type, address: value, compilationUnit, fieldPath }) => {
+        if (typeof id !== 'string' || id.length > 1024 || typeof name !== 'string' || !name.length || name.length > 1024 ||
+            !Object.hasOwn(probeScalarSizes, type)) throw new Error('探针变量类型或名称无效');
+        return { id, name, address: address(value), type,
+            ...(typeof compilationUnit === 'string' && { compilationUnit: compilationUnit.slice(0, 1024) }),
+            ...(typeof fieldPath === 'string' && { fieldPath: fieldPath.slice(0, 1024) }) };
+    });
+    if (new Set(variables.map(value => value.id)).size !== variables.length) throw new Error('探针变量重复');
+    return { probeAdapter, probeSpeed: integer(probeSpeed, 1, 50000, 'SWD 速率'),
+        probeRate: integer(probeRate, 1, 10000, '目标采样率'), probeTarget: probeTarget.trim(), probeSerial: probeSerial.trim(),
+        probeVariables: variables, probeEndian, probeFingerprint, probeElfPath: probeElfPath.trim(), probeRamRanges: ranges };
+}
+
 function normalizeConnectionSettings(input) {
     const { mode = 'serial', baudRate = GLOBAL_DEFAULTS.serialBaud, dataBits = GLOBAL_DEFAULTS.serialData,
         stopBits = GLOBAL_DEFAULTS.serialStop, parity = GLOBAL_DEFAULTS.serialParity, host = GLOBAL_DEFAULTS.netHost,
@@ -213,7 +250,8 @@ function normalizeConnectionSettings(input) {
             throw new Error('麦克风设备标识无效');
         result.microphoneDeviceId = microphoneDeviceId;
         result.microphoneChannels = widgetConfigUtils.parseIntInRange(microphoneChannels, 1, 32, '麦克风声道数');
-    } else if (isSerialConnectionMode(mode)) {
+    } else if (mode === 'probe') Object.assign(result, normalizeProbeSettings(input));
+    else if (isSerialConnectionMode(mode)) {
         if (input.pythonSerialPath !== undefined) {
             if (typeof input.pythonSerialPath !== 'string' || input.pythonSerialPath.length > 512)
                 throw new Error('系统串口标识无效');
@@ -238,12 +276,60 @@ function serialSourceGlobals(globals, entry) {
         channelDefinitions: [...(entry.channelDefinitions ?? [])], channelRecords: [...(entry.channelRecords ?? [])] };
 }
 
+function reconcileMappedChannelMetadata(workspace, sources) {
+    const normalize = widgetRegistryUtils.normalizeChannelName;
+    const counts = names => {
+        const result = new Map();
+        for (const name of names) {
+            const key = normalize(name);
+            result.set(key, (result.get(key) ?? 0) + 1);
+        }
+        return result;
+    };
+    const replace = (used, before, after) => {
+        const key = normalize(before);
+        used.set(key, used.get(key) - 1);
+        used.set(after, (used.get(after) ?? 0) + 1);
+    };
+    const globalNames = counts(workspace.channelNames);
+    const catalogs = new Map([...sources].map(([id, source]) => [id, {
+        source,
+        records: new Map(source.channelRecords.map(record => [record.id, record])),
+        names: counts(source.channelRecords.map(record => record.name))
+    }]));
+    for (const [index, mapping] of workspace.mappings.entries()) {
+        const catalog = catalogs.get(mapping.sourceId), record = catalog.records.get(mapping.channelId);
+        const local = record.name, global = workspace.channelNames[index];
+        if (local !== global) {
+            // Recover saved source edits, keeping a global-only alias when the
+            // source still uses its generated channel label.
+            const name = [local, global].map(normalize).find(candidate => !widgetRegistryUtils.channelNameError(candidate) &&
+                (globalNames.get(candidate) ?? 0) <= Number(candidate === normalize(global)) &&
+                (catalog.names.get(candidate) ?? 0) <= Number(candidate === normalize(local)));
+            if (name !== undefined) {
+                replace(globalNames, global, name);
+                replace(catalog.names, local, name);
+                workspace.channelNames[index] = name;
+                record.name = catalog.source.channelNames[record.number - 1] = name;
+            }
+        }
+        mapping.name = workspace.channelNames[index];
+        const colors = catalog.source.channelColors, localIndex = record.number - 1;
+        const globalColor = workspace.channelColors[index];
+        // The original mapping color identifies a saved edit in either catalog.
+        const globalEdited = globalColor.toLowerCase() !== mapping.color.toLowerCase();
+        const color = (globalEdited ? globalColor : colors[localIndex] ?? globalColor).toLowerCase();
+        while (colors.length < localIndex) colors.push(widgetLimits.defaultChannelColors[colors.length % widgetLimits.defaultChannelColors.length]);
+        colors[localIndex] = workspace.channelColors[index] = mapping.color = color;
+    }
+}
+
 function normalizeConnectionSources(input = { nextNumber: 2, entries: [] }, globals, engineApi) {
     if (!input || !Array.isArray(input.entries) || !Number.isSafeInteger(input.nextNumber) || input.nextNumber < 2)
         throw new Error('接收来源配置无效');
     const entries = input.entries.map(entry => {
         const settings = normalizeConnectionSource(entry);
-        const channelCount = Math.max(settings.microphoneChannels ?? 1,
+        const channelCount = Math.max(settings.microphoneChannels ?? probeChannelCount(settings) ?? 1,
             widgetConfigUtils.parseIntInRange(entry.channelCount ?? globals.channelsCount, 1, 65535, '来源通道数'));
         const local = { ...globals, channelsCount: String(channelCount),
             channelNames: entry.channelNames ?? [], channelColors: entry.channelColors ?? [],
@@ -296,6 +382,7 @@ function normalizeChannelConfiguration(globals, symbolVersion) {
         throw new Error('通道名称无效');
     if (!Array.isArray(globals.channelColors) || globals.channelColors.some(color =>
         typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))) throw new Error('通道颜色无效');
+    globals.channelColors = [...globals.channelColors];
     if (!Array.isArray(globals.channelDefinitions)) throw new Error('通道运算配置无效');
     if (!Array.isArray(globals.channelRecords) || globals.channelRecords.length > 65535) throw new Error('通道身份记录无效');
     const stableIds = new Set(), stableNumbers = new Set();
@@ -328,11 +415,15 @@ function validateWorkspaceConfig(config) {
     widgetConfigUtils.validateConfig({ plotWindowPoints: windowPoints });
     globals.plotWindowSeconds = String(widgetConfigUtils.parsePlotWindowSeconds(globals.plotWindowSeconds));
     widgetConfigUtils.validateConfig(globals);
+    if (globals.probeSettings != null || globals.connType === 'probe')
+        globals.probeSettings = normalizeProbeSettings(globals.probeSettings ?? {});
     if (globals.connType === 'microphone') {
         const microphone = normalizeConnectionSettings({ mode: 'microphone', name: globals.serialName,
             microphoneDeviceId: globals.microphoneDeviceId, microphoneChannels: globals.microphoneChannels,
             audioKind: globals.audioKind, audioDeviceId: globals.audioDeviceId });
         globals.channelsCount = String(Math.max(Number(globals.channelsCount), microphone.microphoneChannels));
+    } else if (globals.connType === 'probe') {
+        globals.channelsCount = String(Math.max(Number(globals.channelsCount), probeChannelCount({ mode: 'probe', ...globals.probeSettings })));
     }
     if (!Number.isSafeInteger(globals.maxRawFrameBytes) || globals.maxRawFrameBytes < 64 || globals.maxRawFrameBytes > 64 * 1024 * 1024)
         throw new Error('原始帧分段上限需为 64–67108864 字节的整数');
@@ -356,6 +447,8 @@ function validateWorkspaceConfig(config) {
         if (sourceChannels.get(mapping.sourceId)?.get(mapping.channelId) !== mapping.number)
             throw new Error('全局通道引用了不存在的来源通道');
     }
+    if (workspaceChannels.mappings.length) reconcileMappedChannelMetadata(workspaceChannels,
+        new Map([['primary', globals], ...connectionById]));
     const ids = new Set();
     const widgets = config.widgets.map(widget => {
         if (!widget || !isValidWidgetId(widget.id) || ids.has(widget.id)) throw new Error('控件编号无效或重复');
@@ -453,7 +546,8 @@ function validateWorkspaceConfig(config) {
     send.commands = widgetCommandUtils().normalizeCommands(send.commands);
     if (send.protocol !== undefined) send.protocol = (typeof module !== 'undefined' ? require('./protocolSendView') : globalThis.SerialPlotter).normalizeProtocolCommand(send.protocol);
     if (!globals.channelColors.length) {
-        const colors = widgets.find(widget => widget.type === 'wave')?.settings.channels ?? [];
+        const colors = widgets.find(widget => widget.type === 'wave' &&
+            widget.settings.connectionSource === 'primary')?.settings.channels ?? [];
         globals.channelColors = colors.map(channel => channel.color ?? '#ff0000');
     }
     if (config.uiLayout !== undefined && (!config.uiLayout || typeof config.uiLayout !== 'object' || Array.isArray(config.uiLayout)))
@@ -517,7 +611,11 @@ function migrateWorkspaceConfig(legacy, legacyLayout) {
         tools: { sourceId: 'byte-1', referenceId: 'byte-1', exportSourceId: 'numeric' } });
 }
 
-const WidgetConfig = { GLOBAL_DEFAULTS, WAVE_DEFAULTS, BYTE_DEFAULTS,
+function probeChannelCount(settings) {
+    return settings.mode === 'probe' ? settings.probeVariables?.length || 1 : null;
+}
+
+const WidgetConfig = { GLOBAL_DEFAULTS, WAVE_DEFAULTS, BYTE_DEFAULTS, normalizeProbeSettings, probeChannelCount, probeScalarSizes, probeVariableLimit,
     isValidWidgetId, isSerialConnectionMode, normalizeConnectionSettings, normalizeConnectionSource, serialSourceGlobals, normalizeWidgetExportSettings, normalizeBufferExportSettings, normalizeWidgetSettings, validateWorkspaceConfig, migrateWorkspaceConfig };
 globalThis.SerialPlotter ??= {};
 globalThis.SerialPlotter.WidgetConfig = WidgetConfig;

@@ -21,6 +21,31 @@ test('uppercase protocol expressions use bounded scopes and preserve case-sensit
     assert.throws(() => Protocol.evaluateExpression('true'), /identifier/i);
 });
 
+test('Unicode protocol fields, bit slices and shared structures work in wire expressions', () => {
+    const schema = { id: 'unicode-fields', schemaVersion: 3, symbolVersion: 2,
+        structures: { '状态结构': [
+            { name: '状态', type: 'bitfield', byteLength: 1, bits: [{ name: '就绪', type: 'bool', length: 1, offset: 0 }] }
+        ] },
+        messages: [{ id: 'frame', byteLength: 3, fields: [
+            { name: '数据个数', type: 'uint8', byteLength: 1 },
+            { name: '采集状态', type: 'struct', ref: '状态结构', byteLength: 1 },
+            { name: '读数', type: 'bytes', byteLength: 0, lengthFrom: 'CURRENT.数据个数', condition: '数据个数 == 1' }
+        ] }], rules: [{ id: 'ready-check', type: 'assert', expression: '采集状态.状态.就绪 == TRUE && LEN(读数) == 1', strength: 'strong' }] };
+    const encoded = Protocol.encode(schema, 'frame', { '数据个数': 1, '采集状态': { '状态': { '就绪': true } }, '读数': [57] });
+    assert.deepEqual([...encoded], [1, 1, 57]);
+    const record = Protocol.decode(encoded, schema);
+    assert.equal(record.valid, true);
+    assert.equal(record.values['采集状态.状态.就绪'], true);
+    assert.deepEqual([...record.values['读数']], [57]);
+    const workerProtocol = require('node:vm').runInNewContext('(' + Protocol.createFactorySource() + ')(globalThis)');
+    assert.equal(workerProtocol.decode([...encoded], schema).values['采集状态.状态.就绪'], true);
+    assert.equal(Protocol.evaluateExpression('数据[1].温度 + 𠀀值', { 数据: [{}, { 温度: 7 }], 𠀀值: 2 }), 9);
+    for (const name of ['1温度', '有 空格', '素.值', '速度-值', '温度🙂']) {
+        const invalid = { ...schema, structures: { [name]: [] } };
+        assert.throws(() => Protocol.compile(invalid), /Invalid structure name/, name);
+    }
+});
+
 test('symbol v2 rejects reserved data names but keeps lowercase lookalikes as real fields', () => {
     for (const name of ['FRAME_LENGTH', 'CURRENT', 'SEQ', 'CH1', 'X', 'MIN', '_unknownTail', 'rawPayload']) {
         assert.throws(() => Protocol.compile({ id: 'reserved', symbolVersion: 2, framing: { fixedLength: 1 },

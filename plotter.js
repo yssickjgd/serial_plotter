@@ -26,6 +26,12 @@ const timeSummarySpectrumIntervalMs = 100;
 const minWorkerTracePoints = 8192;
 const waveformPointWorkers = new WeakMap();
 
+function recoveredMarkerGeometry(density) {
+    const diameter = Math.max(2 * plotSampleMarkerSize, 4 / density);
+    const strokeWidth = Math.max(1, .75 / density);
+    return { radius: (diameter - strokeWidth) / 2, strokeWidth };
+}
+
 function waveformClock() {
     return performance.timeOrigin + performance.now();
 }
@@ -127,6 +133,7 @@ class Plotter {
         this.document = this.canvas.ownerDocument ?? document;
         this.window = this.document.defaultView ?? window;
         this.viewOnly = options.viewOnly === true;
+        this.presentation = options.presentation;
         this.maxDrawFps = Number.isFinite(options.maxDrawFps) && options.maxDrawFps > 0 ? options.maxDrawFps : null;
         this.fftWorkerPool = options.fftWorkerPool ?? null;
         this._listeners = [];
@@ -239,13 +246,19 @@ class Plotter {
                 right: this.width - this.pX, bottom: this.height - this.pY } }),
             enabled: () => !this._presentationDeferred,
             getAxis: axis => this._interactionAxis(axis),
-            onZoom: (axis, bounds, full) => {
-                if (axis === 'y') this._setYZoom(bounds, full);
-                else if (bounds[1] - bounds[0] >= 1 - 1e-9) this._setXZoom(bounds[0], bounds[1] - bounds[0] + 1);
+            onPan: (axis, distance) => (axis === 'x' ? this.xScrollBar : this.yScrollBar).panBy(distance),
+            onZoom: (axis, bounds, full, animated) => {
+                if (axis === 'y') this._setYZoom(bounds, full, animated);
+                else if (bounds[1] - bounds[0] >= 1 - 1e-9) this._setXZoom(bounds[0], bounds[1] - bounds[0] + 1, null, animated);
+            },
+            onWheelZoomStart: () => { this.wheelZoomStart = this._viewportState(); },
+            onWheelZoomEnd: animation => {
+                if (animation.axis === null) this._markViewDirty();
+                else this._notifyViewportChange(this.wheelZoomStart);
             },
             onStart: (event, point) => this._onPointerDown(event, point), onMove: event => this._onPointerMove(event),
             onEnd: event => this._onPointerUp(event), onCancel: event => this._onPointerCancel(event),
-            onLeave: () => this._onMouseLeave(), onReset: () => this.followLatest()
+            onLeave: () => this._onMouseLeave(), onReset: () => this._restoreViewport()
         });
 
         this.resize();
@@ -291,7 +304,8 @@ class Plotter {
     }
 
     _cancelRender() {
-        if (this._raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this._raf);
+        if (typeof this._raf === 'function') this._raf();
+        else if (this._raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this._raf);
         this._raf = null;
     }
 
@@ -299,10 +313,11 @@ class Plotter {
         if (this._disposed || this._presentationDeferred || !this.isVisible || !this._inViewport || this._raf !== null ||
             !(this._dirty || this._scrollbarDirty) || (this.isPaused && !this._viewDirty) ||
             (this.displayMode !== 'time' && this._fftPending && !this._viewDirty)) return;
-        this._raf = requestAnimationFrame(() => {
+        const render = () => {
             this._raf = null;
             this.renderLoop();
-        });
+        };
+        this._raf = this.presentation ? this.presentation.request(render) : requestAnimationFrame(render);
     }
 
     _markViewDirty() {
@@ -343,6 +358,7 @@ class Plotter {
 
     setFrames(frames) {
         if (this._disposed || this.frames === frames) return;
+        this.viewport?.cancelWheelZoom(false);
         this.frames = frames;
         this._timeTickScale = null;
         this._sourceFirstOrder = frames.orderAt(0);
@@ -399,6 +415,7 @@ class Plotter {
 
     /** Retain shared time/search markers; only visible matches are drawn. */
     followLatest() {
+        this.viewport.cancelWheelZoom();
         const previousViewport = this._viewportState();
         this._selection = null; this._timeCenterOrder = null;
         this._clearTimeZoomAnchor();
@@ -588,6 +605,7 @@ class Plotter {
     }
     /** 应用绘图显示选项（时域/频域、Y 轴策略、去直流、Y 轴范围等） */
     setDisplayOptions(opts = {}) {
+        this.viewport?.cancelWheelZoom();
         const oldMode = this.displayMode;
         const oldDc = this.removeDcForFft;
         const oldWindow = this.fftWindow;
@@ -702,6 +720,7 @@ class Plotter {
 
     /** 清空所有通道数据，重置时域/频域视口到跟随模式 */
     clear() {
+        this.viewport?.cancelWheelZoom(false);
         this._clearTimeZoomAnchor();
         this._selection = null;
         this._timeCenterOrder = null;
@@ -723,7 +742,7 @@ class Plotter {
     setPresentationDeferred(deferred) {
         if (Boolean(this._presentationDeferred) === deferred) return;
         this._presentationDeferred = deferred;
-        if (deferred) this._cancelRender();
+        if (deferred) { this.viewport.cancelWheelZoom(); this._cancelRender(); }
         else {
             this.invalidateData();
             this.resize();
@@ -840,6 +859,7 @@ class Plotter {
     }
 
     jumpToFrame(index) {
+        this.viewport.cancelWheelZoom();
         if (this.frames.responseMode) return false;
         if (!this.frames.length) return false;
         this._clearTimeZoomAnchor();
@@ -1056,11 +1076,11 @@ class Plotter {
         this._frozenTimeEnd = this.vp.time.autoFollow ? null : bounds.last;
     }
 
-    _frequencyViewport(total) {
+    _frequencyViewport(total, preview) {
         const minimum = this._minimumXIndex(), maximum = total - 1;
         if (maximum <= minimum) return { first: minimum, last: maximum };
-        const span = Math.min(maximum - minimum, Math.max(1, this._vp.displayCount - 1));
-        const first = Math.min(maximum - span, Math.max(minimum, this._vp.scrollOffset));
+        const span = Math.min(maximum - minimum, Math.max(1, preview ? preview[1] - preview[0] : this._vp.displayCount - 1));
+        const first = Math.min(maximum - span, Math.max(minimum, preview?.[0] ?? this._vp.scrollOffset));
         return { first, last: Math.min(maximum, first + span) };
     }
 
@@ -1279,6 +1299,17 @@ class Plotter {
         return values;
     }
 
+    _synchronizedTraceEdge(channel, next, time) {
+        if (next <= 0 || next >= this.frames.length) return;
+        const before = plotTimeAt(this, next - 1), after = plotTimeAt(this, next);
+        if (!(before < time && time < after) ||
+            this.frames.segments?.some(segment => segment.first === this.frames.head + next)) return;
+        const [left, right] = this._transformedChannelSlice(channel, next - 1, next + 1);
+        if (!Number.isFinite(left) || !Number.isFinite(right)) return;
+        const fraction = (time - before) / (after - before);
+        return (1 - fraction) * left + fraction * right;
+    }
+
     /**
      * 收集可见通道的数据：
      *   - 时域模式：取视口范围 [startIdx, actualEnd) 内的数据
@@ -1315,10 +1346,14 @@ class Plotter {
                 const end = synchronized ? this.frames.indexAtTimeBoundary(aligned.last, true) : actualEnd;
                 const rawValues = !direct ? this._transformedChannelSlice(idx, start, end)
                     : ch.gainEnabled || ch.offsetEnabled ? direct.values.map(value => globalThis.SerialPlotter.transformChannelValue(value, ch)) : direct.values;
-                if (rawValues.length === 0) continue;
+                const edges = synchronized && aligned.first < aligned.last
+                    ? [this._synchronizedTraceEdge(idx, start, aligned.first), this._synchronizedTraceEdge(idx, end, aligned.last)] : null;
+                if (rawValues.length === 0 && !edges?.some(Number.isFinite)) continue;
                 const times = direct?.times ?? (aligned
                     ? Float64Array.from({ length: rawValues.length }, (_, i) => plotTimeAt(this, start + i)) : null);
-                series.push({ channelIndex: idx, ch, rawValues, mags: rawValues, times, direct, dominantBin: 0, fftSize: rawValues.length });
+                const recoveredIndices = direct?.recoveredIndices ?? this.frames.formulaRecoveryIndices?.(idx, start, end);
+                series.push({ channelIndex: idx, ch, rawValues, mags: rawValues, times,
+                    direct, recoveredIndices, edges, dominantBin: 0, fftSize: rawValues.length });
             }
         }
         if (this.displayMode === 'time') this._timeSeriesCache = {
@@ -1377,11 +1412,18 @@ class Plotter {
                 point.x = (item.times[point.index] - first) / span * width;
                 point.synthetic = point.index === 0 && item.direct?.syntheticStart ||
                     point.index === item.rawValues.length - 1 && item.direct?.syntheticEnd;
-                if (item.direct?.recoveredIndices?.has(point.index)) point.recovered = true;
             }
         } else {
             const step = width / Math.max(1, count - 1);
             for (const point of points) point.x = point.index * step;
+        }
+        if (item.recoveredIndices) for (const point of points)
+            if (item.recoveredIndices.has(point.index)) point.recovered = true;
+        if (item.edges) {
+            // Only the line continues to a fractional edge. Existing samples retain their markers.
+            const [left, right] = item.edges;
+            if (Number.isFinite(left)) points.unshift({ x: 0, value: left, synthetic: true });
+            if (Number.isFinite(right)) points.push({ x: width, value: right, synthetic: true });
         }
         item.points = points;
         item.pointWidth = width;
@@ -1391,7 +1433,8 @@ class Plotter {
     _canPrepareWaveform() {
         return this.window.Worker && waveformPointWorkers.get(this.window) !== null && !this._disposed &&
             this.isVisible && this._inViewport && !this.isPaused && !this._presentationDeferred && !this._viewDirty &&
-            this.displayMode === 'time' && this.vp.time.autoFollow && !this._selection && !this.frames.responseMode;
+            this.displayMode === 'time' && this.vp.time.autoFollow && !this._selection && !this.frames.responseMode &&
+            !this.presentation?.isBackground();
     }
 
     _scheduleWaveformPrepare() {
@@ -1467,11 +1510,39 @@ class Plotter {
         if (!this._disposed && this.onViewportChange && previous !== this._viewportState()) this.onViewportChange();
     }
 
+    _animateViewport(start, count, aligned, y, commit) {
+        const state = this._drawState;
+        if (!state) { commit(); return; }
+        const timed = aligned?.last > aligned?.first && state.aligned?.last > state.aligned?.first;
+        const fromX = timed ? [state.aligned.first, state.aligned.last] : [state.xFirst, state.xLast];
+        const toX = timed ? [aligned.first, aligned.last] : [start, start + count - 1];
+        this.viewport.animateBounds([...fromX, state.min, state.max], [...toX, ...y],
+            [state.xScale, state.xScale, state.yScale, state.yScale], () => {
+                this._markViewDirty();
+                if (this.isPaused) this.draw();
+            }, commit, timed);
+    }
+
+    _restoreViewport() {
+        const state = this._drawState;
+        this._selection = null;
+        if (!state) { this.followLatest(); return; }
+        const time = this.displayMode === 'time';
+        const total = time ? this.frames.length : this._scrollTotal();
+        const minimum = this._minimumXIndex();
+        const count = Math.min(total - minimum, time ? this.plotWindowPoints : this.frames.responseMode ? total : this.maxPoints);
+        const start = time ? total - count : Math.max(minimum, Math.min(this._vp.scrollOffset, total - count));
+        const aligned = time && (this.frames.liveTimeBounds ? this.frames.liveTimeBounds(count, this._workspaceTimeChannels())
+            : sampleTimeBounds(this, start, total, false));
+        const base = this._zoomBaseY[this.displayMode] ?? state;
+        this._animateViewport(start, count, aligned, [base.min, base.max], () => this.followLatest());
+    }
+
     _interactionAxis(axis) {
         if (axis === 'x') {
             if (this._scrollTotal() < 2 && !(this.displayMode === 'time' &&
                 this.frames.hasPendingTrace && this.frames.latestTrace > this.frames.earliestTrace)) return null;
-            return this.displayMode === 'time' ? { zoomSamples: (ratio, delta) => this._zoomTimeAt(ratio, delta) }
+            return this.displayMode === 'time' ? this._timeWheelViewport()
                 : this._xScrollViewport();
         }
         const state = this._drawState;
@@ -1480,25 +1551,50 @@ class Plotter {
         return { view, base: base ? [base.min, base.max] : view, scale: state.yScale };
     }
 
-    _zoomTimeAt(ratio, delta) {
+    _timeWheelViewport() {
         const { start, end } = this._timeViewportRange();
         const bounds = sampleTimeBounds(this, start, end);
         const extent = bounds && this._timeExtent();
+        const timed = extent && bounds.last > bounds.first;
         const gridRate = this.frames.liveTimeBounds && this.frames.sampleRate;
         const count = gridRate && bounds ? Math.max(2, Math.round((bounds.last - bounds.first) * gridRate / 1000) + 1)
             : this.vp.time.followTime ? this.vp.time.displayCount : end - start;
         const total = gridRate && extent ? Math.round((extent.last - extent.first) * gridRate / 1000) + 1 : this._scrollTotal();
         const limit = this.frames.responseMode ? total : this.plotWindowPoints;
-        const next = Math.round(Math.max(2, Math.min(limit, total, count * (delta < 0 ? .8 : 1.25))));
-        if (next === count) return;
-        if (extent && !gridRate && bounds.last > bounds.first && (this.timeFreezeXOnZoom || !this.vp.time.followTime)) {
-            const first = this._timeZoomStart(bounds.first + ratio * (bounds.last - bounds.first), ratio, next);
-            this._setXZoom(first, next, sampleTimeBounds(this, first, first + next, false));
-        } else if (extent && bounds.last > bounds.first && count > 1) {
-            const span = Math.min(extent.last - extent.first, (bounds.last - bounds.first) * (next - 1) / (count - 1));
-            const first = Math.max(extent.first, Math.min(extent.last - span, bounds.first + ratio * (bounds.last - bounds.first - span)));
-            this._setXZoom(this._timeBoundaryIndex(first, false), next, { first, last: first + span });
-        } else this._setXZoom(Math.round(start + ratio * (count - next)), next);
+        const follows = this.vp.time.autoFollow && !this.timeFreezeXOnZoom;
+        const head = this.frames.frameOrdinalAt?.(0), tail = this.frames.frameOrdinalAt?.(this.frames.length - 1);
+        const snapToSamples = timed && !gridRate && (this.timeFreezeXOnZoom || !this.vp.time.followTime);
+        return {
+            view: timed ? [bounds.first, count, bounds.last] : [start, count],
+            zoomTarget: ([first, points, last], ratio, delta) => {
+                const next = Math.round(Math.max(2, Math.min(limit, total, points * (delta < 0 ? .8 : 1.25))));
+                if (next === points) return null;
+                if (!timed) return [first + ratio * (points - next), next];
+                const span = last - first, anchor = first + ratio * span;
+                if (snapToSamples && !follows) {
+                    const offset = this._timeZoomStart(anchor, ratio, next);
+                    const range = sampleTimeBounds(this, offset, offset + next, false);
+                    if (range.last > range.first) return [range.first, next, range.last];
+                }
+                const width = Math.min(extent.last - extent.first, span * (next - 1) / (points - 1));
+                const left = Math.max(extent.first, Math.min(extent.last - width, anchor - ratio * width));
+                return [left, next, left + width];
+            },
+            applyZoom: ([first, points, last], animated) => {
+                const next = Math.round(points);
+                if (!timed) {
+                    const evicted = this.frames.frameOrdinalAt?.(0) - head;
+                    const appended = follows ? this.frames.frameOrdinalAt?.(this.frames.length - 1) - tail : 0;
+                    const shift = Number.isFinite(evicted + appended) ? appended - evicted : 0;
+                    this._setXZoom(Math.round(first + shift), next, null, animated);
+                    return;
+                }
+                const latest = this._timeExtent()?.last;
+                const shift = follows && Number.isFinite(latest) ? latest - extent.last : 0;
+                const range = { first: first + shift, last: last + shift };
+                this._setXZoom(this._timeBoundaryIndex(range.first, false), next, range, animated);
+            }
+        };
     }
 
     _applyXZoom(nextStart, nextCount, bounds, followed, reference) {
@@ -1522,13 +1618,13 @@ class Plotter {
         }
     }
 
-    _setXZoom(nextStart, nextCount, bounds) {
-        const previousViewport = this._viewportState();
+    _setXZoom(nextStart, nextCount, bounds, animated = false) {
+        const previousViewport = animated ? null : this._viewportState();
         this._applyXZoom(nextStart, nextCount, bounds, this._vp.autoFollow);
         this._markViewDirty();
         this._updateScrollbar();
         if (this.isPaused) this.draw();
-        this._notifyViewportChange(previousViewport);
+        if (!animated) this._notifyViewportChange(previousViewport);
     }
 
     _timeZoomStart(anchor, ratio, count) {
@@ -1544,8 +1640,8 @@ class Plotter {
         return low > 0 && Math.abs(timeAt(low - 1) - anchor) < Math.abs(timeAt(low) - anchor) ? low - 1 : low;
     }
 
-    _setYZoom(bounds, full) {
-        const previousViewport = this._viewportState();
+    _setYZoom(bounds, full, animated = false) {
+        const previousViewport = animated ? null : this._viewportState();
         const state = this._drawState;
         const mode = this.displayMode;
         if (full) this._clearYZoom(mode);
@@ -1556,7 +1652,7 @@ class Plotter {
         this._markViewDirty();
         this._updateYScrollbar();
         if (this.isPaused) this.draw();
-        this._notifyViewportChange(previousViewport);
+        if (!animated) this._notifyViewportChange(previousViewport);
     }
 
     _onMouseLeave() {
@@ -1640,29 +1736,34 @@ class Plotter {
                 } : undefined
             }) : null;
         if (zoom) {
+            this._vp.autoFollow = selection.autoFollow;
             let selectedTime;
             if (bounds && bounds.last > bounds.first) {
                 const at = x => bounds.first + x / state.plotW * (bounds.last - bounds.first);
                 selectedTime = { first: at(Math.min(selection.x0, selection.x1)), last: at(Math.max(selection.x0, selection.x1)) };
             }
-            let start = gridRate ? this._timeBoundaryIndex(selectedTime.first, false) : zoom.scrollOffset;
             if (sampleBox) {
-                selection.reference.lag = Math.max(0, selection.reference.length - start - zoom.displayCount);
-                const evicted = this.frames.frameOrdinalAt?.(0) - selection.reference.firstOrdinal;
-                if (Number.isFinite(evicted)) start -= evicted;
+                selection.reference.lag = Math.max(0, selection.reference.length - zoom.scrollOffset - zoom.displayCount);
             }
-            this._applyXZoom(start, zoom.displayCount, selectedTime, selection.autoFollow, selection.reference);
-            if (this.displayMode !== 'time' || this.frames.responseMode) this._vp.autoFollow = false;
-            if (!this._zoomBaseY[this.displayMode])
-                this._zoomBaseY[this.displayMode] = { min: state.min, max: state.max, yScale: state.yScale };
-            this._boxZoomY[this.displayMode] = { min: zoom.yMin, max: zoom.yMax };
+            const start = () => {
+                if (gridRate) return this._timeBoundaryIndex(selectedTime.first, false);
+                const evicted = sampleBox ? this.frames.frameOrdinalAt?.(0) - selection.reference.firstOrdinal : 0;
+                return zoom.scrollOffset - (Number.isFinite(evicted) ? evicted : 0);
+            };
+            this._animateViewport(start(), zoom.displayCount, selectedTime, [zoom.yMin, zoom.yMax], () => {
+                this._applyXZoom(start(), zoom.displayCount, selectedTime, selection.autoFollow, selection.reference);
+                if (this.displayMode !== 'time' || this.frames.responseMode) this._vp.autoFollow = false;
+                this._zoomBaseY[this.displayMode] ??= { min: state.min, max: state.max, yScale: state.yScale };
+                this._boxZoomY[this.displayMode] = { min: zoom.yMin, max: zoom.yMax };
+                this._markViewDirty(); this.draw(); this._notifyViewportChange(previousViewport);
+            });
+            return;
         } else if (selection.mode === this.displayMode) {
             this._vp.autoFollow = selection.autoFollow;
             if (this.displayMode === 'time' && selection.autoFollow) this._vp.scrollOffset = this._liveTimeStart();
         }
         this._markViewDirty();
         this.draw();
-        if (zoom) this._notifyViewportChange(previousViewport);
     }
 
     _timeBoundaryIndex(time, inclusive) {
@@ -1718,10 +1819,10 @@ class Plotter {
         };
         this.xScrollBar = new WavePlotViewport.PlotScrollbar({ ...options,
             track: this.scrollbarWrap, thumb: this.scrollbarThumb,
-            viewport: () => this._xScrollViewport(), onPan: fraction => this._panXToFraction(fraction) });
+            viewport: () => this._xScrollViewport(), onPan: (fraction, animate) => this._panXToFraction(fraction, animate) });
         this.yScrollBar = new WavePlotViewport.PlotScrollbar({ ...options, reverse: true,
             track: this.yScrollbarWrap, thumb: this.yScrollbarThumb,
-            viewport: () => this._yScrollViewport(), onPan: fraction => this._panYToFraction(fraction) });
+            viewport: () => this._yScrollViewport(), onPan: (fraction, animate) => this._panYToFraction(fraction, animate) });
     }
 
     _xScrollViewport() {
@@ -1736,7 +1837,7 @@ class Plotter {
             if (bounds) return { base: [extent.first, extent.last], view: [bounds.first, bounds.last] };
         }
         const { scrollOffset, displayCount } = this._vp;
-        return { base: [this._minimumXIndex(), this._scrollTotal()], view: [scrollOffset, scrollOffset + displayCount] };
+        return { base: [this._minimumXIndex(), this._scrollTotal()], view: [scrollOffset, scrollOffset + displayCount], discrete: true };
     }
 
     _yScrollViewport() {
@@ -1745,15 +1846,22 @@ class Plotter {
         return { base: state && base && [base.min, base.max], view: view && [view.min, view.max], scale: base?.yScale ?? state?.yScale };
     }
 
-    _panXToFraction(fraction) {
+    _panXToFraction(fraction, animate = false) {
+        this.viewport.cancelWheelZoom();
         if (!Number.isFinite(fraction)) return;
         const previous = this._viewportState();
         const { base, view, scale } = this._xScrollViewport();
         const next = WavePlotViewport.panPlotAxis(base, view, fraction, scale);
         if (!next) return;
+        const timed = this.displayMode === 'time' && (this._vp.followTime || this.frames.sourceHistories?.size) && this._timeExtent();
+        const state = this._drawState;
+        if (animate && state) {
+            this._animateViewport(next[0], next[1] - next[0] + Number(this.displayMode !== 'time'),
+                timed && { first: next[0], last: next[1] }, [state.min, state.max], () => this._panXToFraction(fraction));
+            return;
+        }
         if (this.displayMode === 'time') {
             this._timeCenterOrder = null;
-            const timed = (this._vp.followTime || this.frames.sourceHistories?.size) && this._timeExtent();
             this._clearTimeZoomAnchor();
             if (timed) {
                 this._vp.scrollOffset = this._timeBoundaryIndex(next[0], false);
@@ -1777,10 +1885,17 @@ class Plotter {
         this._notifyViewportChange(previous);
     }
 
-    _panYToFraction(fraction) {
+    _panYToFraction(fraction, animate = false) {
+        this.viewport.cancelWheelZoom();
         const { base, view, scale } = this._yScrollViewport();
         const next = WavePlotViewport.panPlotAxis(base, view, fraction, scale, true);
         if (!next) return;
+        const state = this._drawState;
+        if (animate && state) {
+            this._animateViewport(state.xFirst, state.xLast - state.xFirst + 1, state.aligned, next,
+                () => this._panYToFraction(fraction));
+            return;
+        }
         const previous = this._viewportState();
         this._boxZoomY[this.displayMode] = { min: next[0], max: next[1] };
         this._markViewDirty(); this._updateYScrollbar();
@@ -1822,7 +1937,7 @@ class Plotter {
             (!frequency || this._viewDirty || spectrumDue)) {
             // A data-only update can start the next transform without painting the
             // previous spectrum again. Interaction and the first paint still draw immediately.
-            if (this.displayMode !== 'time' && !this._viewDirty && this._fftCache.size &&
+            if (!this.viewport.wheelZoom && this.displayMode !== 'time' && !this._viewDirty && this._fftCache.size &&
                 this.fftWorkerPool && !this.frames.responseMode && this.frames.length) {
                 this._computeFftForVisibleChannels();
                 if (this._fftPending) return; // Completion or failure invalidates the view.
@@ -1876,7 +1991,7 @@ class Plotter {
     }
 
     _startCanvasFrame(stats) {
-        this._emitStats(stats);
+        if (stats !== undefined) this._emitStats(stats);
         // Statistics can invalidate DOM layout. ResizeObserver supplies new dimensions
         // without synchronously flushing layout on every data frame.
         if (!this.resizeObserver && this.plotHeader && this.plotHeader.offsetHeight !== this._layoutHeaderHeight)
@@ -1902,7 +2017,8 @@ class Plotter {
             state = this._prepareExportFrame();
         if (!state) throw new Error('当前视图没有可导出的波形。');
         return globalThis.SerialPlotter.renderWaveSvg(state, { title,
-            fontFamily: this.fontFamily, lineWidth: Math.max(1.2, 1 / this._traceDensity), markerSize: plotSampleMarkerSize });
+            fontFamily: this.fontFamily, lineWidth: Math.max(1.2, 1 / this._traceDensity), markerSize: plotSampleMarkerSize,
+            recoveredMarker: recoveredMarkerGeometry(this._traceDensity) });
     }
 
     /** Offscreen views release their render state. Prepare one snapshot without waking them or queuing a worker. */
@@ -1926,6 +2042,8 @@ class Plotter {
 
     /** Prepare statistics and layout before drawing background, axes, traces and hover. */
     _renderFrame(exportOnly = false, prepared) {
+        const transition = !exportOnly && this.viewport.boundsPreview;
+        if (transition) prepared = undefined;
         if (this.onStatusUpdate) this.onStatusUpdate(this.frames.responseMode && this.displayMode !== 'time' ? this.channels
             .flatMap((channel, index) => {
                 const error = channel.visible ? this.frames.frequencyForChannel(index).error : '';
@@ -1943,10 +2061,11 @@ class Plotter {
         }
 
         // 频域模式：预先计算全量 FFT，包含 Nyquist 频点
+        const preview = !exportOnly && Boolean(this.viewport.wheelZoom);
         let fftResults = null;
         let scrollTotal = total;
         if (this.displayMode !== 'time') {
-            fftResults = this._computeFftForVisibleChannels();
+            fftResults = preview ? this._fftCache : this._computeFftForVisibleChannels();
             const maxFftBins = Array.from(fftResults.values())
                 .reduce((m, r) => Math.max(m, r.mags.length), 0);
             if (maxFftBins > 1) scrollTotal = maxFftBins;
@@ -1955,12 +2074,18 @@ class Plotter {
         }
 
         const time = this.displayMode === 'time';
-        const frequency = time ? null : this._frequencyViewport(scrollTotal);
+        const [first, last, low, high] = transition?.current ?? [];
+        const frequency = time ? null : this._frequencyViewport(scrollTotal, transition?.current);
+        const animatedTime = time && transition?.timed ? { first, last } : null;
         // Read the bins just outside a fractional viewport for interpolation, then clip drawing.
-        const { start: startIdx, end: actualEnd } = time ? prepared ?? this._timeViewportRange()
+        const { start: startIdx, end: actualEnd } = time ? prepared ?? (transition ? {
+            start: animatedTime ? this._timeBoundaryIndex(first, false) : Math.max(0, Math.min(total - 1, Math.round(first))),
+            end: animatedTime ? this._timeBoundaryIndex(last, true) : Math.max(1, Math.min(total, Math.round(last) + 1))
+        } : this._timeViewportRange())
             : { start: Math.floor(frequency.first), end: Math.ceil(frequency.last) + 1 };
         const visibleCnt = actualEnd - startIdx;
-        const aligned = prepared ? prepared.aligned : time ? sampleTimeBounds(this, startIdx, actualEnd) : null;
+        const aligned = prepared ? prepared.aligned : time ? animatedTime ??
+            sampleTimeBounds(this, startIdx, actualEnd, transition ? false : undefined) : null;
         const series = prepared?.series ?? this._collectWindowSeries(startIdx, actualEnd, fftResults, aligned);
         if (series.length === 0) {
             const { W, H, plotW, plotH, gpuAvailable } = this._startCanvasFrame(null);
@@ -1970,7 +2095,8 @@ class Plotter {
             return;
         }
 
-        const summaryText = exportOnly ? null : this._buildSummary(series, this.displayMode, { start: startIdx, end: actualEnd });
+        const summaryText = preview ? undefined : exportOnly ? null
+            : this._buildSummary(series, this.displayMode, { start: startIdx, end: actualEnd });
         const { W, H, plotW, plotH, gpuAvailable } = this._startCanvasFrame(summaryText);
         const xScale = this.displayMode !== 'time' ? this.freqXScale : 'linear';
         const tracePixels = Math.max(1, Math.floor(plotW * this._traceDensity));
@@ -1990,7 +2116,7 @@ class Plotter {
 
         let min, max;
         const logY = this._logY;
-        const zoomY = this._boxZoomY[this.displayMode];
+        const zoomY = transition ? { min: low, max: high } : this._boxZoomY[this.displayMode];
         if (zoomY) {
             min = zoomY.min;
             max = zoomY.max;
@@ -2032,7 +2158,8 @@ class Plotter {
             }
         }
         let yScale = logY ? 'log' : 'linear';
-        if (zoomY && this._zoomBaseY[this.displayMode]?.yScale) {
+        if (transition) yScale = transition.scales[2];
+        else if (zoomY && this._zoomBaseY[this.displayMode]?.yScale) {
             yScale = this._zoomBaseY[this.displayMode].yScale;
         } else if (logY && min === 0) {
             let peak = 0;
@@ -2094,7 +2221,7 @@ class Plotter {
                 }
             }
             traces.push(trace);
-            if (trace.dots && item.direct?.recoveredIndices?.size) recoveredTraces.push(trace);
+            if (trace.dots && item.recoveredIndices?.size) recoveredTraces.push(trace);
         }
         if (exportOnly) {
             this._drawNavigationMarkers(plotW, plotH, startIdx, visibleCnt);
@@ -2169,8 +2296,7 @@ class Plotter {
     }
 
     _drawRecoveredMarkers(traces, plotW, plotH) {
-        const ctx = this.ctx, strokeWidth = .75;
-        const radius = (plotSampleMarkerSize - strokeWidth) / 2;
+        const ctx = this.ctx, { radius, strokeWidth } = recoveredMarkerGeometry(this._traceDensity);
         ctx.save();
         ctx.beginPath();
         ctx.rect(0, 0, plotW, plotH);

@@ -64,6 +64,7 @@
                                 <select id="sidebar-timebase-mode">
                                     <option value="receive">电脑接收时间</option>
                                     <option value="audio" hidden>麦克风样本序号</option>
+                                    <option value="probe" hidden>探针采集时间</option>
                                     <option value="fixed">按设定帧率推算时间</option>
                                 </select>
                             </div>
@@ -71,7 +72,7 @@
                                 <label for="sidebar-timebase-rate">该来源的帧率（帧/秒）</label>
                                 <input id="sidebar-timebase-rate" type="number" min="0.001" max="1000000" step="any" />
                             </div>
-                            <p id="sidebar-alignment-hint" class="hint-text">以主连接为基准。正值后移，负值前移。移出本栏或按 Enter 即可应用。新时间基准从后续样点生效。</p>
+                            <p id="sidebar-alignment-hint" class="hint-text">以主连接为基准。正值后移，负值前移。移出输入框或按 Enter 即可应用。新时间基准从后续样点生效。</p>
                             <p id="sidebar-alignment-status" class="hint-text" role="status" hidden></p>
                         </section>
                         <section class="control-group" id="sidebar-sampling-group" aria-labelledby="sidebar-sampling-title">
@@ -108,7 +109,7 @@
                                     <option value="linear">线性插值（2 点）</option><option value="quadratic">局部二次多项式（3 点）</option>
                                     <option value="spline">局部自然三次样条（4 点）</option>
                                 </select>
-                                <span id="sidebar-grid-method-hint" class="hint-text">高阶插值支撑点不足时，依次改用二次或线性插值。插值缺少有效前后点时留空。移出本栏或按 Enter 即可应用。</span>
+                                <span id="sidebar-grid-method-hint" class="hint-text">高阶插值支撑点不足时，依次改用二次或线性插值。插值缺少有效前后点时留空。选择后立即应用。</span>
                             </div>
                             <p id="sidebar-timebase-state" class="hint-text" role="status" hidden></p>
                             <p id="sidebar-sampling-status" class="hint-text" role="status" hidden></p>
@@ -193,9 +194,8 @@
                 <div class="tab-content" id="tab-channel-configuration" hidden>
                     <div class="control-group">
                         <div class="section-title">全局通道映射</div>
-                        <p class="hint-text">点击「自动映射」后，按通讯来源顺序从 CH00001 连续编号，再排列运算通道，并执行「清空缓冲」。</p>
+                        <p class="hint-text">在通讯来源配置中点击「应用设置」后，按来源顺序从 CH00001 连续编号，再排列运算通道。映射变更时清空缓冲。</p>
                         <div id="workspace-channel-ranges" class="hint-text"></div>
-                        <button id="workspace-channel-auto-map" class="btn btn-primary" type="button">自动映射</button>
                         <p id="workspace-channel-status" class="hint-text" role="status" hidden></p>
                     </div>
                     <section class="control-group" id="workspace-grid-settings">
@@ -215,7 +215,7 @@
                             <span id="workspace-wait-hint" class="hint-text">实时计算等待后续样点的时长。到期时，高阶插值可降阶。线性及高阶插值都需要前、后两个有效样点。设为 0 表示不额外等待。</span>
                         </div>
                         <label class="chk-label"><input id="workspace-rebuild-sync-history" type="checkbox" />同步表参数变更时重建历史数据</label>
-                        <p class="hint-text">默认保留已生成的同步数据，新参数从后续采样生效。离开编辑区或按 Enter 应用。</p>
+                        <p class="hint-text">默认保留已生成的同步数据，新参数从后续采样生效。移出输入框或按 Enter 应用。</p>
                         <p id="workspace-grid-state" class="hint-text" role="status" hidden></p>
                     </section>
                     <div id="workspace-channel-panel" hidden></div>
@@ -258,7 +258,7 @@
                     <button id="workspace-help-toggle" type="button" aria-controls="workspace-help" aria-expanded="true">操作提示</button>
                 </div>
                 <div class="workspace-help" id="workspace-help">
-                    <span>拖动标题移动控件，拖动边缘调整尺寸；Ctrl＋点击多选，双击标题聚焦；Ctrl＋滚轮缩放工作区，Shift＋滚轮横向滚动。</span>
+                    <span>拖动标题移动控件，拖动边缘调整尺寸；Ctrl＋点击多选，双击标题聚焦；Ctrl＋滚轮缩放工作区。Shift＋滚轮在图表内平移坐标轴，在工作区空白处横向滚动。</span>
                     <button id="workspace-help-dismiss" type="button" aria-label="关闭工作区操作提示">关闭</button>
                 </div>
                 <div class="workspace-viewport" id="workspace-viewport">
@@ -301,20 +301,21 @@
                     <span class="tool-label">搜索</span>
                     <div class="monitor-search-toolbar">
                         <div class="search-fields">
-                            <input id="monitor-search-query" type="text" placeholder="输入搜索内容" aria-label="搜索内容" />
+                            <input id="monitor-search-query" type="search" placeholder="输入搜索内容" aria-label="搜索内容" />
                             <input id="monitor-search-tolerance" type="number" min="0" step="any" placeholder="±误差" aria-label="数值误差范围" title="允许的绝对误差；留空表示 0（精确匹配）" hidden />
-                            <div id="monitor-search-channel" class="search-channel-picker" hidden>
-                                <button id="monitor-search-channel-toggle" type="button" aria-label="搜索通道" aria-haspopup="true" aria-expanded="false" aria-controls="monitor-search-channel-options">全部通道</button>
-                                <div id="monitor-search-channel-options" class="search-channel-options" role="group" aria-label="搜索通道" hidden></div>
-                            </div>
                             <label class="search-case-option" id="monitor-search-case-wrap" hidden><input type="checkbox" id="monitor-search-case-sensitive" checked />区分大小写</label>
+                        </div>
+                        <div id="monitor-search-channel" class="search-choice-group" hidden>
+                            <label for="monitor-search-channel-toggle">搜索范围</label>
+                            <button id="monitor-search-channel-toggle" type="button">全部通道</button>
+                            <div id="monitor-search-channel-options" hidden></div>
                         </div>
                         <div class="search-actions">
                             <button id="monitor-search-nearest" type="button">就近搜索</button>
                             <button id="monitor-search-prev" type="button">上一个</button>
                             <button id="monitor-search-next" type="button">下一个</button>
                         </div>
-                        <div class="search-origin-group">
+                        <div class="search-choice-group">
                             <label for="monitor-search-origin">就近依据</label>
                             <select id="monitor-search-origin" aria-label="就近依据"></select>
                         </div>
@@ -481,7 +482,7 @@
                                 <input type="number" step="1" min="0" id="plot-compute-window-points" max="65536" value="0" aria-describedby="plot-compute-window-hint" />
                                 <span id="plot-compute-window-hint" class="hint-text">0 表示跟随呈现窗口。用于 FFT 和统计。</span>
                             </div>
-                            <p id="plot-workspace-sampling-hint" class="hint-text" hidden>全局通道按同步采样频率将窗口时长换算为点数。映射的原始曲线按各来源时基绘制。</p>
+                            <p id="plot-workspace-sampling-hint" class="hint-text" hidden>全局通道按同步采样频率将窗口时长换算为点数。调试探针曲线按目标整组采样率插值，其他原始曲线按各来源时基绘制。</p>
                             <p id="plot-recovered-markers-hint" class="hint-text" hidden>空心圆表示用欠采样恢复策略补出的点。</p>
                             <div id="wrap-response-options" class="sidebar-stack" hidden>
                                 <div class="input-group"><label for="plot-response-sample-rate">响应采样率（Hz，0 表示未设置）</label><input id="plot-response-sample-rate" type="number" min="0" step="any" value="1000" /></div>
@@ -872,6 +873,7 @@
                                             <option value="tcp-server">TCP 服务端</option>
                                             <option value="udp">UDP</option>
                                             <option value="microphone">音频通道</option>
+                                            <option value="probe">调试探针</option>
                                         </select>
                                     </div>
                                     <div id="serial-config-name-wrap" class="input-group">
@@ -881,6 +883,27 @@
                                 </div>
                                 <p id="python-backend-status" class="hint-text" role="status" hidden></p>
                                 <p id="serial-config-locked" class="hint-text" hidden>断开该来源后可修改模式和连接参数。</p>
+                                <div id="probe-parameters" class="sidebar-stack" hidden>
+                                    <div class="input-group">
+                                        <label for="probe-adapter">探针</label>
+                                        <select id="probe-adapter"><option value="st-link">ST-Link</option><option value="cmsis-dap">DAPLink / CMSIS-DAP</option><option value="jlink">J-Link</option></select>
+                                    </div>
+                                    <div class="input-group">
+                                        <label for="probe-target">OpenOCD 目标</label>
+                                        <input id="probe-target" type="hidden" />
+                                    </div>
+                                    <div class="input-group">
+                                        <label for="probe-serial">探针序列号</label>
+                                        <input id="probe-serial" type="hidden" />
+                                    </div>
+                                    <p id="probe-serial-status" class="hint-text" role="status" hidden></p>
+                                    <div class="input-group">
+                                        <label for="probe-speed">SWD 速率（kHz）</label>
+                                        <input id="probe-speed" type="number" min="1" max="50000" />
+                                    </div>
+                                    <button id="probe-refresh" class="btn btn-secondary" type="button">检测探针和 OpenOCD</button>
+                                    <p id="probe-detection-status" class="hint-text" role="status" hidden></p>
+                                </div>
                                 <div id="microphone-parameters" class="sidebar-stack" hidden>
                                     <div id="audio-kind-wrap" class="input-group" hidden>
                                         <label for="audio-kind">采集类型</label>
@@ -948,6 +971,7 @@
                                         <select id="channel-timebase-mode">
                                             <option value="receive">电脑接收时间</option>
                                             <option value="audio" hidden>麦克风样本序号</option>
+                                            <option value="probe" hidden>探针采集时间</option>
                                             <option value="fixed">按设定帧率推算时间</option>
                                         </select>
                                     </div>
@@ -999,9 +1023,40 @@
                     <div id="engine-parsing" class="tab-content active">
                         <h3 id="engine-parsing-heading" class="engine-pane-heading" tabindex="-1">帧解析</h3>
                         <div class="engine-pane-body">
+                            <section id="probe-acquisition" class="control-group" aria-labelledby="probe-acquisition-title" hidden>
+                                <div id="probe-acquisition-title" class="section-title">探针采集参数</div>
+                                <div class="input-group" id="probe-rate-wrap"><label for="probe-rate">目标整组采样率（Hz）</label>
+                                    <input id="probe-rate" type="number" min="1" max="10000" /></div>
+                                <div class="input-group">
+                                    <label for="probe-elf-path">导入与已烧录固件匹配的 ELF</label>
+                                    <div class="probe-elf-actions">
+                                        <input id="probe-elf-path" type="text" maxlength="4096" autocomplete="off" placeholder="本机 ELF 文件的绝对路径" />
+                                        <button id="probe-elf-browse" class="btn btn-secondary" type="button">浏览</button>
+                                        <button id="probe-elf-import" class="btn btn-primary" type="button">导入</button>
+                                    </div>
+                                    <input id="probe-elf" type="file" accept=".elf,.axf,.out" hidden />
+                                    <p id="probe-elf-status" class="hint-text" role="status" hidden></p>
+                                </div>
+                                <div id="probe-direct-fields" class="sidebar-stack">
+                                    <div class="input-group"><label for="probe-variable">变量</label><select id="probe-variable"></select></div>
+                                    <p id="probe-variable-detail" class="hint-text" hidden></p>
+                                    <div id="probe-type-wrap" class="input-group" hidden><label for="probe-type">变量类型</label><select id="probe-type"></select></div>
+                                    <button id="probe-add-variable" class="btn btn-secondary" type="button">添加到采集通道</button>
+                                    <details>
+                                        <summary>按已知 RAM 地址添加</summary>
+                                        <div class="input-group"><label for="probe-manual-name">变量名称</label><input id="probe-manual-name" type="text" maxlength="128" /></div>
+                                        <div class="input-group"><label for="probe-manual-address">RAM 地址</label><input id="probe-manual-address" type="text" placeholder="0x20000000" /></div>
+                                        <div class="input-group"><label for="probe-manual-type">变量类型</label><select id="probe-manual-type"></select></div>
+                                        <button id="probe-add-address" class="btn btn-secondary" type="button">添加地址到采集通道</button>
+                                    </details>
+                                    <div id="probe-channels" class="sidebar-stack"></div>
+                                </div>
+                                <p id="probe-status" class="hint-text" role="status"></p>
+                                <p id="probe-identity" class="hint-text">请使用与板上固件同一次构建的 ELF。旧固件的版本需自行核对。</p>
+                            </section>
                             <p id="engine-audio-hint" class="hint-text" hidden>麦克风直接提供 Float32 PCM。声道按顺序进入 CH00001、CH00002 等通道，时域按样本序号计时，频谱按实际采样率换算 Hz。</p>
                             <div id="engine-byte-parsing">
-                            <div class="control-group"><div class="section-title">解析方式 <span class="scope-badge">全局共用</span></div><div class="input-group"><label for="engine-mode">数据引擎</label><select id="engine-mode"><option value="Raw_Data" selected>原生数据 · Raw_Data</option><option value="Data_Array">数组 · Data_Array</option><option value="Self_Defined_Frame">自定义帧 · Self_Defined_Frame</option></select></div><span class="hint-text">草稿未应用时，继续使用当前规则采集。规则作用于使用该来源的控件。</span></div>
+                            <div class="control-group"><div class="section-title">解析方式 <span class="scope-badge">全局共用</span></div><div class="input-group"><label for="engine-mode">数据引擎</label><select id="engine-mode"><option value="Raw_Data" selected>原生数据 · Raw_Data</option><option value="Data_Array">数组 · Data_Array</option><option value="Self_Defined_Frame">自定义帧 · Self_Defined_Frame</option></select></div><span class="hint-text">解析规则作用于使用该来源的全部控件。</span></div>
                             <div class="control-group" id="engine-residual-timeout-settings"><div class="section-title">解析残帧超时 <span class="scope-badge">全局共用</span></div><div class="input-group"><label for="engine-idle-timeout">解析残帧超时（ms）</label><input id="engine-idle-timeout" type="number" min="0" max="2147483647" step="any" value="50" aria-describedby="engine-idle-hint" /></div><span id="engine-idle-hint" class="hint-text">完整帧立即解析，残帧超时后重新同步。0 关闭。两项计时都开启时，建议与「原始记录空闲间隔」设为相同值。</span></div>
                             <div id="engine-array-settings"><div id="shared-numeric-settings" class="numeric-frame-settings">
                                 <div class="control-group" id="frame-numeric-settings">
@@ -1102,7 +1157,11 @@
                         </div>
                     </div>
                     <div id="engine-edit-actions">
-                        <div class="engine-apply-bar"><button id="engine-validate" class="btn btn-secondary" type="button">校验草稿</button><button id="engine-apply" class="btn btn-primary" type="button">应用设置</button></div><p id="engine-status" class="hint-text" role="status" aria-live="polite"></p>
+                        <div class="engine-apply-bar">
+                            <button id="engine-validate" class="btn btn-secondary" type="button">校验草稿</button>
+                            <button id="engine-apply" class="btn btn-primary" type="button">应用设置</button>
+                        </div>
+                        <p id="engine-status" class="hint-text" role="status" aria-live="polite" aria-atomic="true"></p>
                     </div>
                 </section>
             </div>
@@ -1226,9 +1285,9 @@
                                 <span class="monitor-title">字节流</span>
                             </div>
                             <div class="stats-bar-row monitor-stats-row monitor-stat-grid" data-role="monitor-stats">
-                                <span data-role="stat-rx" class="monitor-stat-item"><span class="monitor-stat-label">RX:</span><span data-role="stat-rx-value" class="monitor-stat-value">0 B/s</span></span>
+                                <span data-role="stat-rx" class="monitor-stat-item"><span data-role="stat-rx-label" class="monitor-stat-label">RX:</span><span data-role="stat-rx-value" class="monitor-stat-value">0 B/s</span></span>
                                 <span data-role="stat-tx" class="monitor-stat-item"><span class="monitor-stat-label">TX:</span><span data-role="stat-tx-value" class="monitor-stat-value">0 B/s</span></span>
-                                <span data-role="stat-fps" class="monitor-stat-item"><span class="monitor-stat-label">帧率:</span><span data-role="stat-fps-value" class="monitor-stat-value">0 f/s</span></span>
+                                <span data-role="stat-fps" class="monitor-stat-item"><span data-role="stat-fps-label" class="monitor-stat-label">帧率:</span><span data-role="stat-fps-value" class="monitor-stat-value">0 f/s</span></span>
                                 <span data-role="stat-fail" class="monitor-stat-item"><span data-role="stat-fail-label" class="monitor-stat-label">校验失败:</span><span data-role="stat-fail-value" class="monitor-stat-value">0%</span></span>
                             </div>
                             <!-- 可滚动的窗口原始帧记录；只渲染可见行 -->
@@ -1298,6 +1357,7 @@
     <script src="workspaceChannels.js"></script>
     <script src="workspaceProjection.js"></script>
     <script src="widgetConfig.js"></script>
+    <script src="probeSourceView.js"></script>
     <script src="widgetViewport.js"></script>
     <script src="widgetWorkspace.js"></script>
     <script src="channelConfigView.js"></script>

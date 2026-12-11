@@ -3,9 +3,10 @@ const engineChannelHelpers = typeof module !== 'undefined'
     ? { ...require('./channelTransform'), ...require('./channelRegistry'), ...require('./channelAutocomplete'), ...require('./reservedNames'), ...require('./autoApply') } : globalThis.SerialPlotter;
 
 class EngineChannelView {
-    constructor({ document, root, controller, capture, getRegistry, allowDerived = true, manualMetadata = false, onDraft = () => {}, onChange = () => {} }) {
+    constructor({ document, root, controller, capture, getRegistry, getChannels = capture => controller.channelMeta(null, capture),
+        allowDerived = true, manualMetadata = false, checkDraftNames = () => new Map(), onDraft = () => {}, onChange = () => {} }) {
         this.document = document; this.root = root; this.controller = controller; this.onChange = onChange;
-        Object.assign(this, { capture, allowDerived, manualMetadata, onDraft });
+        Object.assign(this, { capture, getChannels, allowDerived, manualMetadata, checkDraftNames, onDraft });
         this.metadataDrafts = new WeakMap();
         this.sourceStates = new WeakMap();
         this.getRegistry = getRegistry ?? (() => controller.getChannelRegistry?.(this.capture) ?? new engineChannelHelpers.ChannelRegistry({
@@ -37,6 +38,8 @@ class EngineChannelView {
         this.refresh();
         this.list.scrollTop = state?.scrollTop ?? 0;
         this.renderWindow();
+        const metadata = this.metadataDrafts.get(capture);
+        if (metadata?.size) this.validateDraftNames(metadata);
     }
 
     element(tag, className, role) {
@@ -69,7 +72,7 @@ class EngineChannelView {
         const categories = [['all', '全部通道'], ['raw', '原始数据'], ['constant', '常量数组'], ['system', '差分方程系统'], ['formula', '运算通道']];
         this.categoryInput = this.select(categories, 'engine-channel-category'); this.categoryInput.setAttribute('aria-label', '通道类型筛选');
         this.search = this.element('input', '', 'engine-channel-search'); this.search.type = 'search';
-        this.search.placeholder = '搜索 CH 编号或名称'; this.search.setAttribute('aria-label', '搜索通道');
+        this.search.placeholder = 'CH 编号或名称'; this.search.setAttribute('aria-label', '搜索通道');
         this.addType = this.select(categories.slice(2), 'engine-channel-add-type'); this.addType.setAttribute('aria-label', '新增通道类型');
         this.addType.value = 'formula';
         this.add = this.element('button', 'btn btn-primary', 'engine-channel-add'); this.add.type = 'button'; this.add.textContent = '新增通道';
@@ -107,7 +110,12 @@ class EngineChannelView {
         const draft = drafts?.get(key);
         if (draft) {
             for (const field of Object.keys(patch)) delete draft[field];
+            if (patch.name !== undefined) delete draft.nameError;
             if (!Object.keys(draft).length) drafts.delete(key);
+            if (capture === this.capture) {
+                this.validateDraftNames(drafts);
+                this.onDraft();
+            }
         }
         if (capture !== this.capture) return;
         if (patch.name !== undefined) {
@@ -128,33 +136,89 @@ class EngineChannelView {
             if (input && input.value !== patch[key]) input.value = patch[key];
             if (key === 'name' && input) input.title = patch[key];
         }
+        if (patch.name !== undefined && !drafts?.size) this.showNameError(row, '');
     }
     stageMetadata(key, field, value) {
         const drafts = this.metadataDrafts.get(this.capture) ?? new Map();
         this.metadataDrafts.set(this.capture, drafts);
-        drafts.set(key, { ...drafts.get(key), [field]: value });
+        const patch = { ...drafts.get(key), [field]: value };
+        if (field === 'color') {
+            const index = this.getRegistry().get(key).number - 1;
+            const { channelColors } = this.controller.channelGlobals(this.capture);
+            if (value.toLowerCase() === this.controller.channelColor(index, channelColors).toLowerCase()) delete patch.color;
+        }
+        if (Object.keys(patch).length) drafts.set(key, patch); else drafts.delete(key);
+        if (field === 'name') this.validateDraftNames(drafts);
         this.onDraft();
+    }
+    validateDraftNames(drafts) {
+        const registry = this.getRegistry();
+        const edits = [...drafts].filter(([key, patch]) => patch.name !== undefined && registry.get(key));
+        const changes = edits.map(([key, { name }]) => [key, name]);
+        const errors = this.controller.checkChannelNames(this.capture, changes);
+        if (changes.length && !errors.size) for (const [key, error] of this.checkDraftNames(this.capture, edits)) errors.set(key, error);
+        for (const [key, draft] of drafts) {
+            if (errors.has(key)) draft.nameError = errors.get(key); else delete draft.nameError;
+        }
+        for (const row of this.list.children) if (row.dataset.channelNumber) {
+            const number = Number(row.dataset.channelNumber), key = registry.get(number)?.id ?? number;
+            this.showNameError(row, errors.get(key) ?? registry.nameErrors.get(number) ?? '');
+        }
+    }
+    firstMetadataNameError() {
+        const drafts = this.metadataDrafts.get(this.capture);
+        if (!drafts?.size) return '';
+        const registry = this.getRegistry();
+        for (const [key, { nameError }] of drafts) if (nameError) {
+            const channel = registry.get(key);
+            if (channel) return engineChannelHelpers.formatChannelId(channel.number - 1) + ' · ' + nameError;
+        }
+        return '';
+    }
+    showNameError(row, message) {
+        const fields = [...row.children];
+        const name = fields.find(node => node.getAttribute('data-role') === 'channel-name');
+        const error = fields.find(node => node.getAttribute('data-role') === 'channel-name-error');
+        if (!name || !error) return;
+        if (message) name.setAttribute('aria-invalid', 'true'); else name.removeAttribute('aria-invalid');
+        error.textContent = message;
+        error.hidden = !message;
+    }
+    pendingMetadataLabels() {
+        const drafts = this.metadataDrafts.get(this.capture);
+        if (!drafts?.size) return [];
+        const registry = this.getRegistry(), items = [];
+        for (const [key, patch] of drafts) {
+            const channel = registry.get(key);
+            if (!channel) { items.push('已变更通道的名称或颜色'); continue; }
+            const fields = [];
+            if (patch.name !== undefined && patch.name !== channel.name) fields.push('名称');
+            if (patch.color !== undefined) fields.push('颜色');
+            if (fields.length) items.push(engineChannelHelpers.formatChannelId(channel.number - 1) + ' ' + fields.join('与'));
+        }
+        return items;
     }
     prepareMetadata() {
         const drafts = this.metadataDrafts.get(this.capture);
         if (!drafts?.size) return [];
         const registry = this.getRegistry();
-        const preview = [...drafts.values()].some(patch => patch.name !== undefined)
-            ? new engineChannelHelpers.ChannelRegistry({ rawCount: registry.rawCount, definitions: registry.getDefinitions(),
-                channels: registry.toJSON() }) : null;
-        return [...drafts].map(([key, patch]) => {
+        const edits = [...drafts].map(([key, patch]) => {
             const channel = registry.get(key);
             if (!channel) throw new Error('通道已变更，请重新编辑名称或颜色');
-            const name = patch.name === undefined || patch.name === channel.name ? undefined : preview.rename(key, patch.name).name;
+            const name = patch.name === channel.name ? undefined : patch.name;
             return [key, { ...patch, name }];
         });
+        this.controller.prepareChannelNames(this.capture, edits.filter(([, patch]) => patch.name !== undefined)
+            .map(([key, { name }]) => [key, name]));
+        return edits;
     }
     commitMetadata(capture, edits) {
+        this.controller.setChannelNames(capture, edits.filter(([, patch]) => patch.name !== undefined)
+            .map(([key, { name }]) => [key, name]));
         const registry = this.controller.getChannelRegistry(capture);
-        for (const [key, { name, color }] of edits) {
+        for (const [key, { color }] of edits) {
             const channel = registry.get(key);
             if (!channel) continue;
-            if (name !== undefined) this.controller.setChannelName(channel.number - 1, name, capture);
             if (color !== undefined) this.controller.setChannelColor(channel.number - 1, color, capture);
             this.metadataDrafts.get(capture)?.delete(key);
         }
@@ -206,7 +270,7 @@ class EngineChannelView {
 
     filteredChannels() {
         const query = String(this.searchText).normalize('NFC').toLocaleLowerCase();
-        return this.controller.channelMeta(null, this.capture).filter(channel => {
+        return this.getChannels(this.capture).filter(channel => {
             if (!this.allowDerived && channel.definition || this.category !== 'all' && (channel.definition?.type ?? 'raw') !== this.category) return false;
             const canonical = engineChannelHelpers.formatChannelId(channel.index).toLowerCase();
             return !query || String(channel.name).normalize('NFC').toLocaleLowerCase().includes(query) || canonical.includes(query) ||
@@ -311,27 +375,37 @@ class EngineChannelView {
         const metadataDraft = this.metadataDrafts.get(this.capture)?.get(key);
         const color = this.element('input', 'channel-color', 'channel-color'); color.type = 'color'; color.value = metadataDraft?.color ?? channel.color;
         color.setAttribute('aria-label', `${label.textContent} 颜色`);
-        const name = this.element('input', 'channel-name', 'channel-name'); name.type = 'text'; name.value = metadataDraft?.name ?? channel.name;
+        const name = this.element('input', 'channel-name channel-name-editor', 'channel-name'); name.type = 'text'; name.value = metadataDraft?.name ?? channel.name;
         name.setAttribute('aria-label', `${label.textContent} 名称`);
+        const nameError = this.element('div', 'channel-definition-error', 'channel-name-error'); nameError.setAttribute('role', 'status');
+        nameError.id = `${this.root.id || 'engine-channel'}-name-error-${number}`;
+        name.setAttribute('aria-describedby', nameError.id);
         const error = this.element('div', 'channel-definition-error', 'channel-error'); error.setAttribute('role', 'status');
         error.channelKey = key;
-        error.textContent = this.errors.get(key) ?? this.registry?.nameErrors.get(number) ?? ''; error.hidden = !error.textContent;
+        error.textContent = this.errors.get(key) ?? ''; error.hidden = !error.textContent;
         if (this.manualMetadata) {
             for (const [field, input] of [['name', name], ['color', color]]) {
-                for (const event of ['input', 'change']) this.listen(input, event, () => this.stageMetadata(key, field, input.value), true);
+                for (const event of ['input', 'change']) this.listen(input, event, action => {
+                    if (!action.isComposing) this.stageMetadata(key, field, input.value);
+                }, true);
             }
         } else {
             this.listen(color, 'input', () => this.perform(() => this.controller.setChannelColor(index, color.value, this.capture), error, () => {
                 channel.color = color.value;
             }), true);
-            const commitName = () => {
-                if (name.value === channel.name) return;
-                const validation = this.registry?.validateName(name.value, number);
-                if (validation && !validation.valid) { this.errors.set(key, validation.error); error.textContent = validation.error; error.hidden = false; return; }
-                this.perform(() => this.controller.setChannelName(index, validation?.name ?? name.value, this.capture), error, () => {
-                    this.errors.delete(key); this.refresh();
-                });
+            const checkName = () => {
+                const checks = this.controller.checkChannelNames?.(this.capture, [[number, name.value]]);
+                const message = name.value === channel.name ? this.registry?.nameErrors.get(number)
+                    : checks ? checks.get(number) : this.registry?.validateName(name.value, number).error;
+                this.showNameError(row, message ?? '');
+                return message;
             };
+            const commitName = () => {
+                if (checkName() || name.value === channel.name) return;
+                this.perform(() => this.controller.setChannelName(index, engineChannelHelpers.normalizeChannelName(name.value), this.capture),
+                    nameError, () => this.refresh());
+            };
+            this.listen(name, 'input', event => { if (!event.isComposing) checkName(); }, true);
             this.listen(name, 'change', commitName, true);
             engineChannelHelpers.bindAutoApply(name, commitName, (node, event, fn) => this.listen(node, event, fn, true));
         }
@@ -362,7 +436,8 @@ class EngineChannelView {
                 row.classList.remove('channel-drop-target'); this.perform(() => this.controller.moveChannel(from, number, this.capture), error);
             }, true);
         }
-        row.append(label, color, name, moves);
+        row.append(label, color, name, moves, nameError);
+        this.showNameError(row, metadataDraft?.nameError ?? this.registry?.nameErrors.get(number) ?? '');
         if (definition && this.isExpanded(number)) row.append(this.renderEditor(channel, error, key));
         row.append(error);
         return row;

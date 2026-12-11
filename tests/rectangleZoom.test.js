@@ -569,6 +569,128 @@ test('wheel zoom selects X in the plot or bottom axis and Y beside the right axi
     assert.ok(parseFloat(nodes.get('plot-y-scrollbar-thumb').style.height) < 378);
 });
 
+test('waveform wheel zoom animates toward the accumulated target and keeps the hovered sample anchored', () => {
+    const f = createPlotter(), plot = f.plotter;
+    plot.setDisplayOptions({ timeFreezeXOnZoom: false });
+    plot.togglePause();
+    const initial = plot._timeViewportRange();
+    let now = 0, id = 0, saved = 0, statistics = 0;
+    const frames = new Map();
+    Object.assign(f.context.window, {
+        performance: { now: () => now },
+        requestAnimationFrame: callback => { frames.set(++id, callback); return id; },
+        cancelAnimationFrame: id => frames.delete(id)
+    });
+    const advance = time => {
+        now = time;
+        const queued = [...frames.values()];
+        frames.clear();
+        queued.forEach(callback => callback(time));
+    };
+    plot.onViewportChange = () => saved++;
+    plot.onStatsUpdate = () => statistics++;
+    const x = plot.width - plot.pX;
+    f.fire('wheel', x, 180, { deltaY: -100 });
+    assert.deepEqual(plot._timeViewportRange(), initial);
+    advance(32);
+    const middle = plot._timeViewportRange();
+    assert.ok(middle.start > initial.start && middle.start < 20);
+    assert.equal(middle.end, initial.end);
+    assert.equal(saved, 0);
+    assert.equal(statistics, 0, 'keep the existing statistics while the viewport is moving');
+
+    f.fire('wheel', x, 180, { deltaY: -100 });
+    f.fire('wheel', x, 180, { deltaY: 100 });
+    assert.deepEqual(plot._timeViewportRange(), middle);
+    advance(144);
+    assert.equal(saved, 0);
+    advance(232);
+    assert.equal(plot._timeViewportRange().start, 20);
+    assert.equal(plot._timeViewportRange().end, initial.end);
+    assert.equal(saved, 1);
+    assert.equal(statistics, 1);
+    assert.ok(plot.vp.time.autoFollow);
+
+    f.fire('wheel', x, 180, { deltaY: -100 });
+    assert.equal(frames.size, 1);
+    f.fire('contextmenu', x, 180);
+    assert.equal(frames.size, 1);
+    advance(432);
+    assert.equal(frames.size, 0);
+    assert.equal(plot._timeViewportRange().start, initial.start);
+    f.context.window.matchMedia = () => ({ matches: true });
+    f.fire('wheel', x, 180, { deltaY: -100 });
+    assert.equal(frames.size, 0);
+    assert.equal(plot._timeViewportRange().start, 20);
+});
+
+test('waveform rectangle zoom and right-click restore draw intermediate bounds', () => {
+    const f = createPlotter(), plot = f.plotter;
+    plot.togglePause();
+    let now = 0, next = 0;
+    const callbacks = new Map();
+    Object.assign(f.context.window, { performance: { now: () => now },
+        requestAnimationFrame(fn) { callbacks.set(++next, fn); return next; },
+        cancelAnimationFrame(id) { callbacks.delete(id); } });
+    const advance = ms => {
+        now += ms;
+        const pending = [...callbacks.values()];
+        callbacks.clear();
+        for (const fn of pending) fn(now);
+    };
+    const span = () => plot._drawState.xLast - plot._drawState.xFirst;
+    const full = span(), { plotW, plotH } = plot._drawState;
+    f.fire('pointerdown', plotW / 4, plotH / 4);
+    f.fire('pointerup', plotW * 3 / 4, plotH * 3 / 4);
+    assert.equal(span(), full);
+    advance(70);
+    const shrinking = span();
+    assert.ok(shrinking < full);
+    advance(130);
+    const zoomed = span();
+    assert.ok(zoomed < shrinking);
+    const track = f.nodes.get('plot-scrollbar-wrap'), zoomedStart = plot._drawState.xFirst;
+    track.listeners.click({ clientX: 10, target: track });
+    assert.equal(plot._drawState.xFirst, zoomedStart);
+    advance(70);
+    assert.ok(plot._drawState.xFirst > 0 && plot._drawState.xFirst < zoomedStart);
+    advance(130);
+    assert.equal(plot._drawState.xFirst, 0);
+    f.fire('contextmenu', 100, 100);
+    assert.equal(span(), zoomed);
+    advance(70);
+    assert.ok(span() > zoomed && span() < full);
+    advance(130);
+    assert.equal(span(), full);
+    assert.equal(plot._boxZoomY.time, null);
+    assert.equal(plot.vp.time.autoFollow, true);
+});
+
+test('Shift wheel pans waveform X or Y within the zoom limits while keeping the other axis fixed', () => {
+    const { plotter, fire } = createPlotter();
+    const { plotW, plotH } = plotter._drawState;
+    fire('pointerdown', plotW / 4, plotH / 4);
+    fire('pointerup', plotW * 3 / 4, plotH * 3 / 4);
+    const time = plotter.vp.time;
+    const original = { x: time.scrollOffset, count: time.displayCount, y: { ...plotter._boxZoomY.time } };
+
+    fire('wheel', plotW / 2, plotH / 2, { shiftKey: true, deltaY: -120 });
+    assert.ok(time.scrollOffset < original.x);
+    assert.equal(time.displayCount, original.count);
+    assert.deepEqual({ ...plotter._boxZoomY.time }, original.y);
+
+    fire('wheel', plotW / 2, plotH + 10, { shiftKey: true, deltaX: 1, deltaY: 0, deltaMode: 2 });
+    assert.equal(time.scrollOffset, plotter.frames.length - original.count);
+    assert.equal(time.autoFollow, true);
+
+    fire('wheel', plotW + 20, plotH / 2, { shiftKey: true, deltaY: 120 });
+    const lower = plotter._boxZoomY.time;
+    assert.ok(lower.min < original.y.min);
+    assert.ok(Math.abs(lower.max - lower.min - (original.y.max - original.y.min)) < 1e-9);
+    assert.equal(time.scrollOffset, plotter.frames.length - original.count);
+    assert.equal(time.displayCount, original.count);
+});
+
 test('a Y scrollbar pans the zoomed range and right click restores both axes', () => {
     const { plotter, fire, fireDocument, nodes } = createPlotter();
     const plotW = plotter.canvas.width - plotter.pX;

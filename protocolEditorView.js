@@ -5,12 +5,15 @@
         ? require('./protocolEngine').Protocol : root.SerialPlotter.Protocol;
     const symbols = () => typeof module !== 'undefined' && module.exports ? require('./reservedNames') : root.SerialPlotter;
     const autocomplete = () => typeof module !== 'undefined' && module.exports ? require('./protocolAutocomplete') : root.SerialPlotter;
+    const channelPages = () => typeof module !== 'undefined' && module.exports ? require('./channelPages').ChannelPages : root.SerialPlotter.ChannelPages;
     const clone = value => JSON.parse(JSON.stringify(value));
     const fieldTypes = ['bitfield', 'uint8', 'int8', 'uint16', 'int16', 'uint32', 'int32', 'uint64', 'int64',
         'float32', 'float64', 'bool', 'enum', 'bytes', 'reserved', 'string', 'struct', 'fixed', 'choice', 'repeat', 'tlv', 'checksum'];
     const tabs = [['messages', '整帧结构'], ['rules', '规则约束'], ['json', 'JSON']];
     const typeNames = { uint8: '无符号整数 · 1 字节', int8: '有符号整数 · 1 字节', uint16: '无符号整数 · 2 字节', int16: '有符号整数 · 2 字节', uint32: '无符号整数 · 4 字节', int32: '有符号整数 · 4 字节', uint64: '无符号整数 · 8 字节', int64: '有符号整数 · 8 字节', float32: '浮点数 · 4 字节', float64: '浮点数 · 8 字节', bool: 'Boolean 值', enum: '枚举', bytes: '原始字节', reserved: '保留字节', string: '文本', struct: '结构体', fixed: '固定字节', choice: '互斥分支', repeat: '重复段', tlv: 'TLV 段' };
     const model = () => typeof module !== 'undefined' && module.exports ? require('./protocolModel').ProtocolModel : root.SerialPlotter.ProtocolModel;
+    const roboMaster = () => typeof module !== 'undefined' && module.exports
+        ? require('./robomasterProtocol').RoboMasterProtocol : root.SerialPlotter.RoboMasterProtocol;
     const records = () => typeof module !== 'undefined' && module.exports ? require('./protocolRecords') : root.SerialPlotter.ProtocolRecords;
     const messageZh = error => (typeof module !== 'undefined' && module.exports
         ? require('./protocolMessages').protocolMessageZh : root.SerialPlotter.protocolMessageZh)(error);
@@ -33,6 +36,7 @@
             this.dialog.setAttribute('aria-label', '自定义协议编辑器');
             this.prefix = 'protocol-editor-' + ++nextInstance;
             this.panels = new Map(); this.tabButtons = new Map(); this.cleanups = []; this.expressionCompletions = [];
+            this.fieldPickers = [];
             this.disposed = false; this.busy = false; this.opened = false; this.generation = 0;
             this.previewPage = 0; this.bytePage = 0;
             this.activeTab = 'messages'; this.jsonInvalid = false;
@@ -88,6 +92,29 @@
                 }));
             }
             return input;
+        }
+        _fieldChoice(parent, key, title, value, change, rows, blank = '请选择字段') {
+            const wrapper = this._node('div', 'protocol-editor-field protocol-field-choice');
+            const label = this._node('label', 'protocol-editor-label', title), input = this._node('input');
+            input.type = 'hidden'; input.id = this.prefix + '-' + key; input.setAttribute('data-control', key);
+            wrapper.append(label, input); parent.append(wrapper);
+            const picker = new (channelPages().PathChoice)(this.document, input, {
+                filterId: input.id + '-search', filterLabel: '搜索' + title, placeholder: '字段名称、路径或标识',
+                pathFor: ([, , segments]) => segments
+            });
+            picker.trigger.setAttribute('data-field-choice-control', key);
+            picker.update(rows.filter(row => row.field.id).map(row => [row.field.id, row.path || row.segments.join('.'), row.segments]),
+                String(value ?? ''), { blank });
+            const onChange = () => {
+                if (this.disposed || this.busy || !this.opened) return;
+                try { change(input.value); picker.trigger.setAttribute('aria-invalid', 'false'); }
+                catch (error) { picker.trigger.setAttribute('aria-invalid', 'true'); this._error(error); }
+            };
+            input.addEventListener('change', onChange);
+            this.fieldPickers.push({ picker, dispose: () => { input.removeEventListener('change', onChange); picker.dispose(); } });
+        }
+        _disposeFieldPickers() {
+            for (const { dispose } of this.fieldPickers.splice(0)) dispose();
         }
         _controlHelp(input, text) {
             const help = this._node('span', 'hint-text', text);
@@ -368,6 +395,7 @@
             if (!this.opened) return;
             this.opened = false; this._advanceDraftGeneration();
             this.expressionCompletions.forEach(item => item.close());
+            this.fieldPickers.forEach(({ picker }) => picker.close());
             if (this.deleteDialog.open) this.deleteDialog.close();
             this.pendingDelete = null;
             this._rememberEditorLocation(); this._saveState();
@@ -379,6 +407,7 @@
             if (this.disposed) return;
             this.disposed = true; this.close(); this.cleanups.splice(0).forEach(cleanup => cleanup());
             this.expressionCompletions.splice(0).forEach(item => item.destroy());
+            this._disposeFieldPickers();
             if (this.ownsDialog) this.dialog.remove(); else this.dialog.replaceChildren();
         }
         selectTab(id) {
@@ -388,6 +417,7 @@
                 if (this.draft) { this.propertyHost.scrollTop = 0; this._renderMessages(); }
             }
             if (!this.panels.has(id) || this.disposed) return;
+            if (this.activeTab !== id) this.fieldPickers.forEach(({ picker }) => picker.close());
             this.activeTab = id;
             for (const [key, button] of this.tabButtons) {
                 button.setAttribute('aria-selected', String(key === id)); button.tabIndex = key === id ? 0 : -1;
@@ -469,7 +499,8 @@
             section.append(this._node('h3', '', title)); parent.append(section); return section;
         }
         _render() {
-            const focus = this.document.activeElement, key = focus?.getAttribute?.('data-control'), start = focus?.selectionStart, end = focus?.selectionEnd;
+            const focus = this.document.activeElement, fieldChoice = focus?.getAttribute?.('data-field-choice-control');
+            const key = fieldChoice ?? focus?.getAttribute?.('data-control'), start = focus?.selectionStart, end = focus?.selectionEnd;
             const action=focus?.getAttribute?.('data-action');
             const inInspector=this.propertyHost.contains(focus), inspectorField=this.propertyHost.getAttribute('data-inspector-field'), inspectorProtocol=this.propertyHost.getAttribute('data-inspector-protocol');
             const focusBranch=focus?.closest?.('[data-property-branch]')?.getAttribute('data-property-branch') || (inInspector?this.propertyHost.getAttribute('data-inspector-branch'):null);
@@ -488,7 +519,8 @@
                     const index=model().findField(this.draft,inspectorField)?.branches?.findIndex(branch=>branch.id===focusBranch) ?? -1;
                     restoredKey=index<0?null:key.replace(/^branch\.\d+\./,'branch.'+index+'.');
                 }
-                const next = [...this.dialog.querySelectorAll('[data-control]')].find(node => node.getAttribute('data-control') === restoredKey);
+                const attribute = fieldChoice ? 'data-field-choice-control' : 'data-control';
+                const next = [...this.dialog.querySelectorAll('[' + attribute + ']')].find(node => node.getAttribute(attribute) === restoredKey);
                 if(!next?.closest('[data-property-panel]')?.hidden){
                     next?.focus({preventScroll:true});
                     if (typeof start === 'number' && next?.setSelectionRange) { try { next.setSelectionRange(start, end); } catch (_) { /* Selects have no text caret. */ } }
@@ -524,6 +556,7 @@
             if (this.activeTab !== 'rules') return;
             this.propertyHost.classList.remove('has-field-inspector');
             this.expressionCompletions.splice(0).forEach(item => item.destroy());
+            this._disposeFieldPickers();
             panel.replaceChildren();
             this._renderLeft(this._fieldRows());
             const toolbar = this._node('div', 'protocol-editor-toolbar');
@@ -590,9 +623,9 @@
             if (rule.boundaryFallback !== undefined) this._control(section, 'rule.boundaryFallback', '表达式用途', rule.boundaryFallback ? 'boundary' : 'verify', 'select', value => set('boundaryFallback', value === 'boundary'), [['verify','仅验证'], ['boundary','解析定界＋验证']]);
             this._control(section, 'rule.send', '发送行为', rule.send ?? 'verify', 'select', value => set('send', value), [['verify', '仅验证'], ['fill', '自动回填并验证']]);
             const rows = this._fieldRows(), integers = rows.filter(row => /^u?int(?:8|16|32|64)$/.test(row.field.type) && row.field.count === undefined);
-            if (rule.send === 'fill' || rule.type === 'checksum' || rule.boundaryFallback !== undefined) this._control(section, 'rule.targetFieldId', rule.type === 'checksum' ? '校验值字段' : '值所属字段', rule.targetFieldId ?? '', 'select', value => this._change(() => {
+            if (rule.send === 'fill' || rule.type === 'checksum' || rule.boundaryFallback !== undefined) this._fieldChoice(section, 'rule.targetFieldId', rule.type === 'checksum' ? '校验值字段' : '值所属字段', rule.targetFieldId, value => this._change(() => {
                 rule.targetFieldId = value; this._syncLengthValueRule(rule);
-            }), [['', '请选择字段'], ...integers.map(row => [row.field.id, row.path])]);
+            }), integers);
             if ((rule.send === 'fill' || rule.boundaryFallback !== undefined) && rule.type !== 'checksum') expr('value', rule.boundaryFallback !== undefined ? '本字段的值表达式' : '回填值表达式', rule.value ?? '', value => this._change(() => {
                 rule.value = value; this._syncLengthValueRule(rule);
             }));
@@ -769,9 +802,9 @@
             parent.append(this._node('p', 'hint-text', '在长度字段的“内容约束 → 长度关联”中填写值表达式，例如 LEN(payload) + LEN(checksum_0)。所属段剩余字节会使用已明确配置的边界。'));
             if (mode === 'expression') this._control(parent, 'field.lengthFrom', '长度表达式（引用已读取字段）', field.lengthFrom ?? field.length ?? '', 'text', value => this._change(() => { field.lengthFrom = value; }));
             if (mode === 'boundary') {
-                const fixed = this._fieldRows().filter(row => row.field.type === 'fixed').map(row => [row.field.id, row.path]);
+                const fixed = this._fieldRows().filter(row => row.field.type === 'fixed');
                 for (const [key, title] of [['startFieldId', '前侧固定字节（可留空）'], ['endFieldId', '后侧固定字节']])
-                    this._control(parent, 'field.boundary.' + key, title, field.boundary[key], 'select', value => this._change(() => { field.boundary[key] = value; }), [['', '未指定'], ...fixed]);
+                    this._fieldChoice(parent, 'field.boundary.' + key, title, field.boundary[key], value => this._change(() => { field.boundary[key] = value; }), fixed, '未指定');
             }
         }
         _renderChecksumCoverage(parent, field) {
@@ -860,7 +893,7 @@
             this.libraryHost.append(before,after);
             this.fieldActionHost=this._node('div','protocol-field-actions');this.libraryHost.append(this.fieldActionHost);this._renderFieldActions();
             this.libraryFooter.append(this._button('RoboMaster 模板', 'add-robomaster-template', () => {
-                const preset = typeof module !== 'undefined' && module.exports ? require('./robomasterProtocol').RoboMasterProtocol : root.SerialPlotter.RoboMasterProtocol;
+                const preset = roboMaster();
                 const schema = preset.createSchema(), existing = this.library.find(item => item.id === schema.id);
                 this._publish();
                 if (existing) {
@@ -964,7 +997,9 @@
                 for (const field of fields) {
                     if (!field || typeof field !== 'object') continue;
                     const path = prefix ? prefix + '.' + field.name : field.name;
-                    const row = { field, path, depth, owner: fields, branch, parent }; result.push(row);
+                    const branchSegments = branch ? [branch.label || branch.id || '分支'] : [];
+                    const segments = [...(parent?.segments ?? []), ...branchSegments, field.name || field.id || '未命名字段'];
+                    const row = { field, path, segments, depth, owner: fields, branch, parent }; result.push(row);
                     visit(field.headerFields,path,depth+1,refs,null,row);
                     if (field.type === 'choice' || field.type === 'tlv') {
                         for (const branch of field.branches ?? []) visit(branch.fields, path + '.' + (branch.label ?? branch.id ?? '分支'), depth + 1, refs, branch, row);
@@ -1009,6 +1044,7 @@
         }
         _renderMessages() {
             this.expressionCompletions.splice(0).forEach(item => item.destroy());
+            this._disposeFieldPickers();
             const bodyTop = this.body.scrollTop ?? 0, propertyTop = this.propertyHost.scrollTop ?? 0;
             const focusedBranch = this.document.activeElement?.getAttribute?.('data-branch-drag');
             const focusedHandle = this.document.activeElement?.getAttribute?.('data-drag-id');
@@ -1276,7 +1312,10 @@
             const add=(node,kind,parent,owner,depth)=>{
                 if (result.length>=8192 || depth>24) return null;
                 const key=(parent?parent.key+'/':'')+node.id;
-                const item={node,kind,parent,owner,depth,key,id:node.id,label:kind==='branch'?(node.label || node.id):node.name || node.id,children:[]};
+                const label = kind === 'branch' ? node.label || node.legacyMessage?.name || node.id : node.name || node.id;
+                const part = kind === 'field' ? model().displayFieldPart(node) : kind === 'branch' ? model().displayBranchPart(node) : '';
+                const path = parent?.path ? parent.path + '.' + part : part;
+                const item={node,kind,parent,owner,depth,key,id:node.id,label,path,children:[]};
                 result.push(item);if(parent)parent.children.push(item);return item;
             };
             const walk=(fields,parent,refs=[])=>{for(const field of fields ?? []){
@@ -1298,34 +1337,39 @@
             if(!this.treeHost)return;
             this.treeHost.replaceChildren();const nodes=this._outlineNodes(), state=this._navigation(), closed=new Set(state.closed), query=(this.search ?? '').trim().toLowerCase();
             const shown=new Set();
-            if(query)for(const item of nodes)if(item.label.toLowerCase().includes(query)||item.key.toLowerCase().includes(query)){for(let node=item;node;node=node.parent)shown.add(node.key);}
+            if(query)for(const item of nodes)if([item.label,item.path,item.key].some(value=>value.toLowerCase().includes(query))){
+                for(let node=item;node;node=node.parent)shown.add(node.key);
+            }
             const selected=nodes.find(node=>node.key===this.outlineSelection) ?? nodes.find(node=>node.id===(this.framingSelected?this.draft.messages[0]?.id:this.selectedField?.id));
-            this.outlineSelection=selected?.key;this.visibleTree=[];
+            this.outlineSelection=selected?.key;
+            this.visibleTree=nodes.filter(item=>{
+                if(item.kind==='frame')return false;
+                if(query)return shown.has(item.key);
+                for(let parent=item.parent;parent&&parent.kind!=='frame';parent=parent.parent)if(closed.has(parent.key))return false;
+                return true;
+            });
+            const tabStop=this.visibleTree.includes(selected)?selected:this.visibleTree[0];
             const toggle=item=>{if(closed.has(item.key))closed.delete(item.key);else closed.add(item.key);state.closed=[...closed];this._saveState();this._renderTree();};
             const choose=(item,focus=false)=>{
                 this.outlineSelection=item.key;
-                if(item.kind==='frame'){this.framingSelected=true;this.selectedField=null;this.selectTab('framing');}
-                else{if(item.kind==='branch')this._selectBranch(item.owner,item.node,item.key);else this._selectField(item.node,item.key);this.selectTab('messages');}
+                if(item.kind==='branch')this._selectBranch(item.owner,item.node,item.key);else this._selectField(item.node,item.key);
+                this.selectTab('messages');
                 if(focus)Array.from(this.treeHost.querySelectorAll('[data-outline-node]')).find(node=>node.getAttribute('data-outline-key')===item.key)?.focus();
             };
-            for(const item of nodes){
-                let hidden=query?!shown.has(item.key):false;
-                if(!query)for(let parent=item.parent;parent;parent=parent.parent)if(closed.has(parent.key))hidden=true;
-                if(hidden)continue;
-                this.visibleTree.push(item);
+            for(const item of this.visibleTree){
                 const row=this._node('div','protocol-tree-row');row.setAttribute('role','treeitem');row.setAttribute('data-outline-node',item.id);row.setAttribute('data-outline-key',item.key);
-                row.setAttribute('aria-level',String(item.depth+1));row.setAttribute('aria-selected',String(selected===item));row.tabIndex=selected===item?0:-1;
-                row.style.setProperty?.('--tree-depth',String(item.depth));
+                row.setAttribute('aria-level',String(item.depth));row.setAttribute('aria-selected',String(selected===item));row.tabIndex=tabStop===item?0:-1;
+                row.style.setProperty?.('--tree-depth',String(item.depth-1));
                 if(item.children.length){row.setAttribute('aria-expanded',String(query?true:!closed.has(item.key)));const button=this._iconButton(closed.has(item.key)&&!query?'tree-right':'tree-down','展开或折叠 '+item.label,null,()=>toggle(item));button.setAttribute('data-outline-toggle',item.id);button.tabIndex=-1;row.append(button);}
                 else row.append(this._node('span','protocol-tree-spacer'));
-                const name=this._button(item.label,null,()=>choose(item),'protocol-tree-name');name.tabIndex=-1;name.title=item.key;name.setAttribute('data-outline-id',item.id);row.append(name);
+                const name=this._button(item.label,null,()=>choose(item),'protocol-tree-name');name.tabIndex=-1;name.title=item.path;name.setAttribute('data-outline-id',item.id);row.append(name);
                 name.addEventListener('dblclick',()=>{if(item.children.length)toggle(item);});
                 row.addEventListener('keydown',event=>{
                     const index=this.visibleTree.findIndex(node=>node.key===item.key);let next;
                     if(event.key==='ArrowDown')next=this.visibleTree[index+1];else if(event.key==='ArrowUp')next=this.visibleTree[index-1];
                     else if(event.key==='Home')next=this.visibleTree[0];else if(event.key==='End')next=this.visibleTree.at(-1);
                     else if(event.key==='ArrowRight'){if(item.children.length&&closed.has(item.key))toggle(item);else next=item.children[0];}
-                    else if(event.key==='ArrowLeft'){if(item.children.length&&!closed.has(item.key))toggle(item);else next=item.parent;}
+                    else if(event.key==='ArrowLeft'){if(item.children.length&&!closed.has(item.key))toggle(item);else if(item.parent?.kind!=='frame')next=item.parent;}
                     else if(event.key==='Enter')next=item;else return;
                     event.preventDefault();event.stopPropagation();if(next)choose(next,true);
                 });
@@ -1367,6 +1411,7 @@
         selectProperty(id) {
             if(!this.propertyPanels?.has(id))return;
             const positions=this._navigation().propertyScroll ??= {},previous=this.propertyTab;
+            if (previous !== id) this.fieldPickers.forEach(({ picker }) => picker.close());
             if(this.propertyScroll&&previous!==id)positions[previous]=this.propertyScroll.scrollTop;
             this.propertyTab=id;this._navigation().propertyTab=id;
             for(const [key,panel] of this.propertyPanels){panel.hidden=key!==id;const button=this.propertyButtons.get(key);button.setAttribute('aria-selected',String(key===id));button.tabIndex=key===id?0:-1;}
@@ -1779,12 +1824,7 @@
             if (this.validationError?.nodeId === field.id) {
                 const error = this._node('p', 'protocol-field-error', messageZh(this.validationError)); error.setAttribute('role', 'alert'); section.append(error);
             }
-            this._control(section, 'field.name', '表达式变量名', field.name, 'text', value => {
-                if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) throw new Error('变量名需以字母或下划线开头，仅含字母、数字、下划线。');
-                const renamed = model().renameField(this.draft, field.id, { name: value });
-                this._change(() => { this.draft = renamed.protocol; this.selectedMessage = this.draft.messages?.find(item => item.id === this.selectedMessage?.id); this.selectedField = model().findField(this.draft, field.id); });
-                if (renamed.references.length) this.status.textContent = '变量名已修改；已更新可确定的表达式，请检查 ' + renamed.references.length + ' 处相关引用';
-            });
+            this._control(section, 'field.name', '表达式变量名', field.name, 'text', value => this._renameSelectedField(field.id, value));
             section.append(symbols().createReservedNamesHelp(this.document, 'field'));
             const width = this._node('p', 'hint-text', '存储宽度：' + (this._fieldWidth(field) ?? '由内容决定') + (this._fieldWidth(field) === null ? '' : ' 字节')); width.setAttribute('data-control', 'field.width'); section.append(width);
             this._control(section, 'field.endian', '字节序', field.endian ?? '', 'select', value => set('endian', value), [['', '继承协议'], ['little', '小端'], ['big', '大端']]);
@@ -1855,7 +1895,14 @@
             if (associations.children.length === 1) associations.append(this._node('p','hint-text','暂无关联规则。'));
             const options = this._node('section', 'protocol-editor-section protocol-field-options'); parent.append(options);
             const advanced = this._node('details', 'protocol-field-advanced'); advanced.setAttribute('data-detail', 'advanced'); advanced.append(this._node('summary', '', '高级设置')); options.append(advanced);
-            const identity = this._control(advanced, 'field.id', '稳定 ID（只读）', field.id, 'text'); identity.readOnly = true;
+            const nodes = this._outlineNodes();
+            const outlineField = nodes.find(item => item.node === field && item.key === this.outlineSelection) ??
+                nodes.find(item => item.node === field);
+            const preset = roboMaster();
+            const namespace = this.draft.id === preset?.schema.id ? preset.pathNamespace : this.draft.id;
+            const displayPath = namespace + '.' + (outlineField?.path ?? field.name);
+            const pathInput = this._control(advanced, 'field.displayPath', '字段路径（只读）', displayPath, 'text');
+            pathInput.readOnly = true; pathInput.title = displayPath + '\n稳定 ID · ' + field.id;
             for (const [key, title] of [['offset', '偏移（留空顺序排列）'], ['condition', '可选段 / 启用条件']]) {
                 const input=this._control(advanced, 'field.' + key, title, field[key], 'text', value => set(key, this._expression(value)));
                 if(key==='condition')this._controlHelp(input,'留空表示始终读取；仅在表达式成立时读取此字段，不成立时不消耗该字段的字节。例如 version >= 2；引用的字段需先被读取。');
@@ -1943,6 +1990,16 @@
             section.append(this._button('添加分支字段', 'branch-' + index + '-add', () => this._addField('uint8', branch)));
             if(!standalone)section.append(this._button('删除分支', 'branch-' + index + '-delete', () => this._requestDelete('branch',branch.id)));
         }
+        _renameSelectedField(id, name) {
+            const selected = this.selectedField.id;
+            const { protocol, references } = model().renameField(this.draft, id, { name });
+            this._change(() => {
+                this.draft = protocol;
+                this.selectedMessage = protocol.messages.find(item => item.id === this.selectedMessage?.id);
+                this.selectedField = model().findField(protocol, selected);
+            });
+            if (references.length) this.status.textContent = '已更新可确定的表达式，请检查 ' + references.length + ' 处相关引用。';
+        }
         _renderBits(parent, field) {
             if (field.type !== 'bitfield' && !/^(?:u?int)/.test(field.type === 'enum' ? field.baseType ?? 'uint8' : field.type)) return;
             const section = this._section(parent, field.type === 'bitfield' ? '位内容' : '位字段', 'protocol-bit-fields');
@@ -1953,9 +2010,8 @@
                 const bit = field.bits[index], row = this._node('div', 'protocol-bit-row'); section.append(row);
                 for (const [key, title] of [['name', '位名称'], ['offset', '最低位'], ['length', '位宽']])
                     this._control(row, `bit.${index}.${key}`, title, bit[key], 'text', value => {
-                        const parsed = key === 'name' ? value : this._number(value, title);
-                        if (key === 'name') { const conflict = symbols().ReservedNames.error(value, 'field'); if (conflict) throw new Error(conflict); }
-                        this._change(() => { bit[key] = parsed; });
+                        if (key === 'name') this._renameSelectedField(bit.id, value);
+                        else this._change(() => { bit[key] = this._number(value, title); });
                     });
                 this._control(row, `bit.${index}.type`, '位类型', bit.type ?? 'uint', 'select', value => this._change(() => {
                     bit.type = value; if (value === 'bool') bit.length = 1;
@@ -1982,14 +2038,14 @@
             const width = this._fieldWidth(field ?? {}) * 8;
             const algorithms = [['sum','求和'],['xor','异或'], ...[8,16,32].filter(bits => bits === width).map(bits => ['crc' + bits,'CRC' + bits])];
             this._control(parent,prefix + '.type','校验算法',config.type ?? 'sum','select',value => edit('type',value),algorithms);
-            const fields = this._fieldRows().map(row => [row.field.id,row.path]);
+            const fields = this._fieldRows();
             for (const [key,title] of [['start','覆盖起点'],['end','覆盖终点']]) {
                 const value = config[key] ?? (key === 'start' ? 0 : {fieldId:field?.id ?? '',edge:'start'});
                 const isField = value && typeof value === 'object';
                 this._control(parent,prefix + '.' + key + '.mode',title,isField ? 'field' : 'expression','select',mode =>
-                    edit(key,mode === 'field' ? {fieldId: key === 'end' ? field?.id ?? '' : fields[0]?.[0] ?? '',edge:'start'} : 0),[['field','选择字段'],['expression','字节偏移／表达式']]);
+                    edit(key,mode === 'field' ? {fieldId: key === 'end' ? field?.id ?? '' : fields[0]?.field.id ?? '',edge:'start'} : 0),[['field','选择字段'],['expression','字节偏移／表达式']]);
                 if (isField) {
-                    this._control(parent,prefix + '.' + key + '.fieldId',key === 'start' ? '起点字段' : '终点字段',value.fieldId,'select',id => edit(key,{...value,fieldId:id}),[['','请选择字段'],...fields]);
+                    this._fieldChoice(parent,prefix + '.' + key + '.fieldId',key === 'start' ? '起点字段' : '终点字段',value.fieldId,id => edit(key,{...value,fieldId:id}),fields);
                     const include = key === 'start' ? value.edge !== 'end' : value.edge === 'end';
                     this._control(parent,prefix + '.' + key + '.include',key === 'start' ? '包含起点字段' : '包含终点字段',include,'checkbox',checked =>
                         edit(key,{...value,edge:(key === 'start' ? checked : !checked) ? 'start' : 'end'}));
@@ -2325,6 +2381,7 @@
             this._validate(); if (!this.compiled) return false;
             const generation = this.generation, config = clone(this.draft);
             this.busy = true; this.status.textContent = '正在应用协议…';
+            this.fieldPickers.forEach(({ picker }) => picker.close());
             const disabledStates = Array.from(this.dialog.querySelectorAll('input, select, textarea, button'), node => [node, node.disabled]);
             for (const [node] of disabledStates) node.disabled = true;
             try {

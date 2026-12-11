@@ -64,7 +64,12 @@ class SerialSourceView {
                 event.preventDefault();
                 if (!event.repeat) this.dismiss();
             }],
-            [this.dialog, 'cancel', event => { event.preventDefault(); this.dismiss(); }],
+            [this.dialog, 'cancel', event => {
+                // Canceling a nested file picker also bubbles a cancel event.
+                if (event.target !== this.dialog) return;
+                event.preventDefault();
+                this.dismiss();
+            }],
             [this.dialog, 'close', () => {
                 if (!this.dialog.open) { this.onDialogChange(false); this.showList(); }
             }]
@@ -87,6 +92,7 @@ class SerialSourceView {
 
     static describe({ mode, baudRate, dataBits, parity, stopBits, host, port, localPort }) {
         if (mode === 'microphone') return '设备麦克风';
+        if (mode === 'probe') return '调试探针';
         if (mode === 'tcp-server') return 'TCP 服务端 · 监听 ' + port;
         if (mode === 'tcp-client') return 'TCP 客户端 · ' + host + ':' + port;
         if (mode === 'udp') return 'UDP · ' + host + ':' + port + ' · 本地 ' + (localPort || port);
@@ -361,9 +367,11 @@ class SerialSourceView {
         row.connect.disabled = source.pending || source.controlsLocked || source.connectionUnavailable || modePending;
         row.navConnect.disabled = row.connect.disabled;
         this.serialParameters.hidden = !serial;
-        const microphone = mode === 'microphone', document = this.root.ownerDocument;
-        this.networkParameters.hidden = serial || microphone;
+        const microphone = mode === 'microphone', probe = mode === 'probe', document = this.root.ownerDocument;
+        this.networkParameters.hidden = serial || microphone || probe;
         document.getElementById('microphone-parameters').hidden = !microphone;
+        const probePanel = document.getElementById('probe-parameters');
+        if (probePanel) probePanel.hidden = !probe;
         document.getElementById('microphone-device').disabled = locked || source.controlsLocked;
         document.getElementById('serial-port-help').hidden = !serial;
         const format = document.getElementById('microphone-format'), info = microphone && source.adapter.info;
@@ -375,8 +383,9 @@ class SerialSourceView {
         this.hostWrap.hidden = server;
         this.localPortWrap.hidden = mode !== 'udp';
         this.portLabel.textContent = server ? '监听端口' : '远端端口';
-        const editableTransport = serial ? ['mode', 'baudRate', 'dataBits', 'stopBits', 'parity'] : microphone ? ['mode'] : ['mode', 'port'];
-        if (!serial && !server && !microphone) editableTransport.push('host');
+        const editableTransport = serial ? ['mode', 'baudRate', 'dataBits', 'stopBits', 'parity'] :
+            microphone || probe ? ['mode'] : ['mode', 'port'];
+        if (!serial && !server && !microphone && !probe) editableTransport.push('host');
         if (mode === 'udp') editableTransport.push('localPort');
         for (const [key, field] of Object.entries(this.fields)) {
             const editable = key === 'name' ||
@@ -551,7 +560,7 @@ class SerialSourceView {
         }
         row.navError.hidden = !error;
         if (row.navError.textContent !== (error || '')) row.navError.textContent = error || '';
-        const microphone = settings.mode === 'microphone';
+        const microphone = settings.mode === 'microphone', probe = settings.mode === 'probe';
         const path = serial && source.v3Transport === '本地后端' && settings.pythonSerialPath;
         const backend = source.v3Transport ? source.v3Transport + (path ? ' · ' + path : '') : '';
         const description = microphone ? (settings.audioKind === 'output' ? '设备输出' : '麦克风输入')
@@ -560,12 +569,12 @@ class SerialSourceView {
             ' · 偏移 ' + (settings.timeOffsetMs > 0 ? '+' : '') + settings.timeOffsetMs + ' ms' : '');
         if (row.summary.textContent !== summary) row.summary.textContent = summary;
         const state = pending ? '处理中…' : connected ? '已连接' : '已断开';
-        const choiceState = (microphone ? description : serial ? '串口' : settings.mode === 'udp' ? 'UDP' : 'TCP') + ' · ' + state + (backend ? ' · ' + backend : '');
+        const choiceState = (microphone || probe ? description : serial ? '串口' : settings.mode === 'udp' ? 'UDP' : 'TCP') + ' · ' + state + (backend ? ' · ' + backend : '');
         if (row.choiceState.textContent !== choiceState) row.choiceState.textContent = choiceState;
         const output = capture.dataEngine?.mode === 'Self_Defined_Frame' ? capture.dataEngine.recordsSource : capture.numericSource;
         const parsed = capture.dataEngine?.mode === 'Raw_Data' ? '' : ' · 解析 ' + output.parser.frameCount.toLocaleString() +
             ' 帧 / 错误 ' + output.parser.failCount.toLocaleString();
-        const current = microphone ? state + ' · 已采集 ' + output.parser.frameCount.toLocaleString() +
+        const current = microphone || probe ? state + ' · 已采集 ' + output.parser.frameCount.toLocaleString() +
             ' 样本帧 · 保留 ' + output.frames.length.toLocaleString() + ' 样本帧' + (error ? ' · ' + error : '') :
             state + ' · RX ' + capture.stats.rxBytes.toLocaleString() + ' B · TX ' + capture.stats.txBytes.toLocaleString() +
             ' B · 保留 ' + capture.baseSource.frames.length.toLocaleString() + ' 条记录' + parsed + (error ? ' · ' + error : '');

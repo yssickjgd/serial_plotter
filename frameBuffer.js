@@ -40,7 +40,7 @@ class FrameBuffer {
         return bytes;
     }
 
-    estimateAppendMemory(count, byteLength, frameLength = 0, activeChannels = this.channelCount) {
+    estimateAppendMemory(count, byteLength, frameLength = 0, activeChannels = this.channelCount, probe = false) {
         count = Math.min(this.capacity, Math.max(1, Math.ceil(count)));
         let bytes = byteLength + count * (this.rawMode ? 192 : 64);
         const start = (this.head + this.length) % this.storageCapacity;
@@ -48,6 +48,7 @@ class FrameBuffer {
             const slot = (start + offset) % this.storageCapacity, index = Math.floor(slot / this.chunkSize);
             const chunk = this.frames[index];
             if (!chunk) bytes += this.chunkSize * (this.rawMode ? 67 : 44 + Math.min(this.channelCount, activeChannels) * 8);
+            if (probe && !chunk?.probeClock) bytes += this.chunkSize * 49;
             if (!this.rawMode && frameLength > (chunk?.stride ?? 0))
                 bytes += this.chunkSize * frameLength;
             offset += Math.min(count - offset, this.chunkSize - slot % this.chunkSize, this.storageCapacity - slot);
@@ -140,6 +141,7 @@ class FrameBuffer {
         chunk.timestamps[offset] = timestamp;
         chunk.byteOffsets[offset] = metadata.byteOffset ?? this.rawBytesWritten;
         chunk.endBytes[offset] = metadata.endByte ?? chunk.byteOffsets[offset] + bytes.length;
+        if (metadata.probeMetadata || chunk.probeClock) this._storeProbeMetadata(chunk, offset, metadata.probeMetadata);
         if (metadata.integer64Layout || chunk.integer64Layouts) {
             chunk.integer64Layouts ??= new Array(this.chunkSize);
             chunk.integer64Layouts[offset] = metadata.integer64Layout;
@@ -152,7 +154,7 @@ class FrameBuffer {
     }
 
     /** Append planar PCM without allocating one sample object per audio frame. */
-    appendAudio(channels, timestamp, stepMs, order) {
+    appendAudio(channels, timestamp, stepMs, order, timestamps, probe) {
         if (channels.length > this.channelCount || !channels[0]?.length)
             throw new RangeError('麦克风声道数与样本块不匹配');
         this.setRawMode(false);
@@ -173,8 +175,11 @@ class FrameBuffer {
                 this.values[c]?.[index]?.fill(NaN, offset, offset + size);
             const chunk = this._frameChunk(index, 0);
             for (let j = 0; j < size; j++) {
-                chunk.timestamps[offset + j] = timestamp + (i + j) * stepMs;
+                const time = timestamps?.[i + j] ?? timestamp + (i + j) * stepMs;
+                if (timestamps && i + j > 0 && time < timestamps[i + j - 1]) this.timestampsMonotonic = false;
+                chunk.timestamps[offset + j] = time;
                 chunk.orders[offset + j] = order + i + j;
+                if (probe || chunk.probeClock) this._storeProbeMetadata(chunk, offset + j, probe, i + j);
             }
             i += size;
         }
@@ -182,6 +187,37 @@ class FrameBuffer {
         this.length = Math.min(this.capacity, this.length + count);
         this.appendedFrames += count;
         this.version++;
+    }
+
+    _storeProbeMetadata(chunk, offset, probe, row = 0) {
+        if (!chunk.probeClock) {
+            chunk.probeSequence = new Float64Array(this.chunkSize);
+            chunk.probeDeviceSequence = new Float64Array(this.chunkSize);
+            chunk.probeTicks = new Float64Array(this.chunkSize);
+            chunk.probeTickHz = new Float64Array(this.chunkSize);
+            chunk.probeEpoch = new Float64Array(this.chunkSize);
+            chunk.probeArrival = new Float64Array(this.chunkSize);
+            chunk.probeClock = new Uint8Array(this.chunkSize);
+        }
+        chunk.probeClock[offset] = !probe ? 0 : probe.gap ? 3 : probe.clock === 'mcu' ? 2 : 1;
+        if (!probe || probe.gap) return;
+        chunk.probeSequence[offset] = probe.first + row;
+        chunk.probeDeviceSequence[offset] = (probe.timing?.deviceFirst ?? NaN) + row;
+        chunk.probeTicks[offset] = probe.deviceTicks?.[row] ?? NaN;
+        chunk.probeTickHz[offset] = probe.timing?.tickHz ?? NaN;
+        chunk.probeEpoch[offset] = probe.timing?.epoch ?? NaN;
+        chunk.probeArrival[offset] = probe.timing?.arrivedAt ?? NaN;
+    }
+
+    probeMetadataAt(index) {
+        if (index < 0 || index >= this.length) return null;
+        const slot = (this.head + index) % this.storageCapacity, offset = slot % this.chunkSize;
+        const chunk = this.frames[Math.floor(slot / this.chunkSize)], clock = chunk?.probeClock?.[offset];
+        if (!clock) return null;
+        if (clock === 3) return { gap: true };
+        return { first: chunk.probeSequence[offset], clock: clock === 2 ? 'mcu' : 'host-observation',
+            deviceTicks: [chunk.probeTicks[offset]], timing: { deviceFirst: chunk.probeDeviceSequence[offset],
+                tickHz: chunk.probeTickHz[offset], epoch: chunk.probeEpoch[offset], arrivedAt: chunk.probeArrival[offset] } };
     }
 
     /** Mode changes require an empty window; channelCount remains numeric-format metadata. */
@@ -359,7 +395,8 @@ class FrameBuffer {
             order: chunk.orders[offset],
             timestamp: chunk.timestamps[offset],
             kind: 'rx', byteOffset: chunk.byteOffsets[offset], endByte: chunk.endBytes[offset],
-            ...(chunk.integer64Layouts?.[offset] ? { integer64Layout: chunk.integer64Layouts[offset] } : {})
+            ...(chunk.integer64Layouts?.[offset] ? { integer64Layout: chunk.integer64Layouts[offset] } : {}),
+            ...(chunk.probeClock?.[offset] && { probeMetadata: this.probeMetadataAt(index) })
         };
     }
 

@@ -2,13 +2,20 @@
 (function(root) {
     'use strict';
     const dependencies = () => typeof module !== 'undefined' && module.exports
-        ? { ...require('./channelAutocomplete'), ...require('./reservedNames') } : root.SerialPlotter;
+        ? { ...require('./channelAutocomplete'), ...require('./reservedNames'), ...require('./protocolSymbols') } : root.SerialPlotter;
+    const { identifierCharacters } = dependencies().ProtocolSymbols;
+    const pathCharacters = '[' + identifierCharacters + '.\\[\\]]';
+    const completionPrefix = new RegExp(pathCharacters + '+$', 'u');
+    const completionSuffix = new RegExp('^' + pathCharacters + '*', 'u');
+    const lengthArgumentPrefix = new RegExp('(?<![' + identifierCharacters + '])LEN\\s*\\(\\s*$', 'u');
     function protocolCompletionRange(input) {
         const value = String(input.value ?? ''), caret = input.selectionStart ?? value.length;
-        const text = value.slice(0, caret).match(/[A-Za-z0-9_.]+$/)?.[0] ?? '';
-        const selectedEnd = input.selectionEnd ?? caret, suffix = value.slice(selectedEnd).match(/^[A-Za-z0-9_.]*/)?.[0] ?? '';
+        const text = value.slice(0, caret).match(completionPrefix)?.[0] ?? '';
+        const selectedEnd = input.selectionEnd ?? caret;
+        const suffix = value.slice(selectedEnd).match(completionSuffix)[0];
         const start = caret - text.length, end = selectedEnd + suffix.length;
-        return { start, end, query: text, lengthArgument: /\bLEN\s*\(\s*$/.test(value.slice(0, start)),
+        const lengthArgument = lengthArgumentPrefix.test(value.slice(0, start));
+        return { start, end, query: text, lengthArgument,
             hasParenthesis: /^\s*\(/.test(value.slice(end)) };
     }
     function protocolCompletionCatalog(schema, { fieldId, frame, property, constraint = false } = {}) {

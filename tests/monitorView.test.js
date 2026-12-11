@@ -1035,6 +1035,32 @@ test('long raw frames fold, expand on demand and retain all bytes for positionin
     } finally { global.document = oldDocument; }
 });
 
+test('probe rows show clock timestamps and identify inserted sample gaps', t => {
+    const oldDocument = global.document;
+    global.document = monitorDocument();
+    t.after(() => { global.document = oldDocument; });
+    const frames = new FrameBuffer(1, 8);
+    const time = new Date(2026, 11, 9, 0, 15, 58, 397).getTime();
+    frames.appendAudio([Float64Array.of(0.25)], time, 1, 1, undefined, { first: 0, clock: 'host-observation' });
+    frames.appendAudio([Float64Array.of(NaN)], time + 1, 1, 2, undefined, { gap: true });
+    frames.appendAudio([Float64Array.of(NaN)], time + 2, 1, 3, undefined, { first: 2, clock: 'host-observation' });
+    const view = monitorFixture(frames, 800, 600);
+    t.after(() => view.dispose());
+    view.setMode('number');
+    const layouts = () => view._rowLayouts(mergeMonitorRows(frames, []), view._columns());
+    const [valid, gap, invalid] = layouts();
+    assert.equal(valid.prefix, '[00:15:58.397] RX ');
+    assert.match(valid.numberText, /CH00001=/);
+    assert.equal(gap.prefix, '[00:15:58.398] RX[缺样] ');
+    assert.equal(gap.numberText, '');
+    assert.equal(gap.lineCount, 1);
+    assert.match(invalid.numberText, /NaN/);
+    view.setDisplayOptions({ timestamp: 'absolute' });
+    assert.equal(layouts()[1].prefix, '[2026-12-09 00:15:58.398] RX[缺样] ');
+    view.setDisplayOptions({ timestamp: 'relative' });
+    assert.equal(layouts()[1].prefix, '[0.001 s] RX[缺样] ');
+});
+
 test('timestamps stay applied across display modes and timer fallback has no refresh-rate delay', () => {
     const oldDocument = global.document, oldTimeout = global.setTimeout, oldClearTimeout = global.clearTimeout;
     global.document = monitorDocument();

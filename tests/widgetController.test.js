@@ -38,6 +38,35 @@ test('resuming capture clears navigation and makes every retained widget follow 
 });
 const { bootArrayApplication: bootApplication } = require('./helpers/widgetAppHarness');
 
+test('structured monitor adds a decoded parent path alongside manual field paths', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const engine = f.app.dataEngine, settings = engine.serialize();
+    const protocol = { id: 'path-test', framing: { fixedLength: 2 }, messages: [{ id: 'sample', fields: [
+        { name: 'samples', type: 'struct', count: 2, fields: [{ name: 'value', type: 'uint8' }] }
+    ] }] };
+    Object.assign(settings, { mode: 'Self_Defined_Frame', protocols: [protocol], protocolId: protocol.id });
+    await engine.apply(settings, { rebuild: false }); f.app.widgets.rebindEngineSources();
+    const byte = f.app.widgets.create({ type: 'byte', settings: { captureMode: 'engine' } });
+    f.app.widgets.activate(byte.id);
+    const input = f.get('monitor-channel-list').querySelector('textarea');
+    input.value = 'manual.path';
+    input.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+    assert.deepEqual(Array.from(byte.settings.protocolFieldPaths), ['manual.path']);
+
+    f.app.service.receive(Uint8Array.of(7, 9));
+    await f.settle();
+    const trigger = f.get('monitor-display-protocol-picker-toggle');
+    assert.ok(trigger, 'the field-path picker sits next to the manual entry');
+    trigger.click();
+    const menu = f.get('monitor-display-protocol-picker-options');
+    menu.querySelector('[data-choice-folder="samples"]').click();
+    menu.querySelectorAll('[data-choice-folder]').find(button => button.getAttribute('data-choice-folder') === '[0]').click();
+    menu.querySelectorAll('input').find(radio => radio.value === 'samples[0]').click();
+    assert.equal(input.value, 'manual.path\nsamples[0]');
+    assert.deepEqual(Array.from(byte.view.protocolOptions.fieldPaths), ['manual.path', 'samples[0]']);
+    assert.deepEqual(Array.from(f.app.getConfig().widgets[0].settings.protocolFieldPaths), ['manual.path', 'samples[0]']);
+});
+
 test('axis display precision is editable and survives configuration round trips per widget', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const widgets = f.app.widgets;
@@ -80,7 +109,7 @@ test('wave trace style defaults to both and restores each widget selection acros
     const native = f.app.widgets.create({ type: 'wave' });
     assert.equal(native.view.traceMode, 'both');
     f.change('plot-trace-mode', 'line');
-    f.click('workspace-channel-auto-map');
+    f.applyCommunicationSettings();
     const globalWave = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
     f.change('plot-trace-mode', 'points');
     assert.equal(globalWave.view.traceMode, 'points');
@@ -92,6 +121,48 @@ test('wave trace style defaults to both and restores each widget selection acros
     assert.equal(restored.app.widgets.widgets.get(globalWave.id).view.traceMode, 'points');
     config.widgets[0].settings.plotTraceMode = 'invalid';
     assert.throws(() => require('../widgetConfig').validateWorkspaceConfig(config), /轨迹样式/);
+});
+
+test('workspace overview coalesces background drawing and STFT work while the selected widget stays responsive', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const widgets = f.app.widgets;
+    const byte = widgets.create({ type: 'byte' }), heat = widgets.create({ type: 'wavelet' });
+    const wave = widgets.create({ type: 'wave' });
+    await f.tick(100);
+    const counts = { log: 0, stft: 0, wave: 0 };
+    const count = (view, method, key) => {
+        const original = view[method];
+        view[method] = function (...args) { counts[key]++; return original.apply(this, args); };
+    };
+    count(byte.view, 'render', 'log');
+    count(heat.view, 'updateWavelet', 'stft');
+    count(wave.view, 'draw', 'wave');
+    for (let i = 0; i < 12; i++) {
+        for (const widget of [byte, heat, wave]) widget.view.invalidateData();
+        await f.tick(10);
+    }
+    assert.ok(counts.log >= 1 && counts.log <= 3, 'background log paints: ' + counts.log);
+    assert.ok(counts.stft >= 1 && counts.stft <= 3, 'background STFT dispatch opportunities: ' + counts.stft);
+    assert.ok(counts.wave >= 8, 'selected waveform paints: ' + counts.wave);
+});
+
+test('the newly focused widget paints before background work scheduled for the same frame', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const { workspace, widgets } = f.app;
+    const target = widgets.create({ type: 'wave' });
+    const other = widgets.create({ type: 'byte' });
+    workspace.setZoom(0.39);
+    await f.tick(100);
+    const paints = [], draw = target.view.draw, render = other.view.render;
+    target.view.draw = function (...args) { paints.push('target'); return draw.apply(this, args); };
+    other.view.render = function (...args) { paints.push('other'); return render.apply(this, args); };
+    other.view.invalidateData();
+    workspace.fitWidget(target.id);
+    await f.tick(16);
+    assert.equal(paints[0], 'target');
+    assert.ok(!paints.includes('other'), 'background yields the focus paint');
+    await f.tick(100);
+    assert.ok(paints.includes('other'), 'an intersecting background widget still catches up');
 });
 
 test('byte logs keep following across the native scroll events from entering and leaving title focus', async t => {
@@ -221,10 +292,12 @@ test('confirmation cannot switch its target and stale or disposed deletion reque
     assert.equal(f.app.widgets.widgets.has(second.id), true);
     f.app.widgets.requestRemove(second.id);
     f.get('widget-delete-dialog').dispatchEvent({ type: 'close' });
-    assert.equal(f.app.widgets.pendingDeleteId, second.id, 'a queued close from an old dialog cannot cancel a new request');
-    f.app.widgets.remove(second.id);
+    f.click('widget-delete-confirm');
+    assert.equal(f.app.widgets.widgets.has(second.id), false, 'a queued close from an old dialog cannot cancel a new request');
+    const third = f.app.widgets.create({ type: 'wave' }), fourth = f.app.widgets.create({ type: 'wave' });
+    f.app.widgets.requestRemove(fourth.id);
+    f.app.widgets.remove(fourth.id);
     assert.equal(f.get('widget-delete-dialog').open, false);
-    const third = f.app.widgets.create({ type: 'wave' });
     f.click('widget-delete-confirm');
     assert.equal(f.app.widgets.widgets.has(third.id), true);
     f.app.dispose();

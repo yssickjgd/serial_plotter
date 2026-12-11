@@ -97,7 +97,7 @@ test('workspace wave and analysis windows use the synchronization grid rate', t 
     const f = bootApplication({ version: 3, global: { plotWindowSeconds: '2.5' },
         widgets: [], dataEngine: { mode: 'Data_Array' }, workspaceChannels: { sampleRate: 1200 } });
     t.after(() => f.app.dispose());
-    f.click('workspace-channel-auto-map');
+    f.applyCommunicationSettings();
     const wave = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
     const xy = f.app.widgets.create({ type: 'xy', settings: { connectionSource: 'workspace' } });
     assert.equal(wave.view.plotWindowPoints, 3000);
@@ -148,7 +148,7 @@ test('time zoom freeze is per widget and visible only in sampled time mode', asy
     assert.equal(section.style.display, '');
     f.change('engine-mode', 'Data_Array');
     await f.app.engineView.apply();
-    f.click('workspace-channel-auto-map');
+    f.applyCommunicationSettings();
     const second = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
     assert.equal(option.checked, false);
     assert.equal(section.style.display, '');

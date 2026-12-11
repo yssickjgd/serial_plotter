@@ -22,6 +22,7 @@
         ? require('./protocolEngine').Protocol : root.SerialPlotter.Protocol;
     const ByteUtils = typeof module !== 'undefined' && module.exports
         ? require('./byteUtils').ByteUtils : root.SerialPlotter.ByteUtils;
+    const channelPages = () => typeof module !== 'undefined' && module.exports ? require('./channelPages').ChannelPages : root.SerialPlotter.ChannelPages;
     const numberApi = () => typeof module !== 'undefined' && module.exports ? require('./protocolRecords') : root.SerialPlotter.ProtocolRecords;
     const valueText = (value, field) => numberApi().protocolValueText(value, field);
     const SEND_LIMITS = Object.freeze({ characters: 1048576, entries: 32768, depth: 32 });
@@ -184,6 +185,20 @@
             control.setAttribute('data-control', name); control.setAttribute('aria-label', labelText);
             label.setAttribute('for', control.id); label.append(title, control); parent.appendChild(label);
             return control;
+        }
+        messageChoice(parent, entries) {
+            const wrapper = this.element('div', 'command-field protocol-message-choice');
+            const label = this.element('label', 'command-field-title', '消息'), input = this.element('input');
+            input.type = 'hidden'; input.id = `${this.id}-message`; input.setAttribute('data-control', 'message');
+            wrapper.append(label, input); parent.appendChild(wrapper);
+            const picker = new (channelPages().PathChoice)(this.document, input, {
+                filterId: `${input.id}-search`, filterLabel: '搜索消息', placeholder: '消息名称、路径或标识',
+                pathFor: ([, , segments]) => segments, labelAt: ([, , , title]) => title
+            });
+            picker.update(entries, this.value.messageId, { placeholder: '请选择消息' });
+            this.messagePicker = picker;
+            this.listeners.push(() => { picker.dispose(); this.messagePicker = null; });
+            return input;
         }
         options(select, entries, value) {
             select.replaceChildren();
@@ -383,11 +398,12 @@
             parent.appendChild(group);
         }
         render() {
+            const restoreMessageFocus = this.messagePicker && this.document.activeElement === this.messagePicker.trigger;
             for (const remove of this.listeners.splice(0)) remove();
             this.root.replaceChildren(); this.fieldErrors.clear(); this.compiled = null;
             const toolbar = this.element('div', 'command-content-heading');
             this.protocolSelect = this.control(toolbar, '协议', 'protocol', 'select');
-            this.messageSelect = this.control(toolbar, '消息', 'message', 'select'); this.root.appendChild(toolbar);
+            this.root.appendChild(toolbar);
             const protocols = (this.getProtocols || this.session?.getProtocols || (() => []))().map(item => item.schema || item);
             if (!this.value.protocolId && protocols.length) this.value.protocolId = protocols[0].id;
             const protocolEntries = protocols.map(item => [item.id, item.name || item.id]);
@@ -399,13 +415,34 @@
             } catch { /* Preview below displays validation errors in context. */ }
             const messages = this.compiled?.messages || [];
             if (!this.value.messageId && messages.length) this.value.messageId = messages[0].id;
-            const messageEntries = messages.map(item => [item.id, `${item.name} · ${item.id}`]);
-            if (this.value.messageId && !messages.some(item => item.id === this.value.messageId)) messageEntries.push([this.value.messageId, `${this.value.messageId}（消息不可用）`]);
-            this.options(this.messageSelect, messageEntries.length ? messageEntries : [['', '请选择消息']], this.value.messageId);
+            const hierarchical = messages.some(item => item.parent), siblingNames = new Map();
+            if (hierarchical) for (const item of messages) {
+                const names = siblingNames.get(item.parent) ?? new Map(), name = item.name || item.id;
+                names.set(name, (names.get(name) ?? 0) + 1); siblingNames.set(item.parent, names);
+            }
+            const messageEntries = messages.map(item => {
+                const title = `${item.name || item.id} · ${item.id}`;
+                if (!hierarchical) return [item.id, title];
+                const segments = this.hierarchy(item).map(part => {
+                    const name = part.name || part.id;
+                    return siblingNames.get(part.parent)?.get(name) > 1 ? `${name} · ${part.id}` : name;
+                });
+                return [item.id, [...segments.slice(0, -1), title].join(' / '), segments, title];
+            });
+            if (this.value.messageId && !messages.some(item => item.id === this.value.messageId)) {
+                const title = `${this.value.messageId}（消息不可用）`;
+                messageEntries.push([this.value.messageId, title, [title], title]);
+            }
+            if (hierarchical) this.messageSelect = this.messageChoice(toolbar, messageEntries);
+            else {
+                this.messageSelect = this.control(toolbar, '消息', 'message', 'select');
+                this.options(this.messageSelect, messageEntries.length ? messageEntries : [['', '请选择消息']], this.value.messageId);
+            }
             this.listen(this.protocolSelect, 'change', () => {
                 this.value = { protocolId: this.protocolSelect.value, messageId: '', fields: {} }; this.render(); this.changed();
             });
             this.listen(this.messageSelect, 'change', () => {
+                if (this.busy || this.disposed) return;
                 this.value = { ...this.value, messageId: this.messageSelect.value, fields: {} }; delete this.value.fieldsText;
                 delete this.value.layout; this.render(); this.changed();
             });
@@ -466,6 +503,7 @@
                 });
             }
             this.preview(); this.setBusy(this.busy);
+            if (restoreMessageFocus) (this.messagePicker?.trigger ?? this.messageSelect).focus({ preventScroll: true });
         }
         getDraft() { return normalizeProtocolCommand(this.value); }
         hasDynamicFields(fields) {
@@ -500,8 +538,10 @@
         refresh() { if (!this.disposed) this.render(); }
         setBusy(busy) {
             this.busy = Boolean(busy);
-            for (const control of this.root.querySelectorAll('input, select, textarea, button'))
-                control.disabled = this.busy || control.dataset.unavailable === 'true';
+            for (const control of this.root.querySelectorAll('input, select, textarea, button')) {
+                if (!this.messagePicker?.popup.contains(control)) control.disabled = this.busy || control.dataset.unavailable === 'true';
+            }
+            this.messagePicker?.setDisabled(this.busy);
         }
         dispose() { this.disposed = true; for (const remove of this.listeners.splice(0)) remove(); }
     }

@@ -101,6 +101,81 @@ function protocolPathContains(parent, path) {
     return path === parent || path.startsWith(`${parent}.`) || path.startsWith(`${parent}[`);
 }
 
+function parseProtocolFieldPaths(value) {
+    return value.split(/[\n,]/).map(path => path.trim()).filter(Boolean);
+}
+
+function appendProtocolFieldPath(value, path, separator) {
+    if (parseProtocolFieldPaths(value).includes(path)) return value;
+    const prefix = value.trim() ? value + (/[\n,]\s*$/.test(value) ? '' : separator) : '';
+    return prefix + path;
+}
+
+function recentProtocolFieldChoices(source) {
+    const decode = source.requestDecodeRecord ?? source.decodeRecord, length = source.frames?.length ?? 0;
+    if (typeof decode !== 'function') return [];
+    const samples = [];
+    for (let index = length - 1; index >= Math.max(0, length - 16); index--) {
+        try { samples.push(decode.call(source, index)); } catch { /* A retained record may be unreadable. */ }
+    }
+    const choicesOf = records => {
+        const fields = new Set(), choices = new Set();
+        for (const record of records) {
+            for (const { path } of unwrapProtocolRecord(record).flatFields ?? []) {
+                if (fields.size >= 80) break;
+                if (typeof path !== 'string' || !path || fields.has(path)) continue;
+                fields.add(path);
+                for (const { index } of path.matchAll(/[.\[]/g)) choices.add(path.slice(0, index));
+                choices.add(path);
+            }
+        }
+        return [...choices].map(path => [path, path]);
+    };
+    return samples.some(sample => typeof sample?.then === 'function')
+        ? Promise.allSettled(samples).then(results => choicesOf(results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])))
+        : choicesOf(samples);
+}
+
+function bindProtocolFieldPathPicker(picker, getSource, addPath) {
+    const placeholder = '添加字段路径';
+    let request = 0, isCurrent = () => false;
+    const update = choices => picker.update(choices, '', { placeholder });
+    const refresh = () => {
+        if (picker.popup.hidden) return;
+        const source = getSource(), current = ++request;
+        picker.resetDirectory(); picker.filter.value = ''; update([]);
+        isCurrent = () => false;
+        if (!source) return;
+        const { frames, generation } = source;
+        const stillCurrent = () => request === current && getSource() === source && source.frames === frames && source.generation === generation;
+        isCurrent = stillCurrent;
+        const samples = recentProtocolFieldChoices(source);
+        if (Array.isArray(samples)) update(samples);
+        else {
+            picker.summary.textContent = '正在读取最近记录的字段…';
+            void samples.then(choices => {
+                if (!picker.popup.hidden && stillCurrent()) update(choices);
+            });
+        }
+    };
+    const choose = () => {
+        const path = picker.input.value;
+        picker.input.value = ''; picker.setCaption(placeholder);
+        const current = isCurrent(); isCurrent = () => false;
+        if (path && current) addPath(path);
+    };
+    const close = () => { request++; isCurrent = () => false; picker.close(); };
+    update([]);
+    picker.trigger.addEventListener('click', refresh);
+    picker.input.addEventListener('change', choose);
+    return { close, dispose() {
+        close();
+        picker.trigger.removeEventListener('click', refresh);
+        picker.input.removeEventListener('change', choose);
+        picker.dispose();
+    } };
+}
+
 function protocolVisibleFields(value, options = {}) {
     const record = unwrapProtocolRecord(value), paths = options.fieldPaths ?? options.paths ?? null;
     const hidden = options.hiddenPaths ?? [], collapsed = options.collapsedPaths ?? [];
@@ -290,7 +365,7 @@ async function* structuredProtocolChunksInBackend(frames, schema, backend, optio
 
 const ProtocolRecordsApi = { protocolNumberBase, parseProtocolInteger, protocolBytesText, parseProtocolBytes, unwrapProtocolRecord, protocolJsonValue, protocolValueText, protocolDisplayValueText, protocolRecordStatus, protocolRecordIsSuccessful,
     protocolRecordSummary, protocolPathContains, protocolVisibleFields, protocolCsvFields, structuredCsvChunks, structuredCsvChunksAsync,
-    structuredProtocolChunksInBackend };
+    structuredProtocolChunksInBackend, parseProtocolFieldPaths, appendProtocolFieldPath, bindProtocolFieldPathPicker };
 globalThis.SerialPlotter ??= {};
 Object.assign(globalThis.SerialPlotter, ProtocolRecordsApi);
 globalThis.SerialPlotter.ProtocolRecords = ProtocolRecordsApi;

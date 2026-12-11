@@ -1,7 +1,7 @@
 /* global importScripts, postMessage */
 importScripts('v3Backend.js');
 
-const { capturePackets, decodeAnalysisJob, decodePcmChannels, projectionBody, compatibleProjection } = globalThis.SerialPlotter;
+const { capturePackets, decodeAnalysisJob, decodePcmChannels, decodeProbeChannels, projectionBody, compatibleProjection } = globalThis.SerialPlotter;
 const timestamp = () => performance.timeOrigin + performance.now();
 
 globalThis.onmessage = ({ data: { id, kind, buffer, options, profile } }) => {
@@ -15,7 +15,12 @@ globalThis.onmessage = ({ data: { id, kind, buffer, options, profile } }) => {
             const payload = new Uint8Array(buffer, options.byteOffset, options.byteLength);
             result = Array.from(capturePackets(payload, options.lengths), packet => {
                 const { header } = packet;
-                if (header.event === 'pcm') {
+                if (header.encoding === 'probe-f64' && header.event === 'pcm') {
+                    packet.probe = decodeProbeChannels(packet.payload, header);
+                    for (const channel of packet.probe.channels) transfer.push(channel.buffer);
+                    transfer.push(packet.probe.timestamps.buffer);
+                    if (packet.probe.deviceTicks) transfer.push(packet.probe.deviceTicks.buffer);
+                } else if (header.event === 'pcm') {
                     packet.channels = decodePcmChannels(packet.payload, header.channels);
                     for (const channel of packet.channels ?? []) transfer.push(channel.buffer);
                 } else if (!header.protocol?.error && (header.protocol || header.rawFollow)) {

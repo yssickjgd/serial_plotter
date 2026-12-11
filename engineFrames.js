@@ -69,7 +69,7 @@
         }
         clear() {
             this.generation++; this.rebuilding = false; this.progress = null; this.replayColumns = null; this.replayEngine = null;
-            this.pendingAffected = new Set();
+            this.pendingAffected = new Set(); this.formulaRecovery = new Map(); this.replayRecovery = null; this.recoveryPlan = null;
             this.events = new Map(); this.origins = new EventHistory(); this.segments = []; this.columns = new Map(); this.length = 0;
             this.head = 0; this.next = 0; this.active = null; this.version = (this.version ?? 0) + 1;
             this.timestampsMonotonic = true; this.lastTimestamp = -Infinity; this.latestNativeTime = -Infinity;
@@ -85,6 +85,8 @@
             let size = this.segments.length * 96 + this.origins.length * 64 + this.engine.requiredMemoryBytes;
             for (const events of this.events.values()) size += events.length * 128;
             for (const column of this.columns.values()) for (const chunk of column.values()) size += chunk.byteLength;
+            for (const map of [this.formulaRecovery, this.replayRecovery]) if (map)
+                for (const column of map.values()) for (const chunk of column.values()) size += chunk.byteLength;
             if (this.replayEngine) size += this.replayEngine.requiredMemoryBytes;
             if (this.replayColumns) for (const column of this.replayColumns.values()) for (const chunk of column.values()) size += chunk.byteLength;
             const plans = new Set(this.provenancePlans.values());
@@ -95,7 +97,7 @@
         }
         estimateAppendMemory(count = 1) {
             let formulas = 0; for (const definition of this.definitions) if (definition.type === 'formula') formulas++;
-            return 256 + Math.min(this.capacity, count) * formulas * 8 + formulas * this.chunkSize * 8;
+            return 256 + formulas * (Math.min(this.capacity, count) + this.chunkSize) * 8.125;
         }
         start(timestamp) {
             if (this.active || !Number.isFinite(timestamp)) return;
@@ -143,22 +145,14 @@
             let count = Math.max(segment.count, Math.floor((timestamp - segment.time) / step + (inclusive ? 1e-8 : -1e-8)) + 1);
             if (count === segment.count) return 0;
             if (this.definitions.some(d => d.type === 'formula')) {
-                const rawInputs = this.useFormulaInputsOnly ? this._formulaInputs(this.engine) : null;
-                const samples = rawInputs ? new Float64Array(this.rawChannelCount).fill(NaN) : null;
-                const cursors = rawInputs?.map(() => ({}));
+                const row = this._formulaRow(this.engine);
                 const deadline = maxWorkMs === Infinity ? Infinity : performance.now() + maxWorkMs;
                 for (let tick = segment.count; tick < count; tick++) {
                     const time = segment.time + tick * step;
-                    if (samples) for (let i = 0; i < rawInputs.length; i++) {
-                        const channel = rawInputs[i];
-                        samples[channel] = this._eventValue(channel, time, cursors[i]);
-                    }
-                    const values = samples ?? Array.from({ length: this.rawChannelCount }, (_, channel) => this._eventValue(channel, time));
-                    const result = this.engine.push(values), index = segment.first + tick;
-                    for (const d of this.definitions) if (d.type === 'formula') {
-                        const column = this.columns.get(d.number - 1) ?? new Map(), key = Math.floor(index / this.chunkSize);
-                        if (!column.has(key)) column.set(key, new Float64Array(this.chunkSize).fill(NaN));
-                        column.get(key)[index % this.chunkSize] = result[d.number - 1]; this.columns.set(d.number - 1, column);
+                    const position = segment.first + tick, result = this._evaluateFormulaRow(row, time);
+                    for (const [channel] of row.formulas) {
+                        this._write(this.columns, channel, position, result[channel]);
+                        if (row.recovered[channel]) this._markFormulaRecovery(this.formulaRecovery, channel, position);
                     }
                     if (deadline !== Infinity && (tick - segment.count) % 32 === 31 && performance.now() >= deadline) {
                         count = tick + 1;
@@ -182,17 +176,81 @@
             }
             return this.formulaInputs;
         }
+        _formulaRow(engine) {
+            const inputs = this.useFormulaInputsOnly ? this._formulaInputs(engine)
+                : Array.from({ length: engine.rawCount }, (_, channel) => channel);
+            if (this.recoveryPlan?.engine !== this.engine) {
+                const formulas = this.engine.order.filter(number => this.engine.entries.get(number).ast).map(number => {
+                    // Only propagate inputs used at this row. A lagged input or
+                    // filter tap alone does not mark the current output point.
+                    const refs = this._currentProvenancePlan(number).filter(ref => !ref.index &&
+                        ref.delays.every(offsets => offsets.includes(0)));
+                    return [number - 1, [...new Set(refs.map(ref => ref.number - 1))]];
+                });
+                this.recoveryPlan = { engine: this.engine, formulas };
+            }
+            return { engine, inputs, cursors: inputs.map(() => ({ trackRecovery: true })), formulas: this.recoveryPlan.formulas,
+                samples: new Float64Array(engine.rawCount).fill(NaN), recovered: new Uint8Array(engine.channelCount) };
+        }
+        _evaluateFormulaRow(row, time, overrides, position) {
+            const { inputs, cursors, samples, recovered, engine, formulas } = row;
+            for (let i = 0; i < inputs.length; i++) {
+                const channel = inputs[i], cursor = cursors[i];
+                samples[channel] = this._eventValue(channel, time, cursor);
+                recovered[channel] = Number(Boolean(cursor.recovered));
+            }
+            const result = engine.push(samples, overrides);
+            for (const [channel, inputs] of formulas) {
+                recovered[channel] = 0;
+                if (!Number.isFinite(result[channel])) continue;
+                if (overrides?.has(channel + 1)) recovered[channel] = Number(this._formulaRecovered(channel, position));
+                else for (const input of inputs) if (recovered[input]) { recovered[channel] = 1; break; }
+            }
+            return result;
+        }
+        _markFormulaRecovery(columns, channel, position) {
+            let column = columns.get(channel);
+            if (!column) { column = new Map(); columns.set(channel, column); }
+            const key = Math.floor(position / this.chunkSize), offset = position % this.chunkSize;
+            let bits = column.get(key);
+            if (!bits) { bits = new Uint8Array(this.chunkSize / 8); column.set(key, bits); }
+            bits[offset >>> 3] |= 1 << (offset & 7);
+        }
+        _formulaRecovered(channel, position) {
+            const bits = this.formulaRecovery.get(channel)?.get(Math.floor(position / this.chunkSize));
+            const offset = position % this.chunkSize;
+            return Boolean(bits?.[offset >>> 3] & (1 << (offset & 7)));
+        }
+        *_formulaRecoveryOffsets(channel, start, end) {
+            const column = this.formulaRecovery.get(channel);
+            if (!column || end <= start) return;
+            const first = this.head + start, last = this.head + end, size = this.chunkSize;
+            for (let chunk = Math.floor(first / size); chunk * size < last; chunk++) {
+                const bits = column.get(chunk);
+                if (!bits) continue;
+                const offset = chunk * size;
+                for (let i = Math.max(0, first - offset); i < Math.min(size, last - offset); i++)
+                    if (bits[i >>> 3] & (1 << (i & 7))) yield offset + i - first;
+            }
+        }
+        formulaRecoveryIndices(channel, start, end) {
+            let indices;
+            for (const offset of this._formulaRecoveryOffsets(channel, start, end)) (indices ??= new Set()).add(offset);
+            return indices;
+        }
         _event(channel, timestamp) {
             const events = this.events.get(channel); if (!events?.length) return null;
             let low = 0, high = events.length;
             while (low < high) { const mid = (low + high) >>> 1; if (events.at(mid).timestamp <= timestamp) low = mid + 1; else high = mid; }
             return low ? events.at(low - 1) : null;
         }
-        _eventValue(channel, time) {
+        _eventValue(channel, time, cursor) {
             let low = 0, high = this.expiryRules.length;
             while (low < high) { const mid = (low + high) >>> 1; if (this.expiryRules[mid].time <= time) low = mid + 1; else high = mid; }
             const event = this._event(channel, time), ttl = Number(this.expiryRules[low - 1]?.expiry[channel] ?? 0);
-            return !event || ttl > 0 && time - event.timestamp >= ttl * 1000 ? NaN : event.value;
+            const value = !event || ttl > 0 && time - event.timestamp >= ttl * 1000 ? NaN : event.value;
+            if (cursor?.trackRecovery) cursor.recovered = Number.isFinite(value) && event.timestamp < time - 1e-8;
+            return value;
         }
         statusAt(channel, index) {
             return this.provenanceInfoAt(channel, index).status;
@@ -365,9 +423,18 @@
         }
         streamEndedAt(index) { return index === this.length - 1 && !this.active; }
         streamStartByteAt() { return 0; }
-        updateSynchronization({ sampleRate = this.sampleRate, expiry = this.expiry }, { timestamp = this.lastTimestamp } = {}) {
+        updateSynchronization({ sampleRate = this.sampleRate, expiry = this.expiry },
+            { timestamp = this.lastTimestamp, resetChannels = [] } = {}) {
             if (!Number.isFinite(sampleRate) || sampleRate <= 0 || sampleRate > 1000000) throw new RangeError('同步采样率无效');
-            const time = Math.max(Number.isFinite(timestamp) ? timestamp : 0, Number.isFinite(this.lastTimestamp) ? this.lastTimestamp + 1e-7 : 0);
+            const published = this.lastTimestamp;
+            const next = Number.isFinite(published) ? published + Math.max(1e-7, Math.abs(published) * Number.EPSILON) : 0;
+            const time = Math.max(Number.isFinite(timestamp) ? timestamp : 0, next);
+            // End the hold on changed inputs immediately after the published grid.
+            for (const channel of resetChannels) {
+                const events = this.events.get(channel), last = events?.at(-1);
+                if (Number.isFinite(last?.value))
+                    events.push({ ...last, timestamp: Math.max(last.timestamp, next), value: NaN, origin: null });
+            }
             this.expiry = { ...expiry }; this.expiryRules.push({ time, expiry: { ...expiry } });
             if (sampleRate !== this.sampleRate) {
                 const running = Boolean(this.active); this.stop(); this.sampleRate = sampleRate;
@@ -405,6 +472,8 @@
                 next.adoptRenumbered(this.engine, numberMap);
                 this.columns = new Map([...this.columns].filter(([channel]) => numberMap.has(channel + 1))
                     .map(([channel, column]) => [numberMap.get(channel + 1) - 1, column]));
+                this.formulaRecovery = new Map([...this.formulaRecovery].filter(([channel]) => numberMap.has(channel + 1))
+                    .map(([channel, column]) => [numberMap.get(channel + 1) - 1, column]));
                 const remappedEvents = new Map();
                 for (const [channel, events] of this.events) if (numberMap.has(channel + 1)) remappedEvents.set(numberMap.get(channel + 1) - 1, events);
                 this.events = remappedEvents;
@@ -432,7 +501,8 @@
             }
             for (const number of this.provenanceEpochs.keys()) if (!next.entries.has(number)) this.provenanceEpochs.delete(number);
             for (const channel of this.columns.keys()) if (!next.entries.has(channel + 1)) this.columns.delete(channel);
-            const generation = ++this.generation; this.replayEngine = null; this.replayColumns = null;
+            for (const channel of this.formulaRecovery.keys()) if (!next.entries.get(channel + 1)?.ast) this.formulaRecovery.delete(channel);
+            const generation = ++this.generation; this.replayEngine = null; this.replayColumns = null; this.replayRecovery = null;
             this.rebuilding = Boolean(rebuild && affected.size && this.length); this.pendingAffected = this.rebuilding ? affected : new Set();
             this.progress = this.rebuilding ? { processedBytes: 0, totalBytes: this.length } : null;
             this.version++; this.values = [this.columns]; this.onChange(); this.onProgress();
@@ -440,21 +510,27 @@
             const cancelled = () => generation !== this.generation;
             return (async () => {
                 let worker = new deps.ChannelOperations(rawChannelCount, definitions, { names: this.names, symbolVersion: 2 }), columns = new Map(), cursor = this.head;
+                let recovery = new Map();
                 this.replayEngine = worker; this.replayColumns = columns;
+                this.replayRecovery = recovery;
                 const unchanged = [...worker.entries].filter(([number, entry]) => entry.ast && !affected.has(number)).map(([number]) => number);
                 const overrides = new Map(); await this.yieldControl();
                 while (!cancelled() && cursor < this.next) {
                     if (cursor < this.head) {
                         cursor = this.head; worker = new deps.ChannelOperations(rawChannelCount, definitions, { names: this.names, symbolVersion: 2 }); columns = new Map();
                         this.replayEngine = worker; this.replayColumns = columns;
+                        this.replayRecovery = recovery = new Map();
                     }
                     const end = Math.min(this.next, cursor + 512), deadline = performance.now() + 8;
+                    const row = this._formulaRow(worker);
                     for (; cursor < end; cursor++) {
                         const index = cursor - this.head, time = this.timestampAt(index);
-                        const samples = Array.from({ length: rawChannelCount }, (_, channel) => this._eventValue(channel, time));
                         for (const number of unchanged) overrides.set(number, this.getValue(number - 1, index));
-                        const result = worker.push(samples, overrides);
-                        for (const number of affected) if (worker.entries.get(number)?.ast) this._write(columns, number - 1, cursor, result[number - 1]);
+                        const result = this._evaluateFormulaRow(row, time, overrides, cursor);
+                        for (const [channel] of row.formulas) if (affected.has(channel + 1)) {
+                            this._write(columns, channel, cursor, result[channel]);
+                            if (row.recovered[channel]) this._markFormulaRecovery(recovery, channel, cursor);
+                        }
                         if (performance.now() >= deadline) { cursor++; break; }
                     }
                     this.progress = { processedBytes: Math.min(this.length, worker.sample), totalBytes: this.length }; this.onProgress();
@@ -464,12 +540,19 @@
                 worker.adoptUnchanged(this.engine, affected); this.engine = worker;
                 for (const number of affected) if (worker.entries.has(number)) {
                     if (columns.has(number - 1)) this.columns.set(number - 1, columns.get(number - 1)); else this.columns.delete(number - 1);
+                    if (recovery.has(number - 1)) this.formulaRecovery.set(number - 1, recovery.get(number - 1));
+                    else this.formulaRecovery.delete(number - 1);
                     this.provenanceEpochs.delete(number);
                 }
-                this.rebuilding = false; this.progress = null; this.pendingAffected.clear(); this.replayColumns = null; this.replayEngine = null;
+                this.rebuilding = false; this.progress = null; this.pendingAffected.clear();
+                this.replayColumns = null; this.replayEngine = null; this.replayRecovery = null;
                 this.version++; this.values = [this.columns]; this.onChange(); this.onProgress();
             })().catch(error => {
-                if (!cancelled()) { this.rebuilding = false; this.progress = null; this.replayColumns = null; this.replayEngine = null; this.onProgress(); }
+                if (!cancelled()) {
+                    this.rebuilding = false; this.progress = null;
+                    this.replayColumns = null; this.replayEngine = null; this.replayRecovery = null;
+                    this.onProgress();
+                }
                 throw error;
             });
         }
@@ -480,10 +563,14 @@
             const time = this.timestampAt(0);
             this.origins.discardThrough(time, 1);
             for (const events of this.events.values()) events.discardThrough(time, this.retainedPredecessors ?? 1);
-            for (const column of this.columns.values()) for (const key of column.keys())
-                if ((key + 1) * this.chunkSize <= this.head) column.delete(key);
+            this._discardFormulaColumns(this.head);
             for (const epochs of this.provenanceEpochs.values()) while (epochs.length > 1 && epochs[1].first <= this.head) epochs.shift();
             this.version++; return count;
+        }
+        _discardFormulaColumns(head) {
+            for (const map of [this.columns, this.formulaRecovery])
+                for (const column of map.values()) for (const key of column.keys())
+                    if ((key + 1) * this.chunkSize <= head) column.delete(key);
         }
         resize(capacity) { this.capacity = capacity; if (this.length > capacity) this.discardOldest(this.length - capacity); }
         dispose() { this.clear(); }

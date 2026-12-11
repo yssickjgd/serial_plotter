@@ -193,9 +193,9 @@ test('visible STFT can start new columns while a paint is pending', () => {
 
 test('live STFT submits once before the next painting turn and can cancel a queued submission', async () => {
     let submitted = 0;
-    const view = { visible: true, wavelet: {}, spectrogram: {}, showingStft: true,
+    const view = { visible: true, viewport: {}, wavelet: {}, spectrogram: {}, showingStft: true,
         waveletAnalysisDirty: true, windowPoints: 64, analysisEndIndex: () => 255,
-        invalidateData: () => {}, updateWavelet(first, end) {
+        invalidateData: () => {}, analyseWavelet: AnalysisPlot.prototype.analyseWavelet, updateWavelet(first, end) {
             assert.deepEqual([first, end], [192, 256]);
             submitted++;
         } };

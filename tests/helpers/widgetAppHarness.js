@@ -146,7 +146,8 @@ function bootApplication(config = null, options = {}) {
     window.XMLSerializer = XMLSerializer;
     const storage = new Map(config === null ? [] : [['serialplot_v3_config', typeof config === 'string' ? config : JSON.stringify(config)]]);
     if (options.layout) storage.set('serialplot_v3_workspace', JSON.stringify(options.layout));
-    const context = vm.createContext({ document, window, navigator: {}, performance: { now: () => clock },
+    const context = vm.createContext({ document, window, navigator: {}, performance: { now: () => clock,
+        getEntriesByType: type => type === 'navigation' && options.navigationType ? [{ type: options.navigationType }] : [] },
         Uint8Array, Float64Array, TextEncoder, TextDecoder, Blob, XMLSerializer, Date, console,
         URL: { createObjectURL(blob) { blobs.push(blob); return 'blob:test'; }, revokeObjectURL() {} },
         localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { writes++; storage.set(key, value); } },
@@ -175,6 +176,12 @@ function bootApplication(config = null, options = {}) {
         change(id, value) { const node = document.getElementById(id); if (typeof value === 'boolean') node.checked = value; else node.value = value;
             node.dispatchEvent({ type: 'change', bubbles: true }); },
         click: id => document.getElementById(id).click(),
+        applyCommunicationSettings() {
+            const alreadyOpen = document.getElementById('serial-config-dialog').open;
+            if (!alreadyOpen) this.click('serial-manager-open');
+            this.click('engine-apply');
+            if (!alreadyOpen) this.click('serial-manager-close');
+        },
         selectConnection(id = 'primary', tab = 'engine-communication') {
             const prefix = id === 'primary' ? 'serial-primary' : id;
             if (!document.getElementById('serial-config-dialog').open) this.click('serial-manager-open');

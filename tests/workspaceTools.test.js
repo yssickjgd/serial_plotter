@@ -4,15 +4,22 @@ const { FrameBuffer } = require('../frameBuffer');
 const { SynchronizedFrames } = require('../engineFrames');
 const { WorkspaceTools } = require('../workspaceTools');
 
-function element() {
+function element(tag = 'div') {
     const listeners = new Map();
-    return { value: '', checked: true, hidden: false, disabled: false, textContent: '', children: [],
+    const attributes = new Map();
+    return { tagName: tag.toUpperCase(), style: {}, value: '', checked: true, hidden: false, disabled: false, children: [],
+        get textContent() { return (this.text ?? '') + this.children.map(child => child.textContent).join(''); },
+        set textContent(value) { this.text = value; this.children = []; },
         classList: { add() {}, remove() {} },
-        append(...nodes) { this.children.push(...nodes); }, appendChild(node) { this.children.push(node); },
-        replaceChildren(...nodes) { this.children = nodes; }, contains(target) { return target === this || this.children.includes(target); },
+        append(...nodes) { nodes.forEach(node => this.appendChild(node)); }, appendChild(node) { this.children.push(node); node.parentElement = this; },
+        replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+        contains(target) { return target === this || this.children.some(child => child.contains(target)); },
+        setAttribute(name, value) { attributes.set(name, value); }, getAttribute(name) { return attributes.get(name); }, querySelector() { return null; },
+        getBoundingClientRect() { return {}; }, focus() {},
         addEventListener(name, fn) { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(fn); },
         removeEventListener(name, fn) { listeners.get(name)?.delete(fn); },
-        fire(name) { for (const fn of listeners.get(name) ?? []) fn({ target: this }); }
+        dispatchEvent(event) { for (const fn of listeners.get(event.type) ?? []) fn(event); },
+        fire(name) { this.dispatchEvent({ type: name, target: this }); }
     };
 }
 function widget(id, values, { type = 'wave', offset = 0, settings = {}, timestamps } = {}) {
@@ -33,6 +40,11 @@ function fixture(widgets, options = {}) {
     const document = { ...element(), createElement: element, getElementById(id) {
         if (!elements.has(id)) elements.set(id, element()); return elements.get(id);
     } };
+    const origin = document.getElementById('monitor-search-origin');
+    origin.tagName = 'SELECT'; origin.id = 'monitor-search-origin';
+    element().append(origin);
+    document.getElementById('monitor-search-channel').append(document.getElementById('monitor-search-channel-toggle'),
+        document.getElementById('monitor-search-channel-options'));
     document.getElementById('nav-jump-mode').value = 'relative';
     document.getElementById('nav-jump-relative').value = '0';
     const service = { paused: true, epoch: 0 }, map = new Map(widgets.map(w => [w.id, w]));
@@ -361,19 +373,66 @@ test('a view render failure settles asynchronous search without leaking a pendin
     assert.match(f.el('monitor-search-status').textContent, /render failed/);
 });
 
+test('workspace choice menus rank case, prefix, continuous and skipped matches', () => {
+    const names = ['a_b_c', 'xABC', 'ABC start', 'middle abc', 'abc zebra', 'abc apple', 'CH'];
+    const widgets = names.map((title, index) => Object.assign(widget('plot-' + index, [1]), { title }));
+    const source = widgets[0];
+    source.source.frames.channelCount = names.length;
+    const f = fixture(widgets, { getChannelNames: () => names });
+    f.select(source.id);
+    const search = (picker, query) => {
+        picker.trigger.fire('click');
+        picker.filter.value = query;
+        picker.filter.fire('input');
+    };
+    search(f.tools.originPicker, 'abc');
+    assert.deepEqual(f.tools.originPicker.rows.children.map(row => row.textContent),
+        ['abc apple', 'abc zebra', 'middle abc', 'ABC start', 'xABC', 'a_b_c']);
+    f.tools.originPicker.close();
+    search(f.tools.channelPicker, 'abc');
+    assert.deepEqual(f.tools.channelInputs.map(row => row.channel), [-1, 5, 4, 3, 2, 1, 0]);
+    f.tools.channelPicker.filter.value = 'CH1a_b';
+    f.tools.channelPicker.filter.fire('input');
+    assert.deepEqual(f.tools.channelInputs.map(row => row.channel), [-1, 0]);
+    f.tools.channelPicker.filter.value = '7CH';
+    f.tools.channelPicker.filter.fire('input');
+    assert.deepEqual(f.tools.channelInputs.map(row => row.channel), [-1, 6]);
+    f.tools.dispose();
+});
+
+test('reference search sorts the full result set before slicing each page', () => {
+    const titles = Array.from({ length: 45 }, (_, i) => 'match ' + String(45 - i).padStart(2, '0'));
+    const widgets = titles.map(title => widget(title, [1]));
+    const f = fixture(widgets);
+    f.activate(widgets[0].id);
+    const picker = f.tools.originPicker;
+    picker.trigger.fire('click');
+    picker.filter.value = 'match'; picker.filter.fire('input');
+    assert.equal(picker.rows.children[0].textContent, 'match 01');
+    assert.equal(picker.rows.children.at(-1).textContent, 'match 40');
+    picker.next.fire('click');
+    assert.equal(picker.rows.children[0].textContent, 'match 41');
+    assert.equal(picker.rows.children.at(-1).textContent, 'match 45');
+    f.tools.dispose();
+});
+
 test('search channel buttons page through 65535 channels and preserve checks across filtering and paging', () => {
     const source = widget('large', [1]); source.source.frames.channelCount = 65535;
     const f = fixture([source]);
     f.service.channelNames = Array.from({ length: 65535 }, (_, index) => index === 65534 ? '末通道' : 'CH' + (index + 1));
     f.select('large');
     const picker = f.tools.channelPicker;
+    picker.trigger.fire('click');
+    assert.equal(picker.popup.hidden, false);
     assert.equal(f.tools.channelInputs.length, 41);
     assert.equal(picker.previous.disabled, true);
     assert.equal(picker.next.disabled, false);
     assert.deepEqual(picker.summary.textContent.match(/\d+/g), ['1', '40', '65535']);
+    picker.filter.value = 'ch000'; picker.filter.fire('input');
+    assert.equal(f.tools.channelInputs[1]?.channel, 0);
     picker.filter.value = '末通道'; picker.filter.fire('input');
     const target = f.tools.channelInputs.find(row => row.channel === 65534);
-    assert.equal(target.text.textContent, 'CH65535 · 末通道');
+    assert.equal(picker.rows.children[1].textContent, 'CH65535 · 末通道');
     target.input.checked = true; target.input.fire('change');
     assert.equal(picker.previous.disabled, true);
     assert.equal(picker.next.disabled, true);
@@ -391,8 +450,10 @@ test('search channel buttons page through 65535 channels and preserve checks acr
     picker.filter.value = 'CH65535'; picker.filter.fire('input');
     assert.equal(f.tools.channelInputs[1].input.checked, true);
     assert.deepEqual([...f.tools.selectedChannels], [65534, 40]);
+    assert.equal(picker.popup.hidden, false, 'selecting a channel leaves the multiple-choice menu open');
     picker.filter.value = ''; picker.filter.fire('input');
     f.service.paused = false; f.tools.syncPaused();
+    assert.equal(picker.popup.hidden, true);
     assert.equal(picker.filter.disabled, true);
     assert.equal(picker.next.disabled, true);
     f.service.paused = true; f.tools.syncPaused();
@@ -437,6 +498,43 @@ test('protocol field searches preserve exact64 and text paths and map source byt
     assert.equal(await f.tools.requestSearch('nearest'), true);
     assert.deepEqual(f.tools.matches.map(match => [match.path, match.startByte, match.endByte]), [['label', 108, 112]]);
     f.tools.dispose();
+});
+
+test('workspace search adds decoded structure paths to manual filters and ignores an old async source', async t => {
+    const { Protocol } = require('../protocolEngine');
+    const compile = name => Protocol.compile({ id: name, framing: { fixedLength: 1 }, messages: [{ id: 'sample', fields: [
+        { name, type: 'struct', fields: [{ name: 'value', type: 'uint8' }] }
+    ] }] });
+    const withField = (name, count = 1) => {
+        const source = widget(name, Array(count).fill(7), { type: 'byte', settings: { captureMode: 'engine' } });
+        const compiled = compile(name);
+        source.source.kind = 'protocol';
+        source.source.decodeRecord = index => Protocol.decode(source.source.frames.rawBytesAt(index), compiled);
+        return source;
+    };
+    const old = withField('old', 20), current = withField('current');
+    let resolveOld;
+    const pending = new Promise(resolve => { resolveOld = resolve; }), oldRequests = [];
+    old.source.requestDecodeRecord = index => { oldRequests.push(index); return pending; };
+    const f = fixture([old, current]); t.after(() => f.tools.dispose());
+    f.select('old');
+    const { picker, path } = f.tools.protocolControls;
+    assert.ok(picker, 'search has a separate picker beside the editable path filter');
+    assert.deepEqual(oldRequests, []);
+    picker.trigger.fire('click');
+    assert.deepEqual(oldRequests, [19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4]);
+    f.select('current');
+    picker.trigger.fire('click');
+    resolveOld(old.source.decodeRecord(0));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(picker.rows.children.map(row => row.getAttribute('data-choice-folder')), ['current']);
+    picker.rows.children[0].fire('click');
+    path.value = 'manual.path'; path.fire('input');
+    picker.rows.children.find(row => row.children[0].value === 'current').children[0].fire('click');
+    assert.equal(path.value, 'manual.path, current');
+    f.el('monitor-search-query').value = '7';
+    assert.equal(await f.tools.requestSearch('nearest'), true);
+    assert.deepEqual(f.tools.matches.map(match => match.path), ['current.value']);
 });
 
 test('synchronized held-value matches locate each channel origin instead of the most recent unrelated packet', async () => {

@@ -79,7 +79,7 @@ function validateConfig(config) {
     if (config.monitorDisplay !== undefined)
         validationMonitorDisplay.normalizeDisplayOptions(config.monitorDisplay);
     const options = {
-        connType: [['serial', 'bridge-serial', 'tcp-client', 'tcp-server', 'udp', 'microphone'], '连接模式'],
+        connType: [['serial', 'bridge-serial', 'tcp-client', 'tcp-server', 'udp', 'microphone', 'probe'], '连接模式'],
         captureMode: [['number', 'engine', 'hex', 'text'], '采集格式'],
         textEncoding: [['utf-8', 'ascii', 'gbk', 'gb18030', 'big5', 'utf-16le',
             'utf-16be', 'shift_jis', 'windows-1252'], '文本字符集'],

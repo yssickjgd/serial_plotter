@@ -59,6 +59,21 @@
         return channels;
     }
 
+    function decodeProbeChannels(payload, { channels: channelCount, count, deviceTicks }) {
+        if (!Number.isInteger(channelCount) || channelCount < 1 || channelCount > 128 ||
+            !Number.isInteger(count) || count < 1 || count > 4096 ||
+            payload.byteLength !== count * (channelCount + 1 + Number(Boolean(deviceTicks))) * 8)
+            throw new RangeError('探针采样块长度无效');
+        const aligned = payload.byteOffset % 8 ? payload.slice() : payload;
+        const view = new Float64Array(aligned.buffer, aligned.byteOffset, aligned.byteLength / 8);
+        const dataEnd = count * channelCount;
+        const channels = Array.from({ length: channelCount }, () => new Float64Array(count));
+        for (let i = 0; i < count; i++) for (let ch = 0; ch < channelCount; ch++)
+            channels[ch][i] = view[i * channelCount + ch];
+        return { channels, timestamps: view.slice(dataEnd, dataEnd + count),
+            deviceTicks: deviceTicks ? view.slice(dataEnd + count) : null };
+    }
+
     const analysisTypes = Object.fromEntries([
         ['u1', Uint8Array], ['i1', Int8Array], ['u2', Uint16Array], ['i2', Int16Array],
         ['u4', Uint32Array], ['i4', Int32Array], ['u8', BigUint64Array], ['i8', BigInt64Array],
@@ -267,7 +282,7 @@
             this.captureDecoder = new BackendDecoder('backend-capture-decode', createDecoderWorker);
         }
 
-        setState(state) {
+        setState(state, detail) {
             if (state === this.state) return;
             this.state = state;
             if (this.stftClosures?.retryTimer != null) {
@@ -276,7 +291,7 @@
             }
             if (this.stftClosures?.session !== this.session || state === 'browser') this.stftClosures = null;
             if (state === 'bound') void this.flushStftClosures();
-            this.onState(state);
+            this.onState(state, detail);
         }
 
         async bind(base, code, { beforeActivate, takeover = false } = {}) {
@@ -305,7 +320,21 @@
                 paired = true;
                 if (beforeActivate) await beforeActivate();
                 if (ws !== this.socket || ws.readyState !== 1) throw new Error('本地后端连接断开');
-                if (this.session !== reply.session) this.clearedAt = undefined;
+                const resumed = Boolean(this.session && this.session === reply.session);
+                const freshCapture = resumed && this.clearCaptureOnResume &&
+                    (reply.captureReplay?.retention === true || reply.captureReplay?.pending === true);
+                if (freshCapture) {
+                    const cutoff = Date.now();
+                    // Clear retained packets before a source can receive the first replay response.
+                    await this.request({ cmd: 'capture-clear' });
+                    this.clearedAt = cutoff;
+                    this.clearCaptureOnResume = false;
+                    if (ws !== this.socket || ws.readyState !== 1) throw new Error('本地后端连接断开');
+                }
+                if (!resumed) {
+                    this.clearedAt = undefined;
+                    this.clearCaptureOnResume = false;
+                }
                 this.session = reply.session;
                 this.instance = reply.instance;
                 this.base = base;
@@ -319,9 +348,11 @@
                 this.captureArchive = Boolean(reply.captureReplay);
                 this.captureRetention = reply.captureReplay?.retention === true;
                 this.captureFeed = reply.captureReplay?.feed === true;
+                this.captureDeliveryThrough = reply.captureReplay?.deliveryCutoff === true ? new Map() : null;
                 this.replaying = reply.captureReplay?.pending === true;
-                this.setState('bound');
-                if (this.replaying) await this.replayCapture(ws, reply.sources ?? [], reply.captureReplay.fairSources === true);
+                this.replayPendingStreams = null;
+                this.setState('bound', { freshCapture });
+                if (this.replaying) await this.replayCapture(ws, reply.sources ?? [], reply.captureReplay.fairSources === true, freshCapture);
                 else for (const item of reply.sources ?? []) this.sources.get(item.id)?.restore(item);
                 return reply;
             } catch (error) {
@@ -333,6 +364,7 @@
             } finally {
                 if (this.replaying) {
                     this.replaying = false;
+                    this.replayPendingStreams = null;
                     this.onCaptureReplay?.(null);
                     for (const source of this.sources.values()) source.completeReplayFormat();
                 }
@@ -340,7 +372,7 @@
             }
         }
 
-        async replayCapture(socket, sources, fairSources = false) {
+        async replayCapture(socket, sources, fairSources = false, freshCapture = false) {
             let cursors = {};
             const active = new Map();
             for (const item of sources) {
@@ -357,6 +389,7 @@
                 await this.applyCaptureBatch(socket, header, payload, active, !header.live || this.captureFeed);
                 processed += header.lengths.length;
                 cursors = header.cursors;
+                this.replayPendingStreams = new Set([...active.keys()].filter(stream => header.heads?.[stream] > cursors[stream]));
                 if (header.live) {
                     for (const [stream, [source, item]] of active) {
                         const state = header.states ? header.states[stream] ?? 'disconnected' : item.state;
@@ -364,13 +397,13 @@
                     }
                     const pending = [...active.values()].map(([source]) => source.projectionDrain?.()).filter(Boolean);
                     if (pending.length) {
-                        this.onCaptureReplay?.({ processed, pending: 0 });
+                        this.onCaptureReplay?.({ processed, pending: 0, ...(freshCapture && { freshCapture }) });
                         await Promise.all(pending);
                     }
                     return;
                 }
                 const pending = Object.entries(header.heads).reduce((count, [stream, head]) => count + head - cursors[stream], 0);
-                this.onCaptureReplay?.({ processed, pending });
+                this.onCaptureReplay?.({ processed, pending, ...(freshCapture && { freshCapture }) });
             }
         }
 
@@ -406,6 +439,10 @@
                     if (socket !== this.socket) throw new Error('交付采集数据时后端已掉线');
                     started = performance.now();
                 }
+            }
+            if (this.captureDeliveryThrough && header.deliveredThrough) {
+                this.captureDeliveryThrough = new Map(Object.entries(header.deliveredThrough));
+                this.onCaptureDelivery?.();
             }
         }
 
@@ -761,7 +798,8 @@
                 const visible = this.visible;
                 const { header } = await this.client.request({ cmd: 'open', source: this.id,
                     settings: { ...settings, visible, arrayFormat: this.arraySpecification(), rawFormat: this.rawSpecification(),
-                        protocolFormat: this.protocolSpecification(), rawFollowFormat: this.rawFollowSpecification() } });
+                        protocolFormat: this.protocolSpecification(), rawFollowFormat: this.rawFollowSpecification() } }, undefined,
+                { timeout: settings.mode === 'probe' ? 360000 : 10000 });
                 if (this.stream !== header.stream) this.lastCursor = 0;
                 this.stream = header.stream;
                 this.info = header.info;
@@ -803,7 +841,9 @@
                 }
                 return;
             }
-            if (header.timestamp < this.client.clearedAt) return;
+            const captureTime = header.encoding === 'probe-f64' && header.clock === 'mcu'
+                ? header.timing?.arrivedAt : header.timestamp;
+            if (captureTime < this.client.clearedAt) return;
             if (header.event === 'tx') {
                 this.txCallback?.(payload, header.timestamp);
                 return;
@@ -849,6 +889,12 @@
                 if (protocol || strict && header.protocol) this.protocolIdleCallback?.(protocol?.error ? null : protocol, stamp);
                 if (follow || strict && header.rawFollow) this.rawFollowIdleCallback?.(follow, stamp);
             } else if (header.event === 'pcm') {
+                if (header.encoding === 'probe-f64') {
+                    const batch = decoded?.probe ?? decodeProbeChannels(payload, header);
+                    this.audioCallback?.(batch.channels, header.timestamp, header.rate, { ...header,
+                        timestamps: batch.timestamps, deviceTicks: batch.deviceTicks });
+                    return;
+                }
                 const channels = decoded ? decoded.channels : decodePcmChannels(payload, header.channels);
                 if (channels) this.audioCallback?.(channels, header.timestamp, header.rate, header);
             }
@@ -931,6 +977,10 @@
         }
 
         forgetCapture() {
+            this.stream = null;
+            this.lastCursor = 0;
+            this.info = null;
+            this.connected = false;
             return this.client.captureRetention && this.client.state === 'bound'
                 ? this.client.request({ cmd: 'forget-capture', source: this.id }) : Promise.resolve();
         }
@@ -1011,7 +1061,7 @@
     }
 
     const exports = { PythonBackendClient, PythonSource, PythonWaveletBackend, decodeV3Packet, encodeV3Packet,
-        decodeAnalysisJob, encodeAnalysisJob, pythonWorkspaceAddress, capturePackets, decodePcmChannels,
+        decodeAnalysisJob, encodeAnalysisJob, pythonWorkspaceAddress, capturePackets, decodePcmChannels, decodeProbeChannels,
         compatibleProjection, projectionBody };
     Object.assign(root.SerialPlotter ??= {}, exports);
     if (typeof module !== 'undefined') module.exports = exports;

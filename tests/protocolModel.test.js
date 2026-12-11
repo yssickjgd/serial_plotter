@@ -14,6 +14,23 @@ test('qualified references also follow a renamed intermediate segment', () => {
     assert.equal(Protocol.decode([2, 7, 8], result).valid, true);
 });
 
+test('Unicode renames rewrite qualified references without replacing longer names', () => {
+    const source = { id: 'unicode-edit', symbolVersion: 3, schemaVersion: 3, messages: [{ id: 'frame', byteLength: 4, fields: [
+        { id: 'count', name: '长度', type: 'uint8' },
+        { name: '数据长度', type: 'uint8' },
+        { id: 'flags', name: '标志', type: 'uint8', bits: [{ id: 'ready', name: '就绪', type: 'bool', offset: 0, length: 1 }] },
+        { id: 'data', name: '内容', type: 'bytes', byteLength: 0, lengthFrom: 'MIN(CURRENT.长度, 数据长度)' }
+    ] }], rules: [{ id: 'check', type: 'assert', expression: '标志.就绪 == TRUE', strength: 'strong' }] };
+    const renamed = M.renameField(source, 'count', { name: '长度值' }).protocol;
+    const final = M.renameField(renamed, 'ready', { name: '可用' }).protocol;
+    assert.equal(M.findField(final, 'data').lengthFrom, 'MIN(CURRENT.长度值, 数据长度)');
+    assert.equal(final.rules[0].expression, '标志.可用 == TRUE');
+    const { Protocol } = require('../protocolEngine');
+    const record = Protocol.decode([1, 1, 1, 12], final);
+    assert.equal(record.valid, true);
+    assert.equal(record.values['标志.可用'], true);
+});
+
 test('nested shadowing retains local identifiers while renaming explicit outer parent references', () => {
     const source = { id: 'scope', framing: { fixedLength: 4 }, messages: [{ id: 'm', fields: [
         { id: 'outer', name: 'n', type: 'uint8' },

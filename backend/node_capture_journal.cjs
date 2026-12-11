@@ -59,7 +59,7 @@ class CaptureJournal {
         }
         while (this.bytes + packet.length > this.maxBytes || this.events.size >= this.maxEvents)
             this.evict(this.events.values().next().value);
-        const event = { stream, cursor, order, packet, frames };
+        const event = { stream, cursor, order, packet, frames, archivedAt: Date.now() };
         this.events.set(order, event);
         state.events.set(cursor, event);
         this.bytes += packet.length;
@@ -108,11 +108,12 @@ class CaptureJournal {
         this.streams.delete(stream);
     }
 
-    replay(requested, retained, canGoLive, { fairSources = false, nextStream, respectClear = true } = {}) {
+    replay(requested, retained, canGoLive, { fairSources = false, nextStream, respectClear = true, feed = false } = {}) {
         if (!requested || typeof requested !== 'object' || Array.isArray(requested) ||
             Object.keys(requested).length > 32 ||
             Object.values(requested).some(cursor => !Number.isSafeInteger(cursor) || cursor < 0))
             throw new RangeError('恢复位置无效');
+        const observedAt = feed ? Date.now() : 0;
         const floors = {}, heads = {}, cursors = {}, cleared = {}, gaps = [], candidates = [];
         let missing = 0;
         for (const { stream } of retained) {
@@ -160,6 +161,11 @@ class CaptureJournal {
         }
         const live = canGoLive && !candidates.length;
         const header = { lengths, floors, heads, gaps, cursors, live };
+        if (feed) header.deliveredThrough = Object.fromEntries(retained.map(({ stream }) => {
+            const unread = this.streams.get(stream)?.events.get(cursors[stream] + 1);
+            // An unread event can share its millisecond with the previous event.
+            return [stream, unread ? Math.min(observedAt, unread.archivedAt - 1) : observedAt];
+        }));
         if (Object.keys(cleared).length) header.cleared = cleared;
         if (live) header.states = Object.fromEntries(retained.map(({ stream, state }) => [stream, state]));
         const payload = Buffer.alloc(paddedBytes);
@@ -181,6 +187,11 @@ class SampleIndex {
     constructor(journal) {
         this.journal = journal;
         this.tracks = new Map();
+    }
+
+    width(stream, epoch) {
+        const track = this.tracks.get(stream);
+        return track?.epoch === epoch ? track.spans.at(-1)?.width : undefined;
     }
 
     append(header, { first, frames, channels, discontinuity = false, offset = 0, width = 4 }) {

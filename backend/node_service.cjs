@@ -3,7 +3,7 @@
 const { createServer } = require('node:http');
 const { createReadStream } = require('node:fs');
 const { realpath, stat } = require('node:fs/promises');
-const { randomBytes, timingSafeEqual } = require('node:crypto');
+const { randomBytes, randomInt, timingSafeEqual } = require('node:crypto');
 const { once } = require('node:events');
 const { relative, resolve, sep, extname } = require('node:path');
 const { WebSocketServer, WebSocket } = require('ws');
@@ -32,6 +32,15 @@ const parallelCommands = new Set(['wavelet', 'decode-array-batch', 'capture-next
 const error = (message, code = 'request') => Object.assign(new Error(message), { code });
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const token = bytes => randomBytes(bytes).toString('base64url');
+const accessCodeAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const generateAccessCode = () => Array.from({ length: 23 }, () => accessCodeAlphabet[randomInt(accessCodeAlphabet.length)]).join('');
+
+function probeCounters(source, offset = {}) {
+    return {
+        receivedBytes: (source.handle?.captureDiagnostics?.()?.receivedBytes ?? 0) + (offset.receivedBytes ?? 0),
+        frames: (source.captureCounts?.probeFrames ?? 0) + (offset.frames ?? 0)
+    };
+}
 
 function prepareWorkspaceCapture(task, capture) {
     if (task.kind !== 'workspace-sync' || task.operation !== 'collect' || !Array.isArray(task.sources)) return task;
@@ -171,6 +180,8 @@ class NodeBackend {
         Object.assign(this, { accessCode, engine, openTransport, listDevices, analysisFactory, decodeArrayBatch, log });
         this.instance = randomBytes(12).toString('hex');
         this.sources = new Map();
+        this.probeCatalogs = new Map();
+        this.probeStatsRevision = 0;
         this.retired = new Map();
         this.closing = new Set();
         this.captureLive = true;
@@ -233,7 +244,7 @@ class NodeBackend {
                 workspaceCollectSocket: this.analysis.analysisKinds.includes('workspace-sync'),
                 stftReadSocket: this.analysis.analysisKinds.includes('spectrogram-read'),
                 captureReplay: { pending: !this.captureLive, retention: true, fairSources: true,
-                    feed: peer.captureFeed },
+                    feed: peer.captureFeed, deliveryCutoff: peer.captureFeed },
                 sources: retained.map(source => ({ id: source.key, state: source.state, info: source.detail,
                     ...Object.fromEntries(sourceFields.map(field => [field, source[field] ?? null])),
                     gap: Boolean(source.traceGap && !this.captureClient) })) };
@@ -256,7 +267,8 @@ class NodeBackend {
             const { label, sampleRate, channels } = source.detail ?? {};
             endpoint = [audioKind === 'output' ? '音频输出' : '音频输入', label,
                 sampleRate && `${sampleRate} Hz`, channels && `${channels} 声道`].filter(Boolean).join(' · ');
-        } else if (source.handle?.localAddress && (mode === 'tcp-server' || mode === 'udp')) {
+        } else if (mode === 'probe') endpoint = ['调试探针', source.settings.probeAdapter, source.settings.probeTarget].filter(Boolean).join(' · ');
+        else if (source.handle?.localAddress && (mode === 'tcp-server' || mode === 'udp')) {
             const [address, port] = source.handle.localAddress;
             endpoint = `${mode === 'udp' ? 'UDP' : 'TCP 服务端'} ${address.includes(':') ? `[${address}]` : address}:${port}`;
         } else endpoint = source.handle?.resource || mode || '通讯来源';
@@ -283,10 +295,24 @@ class NodeBackend {
         if (this.releasing) throw error('会话正在退出', 'workspace-releasing');
         if (this.sources.size >= 32) throw error('此实例已达到来源上限', 'source-limit');
         if (!record(settings)) throw error('来源配置无效');
+        if (settings.mode === 'probe') {
+            const { normalizeProbeSettings } = require('../widgetConfig.js');
+            const { probeMode, probeSnapshotAddress, probeLayoutId, probeBatchSize, ...direct } = settings;
+            settings = { ...direct, ...normalizeProbeSettings(direct) };
+        }
         const session = this.session, old = this.retired.get(key);
-        const identical = old && ['mode', 'audioDeviceId', 'audioKind'].every(field => settings[field] === old.settings[field]);
+        const identical = old && ['mode', 'audioDeviceId', 'audioKind'].every(field => settings[field] === old.settings[field]) &&
+            (settings.mode !== 'probe' || ['probeAdapter', 'probeSerial', 'probeTarget', 'probeFingerprint',
+                'probeEndian', 'probeVariables', 'probeRate'].every(field =>
+                JSON.stringify(settings[field]) === JSON.stringify(old.settings[field])));
         const source = { key, settings, stream: identical ? old.stream : token(16), sequence: identical ? old.sequence : 0,
-            visible: settings.visible !== false, state: 'opening', detail: null };
+            visible: settings.visible !== false, state: 'opening', detail: null,
+            previousProbePosition: identical && settings.mode === 'probe' ? old.probePosition ?? old.previousProbePosition : null };
+        if (settings.mode === 'probe') {
+            source.openAbort = new AbortController();
+            source.probeStatsRevision = ++this.probeStatsRevision;
+            if (identical) source.probeStatsOffset = probeCounters(old, old.probeStatsOffset);
+        }
         this.logSource(source, '正在连接');
         try { await this.capture.open(source); }
         catch (cause) { this.logSource(source, '连接失败', cause); throw cause; }
@@ -305,12 +331,16 @@ class NodeBackend {
             onAudio: (first, rate, values, channels, metadata) => {
                 if (incoming()) this.capture.receivePcm(source, first, rate, channels, values, metadata ?? audioMetadata);
             },
+            onSamples: batch => { if (incoming()) this.capture.receiveProbe(source, batch); },
             onStatus: (event, cause) => this.sourceState(source, event, cause)
         };
         source.opening = Promise.resolve().then(async () => {
-            source.handle = await this.openTransport(settings, callbacks);
+            source.handle = await this.openTransport(settings, callbacks, { signal: source.openAbort?.signal });
+            source.handle.setPaused?.(!source.visible);
             const info = source.handle.info;
-            if (info) source.detail = { ...info, label: info.name, trackRate: info.deviceSampleRate, channels: info.channelCount };
+            if (info) source.detail = { ...info, label: info.name ?? info.adapter, trackRate: info.deviceSampleRate,
+                channels: info.channelCount ?? source.handle.channelCount,
+                ...(settings.mode === 'probe' && { kind: 'probe', sampleRate: source.handle.rate ?? info.sampleRate }) };
             if (source.state === 'opening') this.sourceState(source, 'connected');
         });
         try {
@@ -337,6 +367,7 @@ class NodeBackend {
             return Promise.resolve();
         }
         this.sources.delete(key);
+        source.openAbort?.abort();
         const closing = (async () => {
             await source.opening?.catch(() => {});
             const wasDisconnected = source.state === 'disconnected';
@@ -367,6 +398,7 @@ class NodeBackend {
             this.retired.clear();
             await Promise.allSettled([this.analysis?.dispose(), this.capture.clear()]);
             this.analysis = null;
+            this.probeCatalogs.clear();
             this.session = null;
             if (hadSession) this.log?.(`${reason} · 会话已释放`);
         })().finally(() => { this.releasing = null; });
@@ -413,6 +445,43 @@ class NodeBackend {
         if (cmd === 'release') { await this.release(); return {}; }
         if (!this.session || this.releasing) throw error('会话正在退出', 'workspace-releasing');
         if (cmd === 'list') return { devices: await this.listDevices(header.kind) };
+        if (cmd === 'probe-list') {
+            const { normalizeProbeSettings } = require('../widgetConfig.js');
+            return require('./probe/openocd.cjs').listProbes(normalizeProbeSettings(header.settings));
+        }
+        if (cmd === 'probe-inspect') {
+            const { createElfCatalog, readElfPath } = require('./probe/elf.cjs');
+            if (header.path !== undefined && payload.length) throw error('请通过路径或浏览选择一种导入方式');
+            if (header.path === undefined && (!payload.length || payload.length > 16 * 1048576))
+                throw error('浏览导入的 ELF 文件须非空且不超过 16 MiB');
+            const session = this.session;
+            const bytes = header.path === undefined ? payload : await readElfPath(header.path);
+            if (this.releasing || session !== this.session) throw error('会话正在退出', 'workspace-releasing');
+            const catalog = createElfCatalog(bytes);
+            this.probeCatalogs.delete(catalog.info.fingerprint);
+            this.probeCatalogs.set(catalog.info.fingerprint, catalog);
+            if (this.probeCatalogs.size > 4) this.probeCatalogs.delete(this.probeCatalogs.keys().next().value);
+            return { payload: Buffer.from(JSON.stringify(catalog.info)) };
+        }
+        if (cmd === 'probe-variables' || cmd === 'probe-members') {
+            const { probeVariableLimit } = require('../widgetConfig.js');
+            const { fingerprint, path = [], offset = 0, query = '', after = null, exclude = [], limit = 0 } = header;
+            const catalog = this.probeCatalogs.get(fingerprint);
+            if (!catalog) throw error('ELF 目录已失效，请重新导入。', 'probe-catalog-expired');
+            if (!Array.isArray(path) || !path.every(index => Number.isSafeInteger(index) && index >= 0) ||
+                !Array.isArray(exclude) || exclude.length > probeVariableLimit ||
+                !exclude.every(id => typeof id === 'string' && id.length <= 512) ||
+                !Number.isSafeInteger(offset) || offset < 0 || typeof query !== 'string' || query.length > 4096 ||
+                after !== null && (!record(after) || !Number.isSafeInteger(after.rank) || after.rank < 0 || after.rank > 6 ||
+                    typeof after.name !== 'string' || !Number.isSafeInteger(after.order) || after.order < 0) ||
+                !Number.isSafeInteger(limit) || limit < 0 || limit > probeVariableLimit)
+                throw error('ELF 变量查询参数无效');
+            this.probeCatalogs.delete(fingerprint);
+            this.probeCatalogs.set(fingerprint, catalog);
+            const result = cmd === 'probe-members' ? catalog.members(path, exclude, limit) :
+                catalog.page({ path, offset, query: query.trim(), after, exclude });
+            return { payload: Buffer.from(JSON.stringify(result)) };
+        }
         if (cmd === 'capture-retention') {
             const { maxBytes, maxFrames } = header;
             if (!Number.isSafeInteger(maxBytes) || maxBytes < 1048576 || maxBytes > 8192 * 1048576 ||
@@ -420,6 +489,10 @@ class NodeBackend {
             this.capture.configure(maxBytes, maxFrames);
             return {};
         }
+        if (cmd === 'probe-stats') return { observedAt: performance.now(),
+            sources: Object.fromEntries(this.retainedSources().filter(source => source.settings.mode === 'probe')
+                .map(source => [source.key, { ...probeCounters(source, source.probeStatsOffset),
+                    revision: source.probeStatsRevision, active: source.state === 'connected' && source.visible }])) };
         if (cmd === 'capture-diagnostics') return { capture: this.capture.diagnostics(),
             sources: Object.fromEntries(this.retainedSources().map(source => [source.key, { stream: source.stream, sequence: source.sequence,
                 state: source.state, driver: source.handle?.captureDiagnostics?.() ?? null, capture: source.captureCounts }])),
@@ -427,7 +500,16 @@ class NodeBackend {
             replay: this.capture.replayDiagnostics?.(), waveletHistory: this.analysis.diagnostics?.() };
         if (cmd === 'capture-clear') {
             const cutoff = Date.now();
-            for (const source of this.sources.values()) source.captureAfter = cutoff;
+            for (const source of this.sources.values()) {
+                source.captureAfter = cutoff;
+                source.handle?.discardPending?.(cutoff);
+            }
+            for (const source of this.retainedSources()) {
+                if (source.settings.mode !== 'probe') continue;
+                const { receivedBytes, frames } = probeCounters(source);
+                source.probeStatsOffset = { receivedBytes: -receivedBytes, frames: -frames };
+                source.probeStatsRevision = ++this.probeStatsRevision;
+            }
             await this.capture.clear();
             await this.analysis.clear?.();
             return {};
@@ -480,7 +562,12 @@ class NodeBackend {
             if (this.sources.get(key) === source) this.capture.record(source, { event: 'tx', timestamp: Date.now() }, payload);
         } else if (cmd === 'visibility') {
             if (!source.visible && header.visible !== false) source.captureAfter = Date.now();
+            const changed = source.visible !== (header.visible !== false);
             source.visible = header.visible !== false;
+            if (changed) {
+                if (source.handle.setPaused) source.handle.setPaused(!source.visible);
+                else source.handle.discardPending?.();
+            }
             await this.capture.reset(source);
         } else if (cmd === 'array-format') await this.capture.setFormats(source, header);
         else throw error('未知命令');
@@ -488,7 +575,7 @@ class NodeBackend {
     }
 }
 
-function createBackendServer({ accessCode = token(16), engine = 'cpu', root = workspaceRoot, openTransport, listDevices,
+function createBackendServer({ accessCode = generateAccessCode(), engine = 'cpu', root = workspaceRoot, openTransport, listDevices,
     captureFactory, analysisFactory, decodeArrayBatch, benchmarkRoute, log } = {}) {
     if (!openTransport) openTransport = (...args) => require('./node_transport.cjs').openTransport(...args);
     if (!listDevices) listDevices = (...args) => require('./node_transport.cjs').listDevices(...args);

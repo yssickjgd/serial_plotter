@@ -163,6 +163,27 @@ test('RoboMaster outline and property navigation preserve every field identity a
     assert.equal(sync?.contentConstraint,'fixed');
 });
 
+test('RoboMaster outline starts with real fields and the inspector displays the visible hierarchy', () => {
+    const f = fixture(), schema = require('../robomasterProtocol').RoboMasterProtocol.createSchema();
+    f.view.open(schema);
+    assert.ok(!f.root.querySelector('[data-outline-id="' + schema.messages[0].id + '"]'));
+    const header = f.root.querySelector('[data-outline-node="' + named(f.view.draft, 'header').id + '"]');
+    assert.equal(header.getAttribute('aria-level'), '1');
+    const field = named(f.view.draft, 'game_type_progress'), originalId = field.id;
+    const treeButton = f.root.querySelector('[data-outline-id="' + originalId + '"]');
+    assert.equal(treeButton.textContent, 'game_type_progress');
+    assert.equal(treeButton.title, 'payload.比赛状态数据.game_type_progress');
+    treeButton.click();
+    f.view.selectProperty('advanced');
+    const path = f.control('field.displayPath');
+    assert.equal(path.value, 'rm2026.payload.比赛状态数据.game_type_progress');
+    assert.ok(path.readOnly);
+    assert.match(path.title, /rm2026\.0001\.game_type_progress/);
+    assert.equal(f.view.selectedField.id, originalId);
+    f.action('select-frame').click();
+    assert.ok(f.control('protocol.id'), 'frame settings remain available from the canvas');
+});
+
 test('existing field deletion is confirmed in the modal and preserves referenced IDs on cancel and undo', () => {
     const f=fixture();f.view.open();const field=named(f.view.draft,'value');f.view._selectField(field);
     const before=JSON.stringify(f.view.draft);f.action('delete-field').click();
@@ -923,6 +944,7 @@ function documentFixture() {
         }
         set textContent(value) { this._text = String(value ?? ''); this.children.forEach(child => { child.parentNode = null; }); this.children = []; }
         get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
+        get parentElement() { return this.parentNode; }
         append(...children) { for (const child of children) { child.remove(); child.parentNode = this; this.children.push(child); } }
         appendChild(child) { this.append(child); return child; }
         replaceChildren(...children) { this.textContent = ''; this.append(...children); }
@@ -1006,6 +1028,52 @@ function simulateFocusScrolling(f) {
     };
 }
 const settle = async () => { for (let index = 0; index < 10; index++) await Promise.resolve(); };
+
+test('rule field references browse the actual field hierarchy and save stable IDs', () => {
+    const f = fixture();
+    f.view.open({ id: 'rule-tree', schemaVersion: 3, messages: [{ id: 'frame', byteLength: 4, fields: [
+        { id: 'prefix', name: 'prefix', type: 'uint8', byteLength: 1 },
+        { id: 'section', name: 'section', type: 'struct', byteLength: 3, fields: [
+            { id: 'start-id', name: 'start_byte', type: 'uint8', byteLength: 1 },
+            { id: 'end-id', name: 'end_byte', type: 'uint8', byteLength: 1 },
+            { id: 'sum-id', name: 'sum_byte', type: 'uint8', byteLength: 1 }
+        ] }
+    ] }], rules: [{ id: 'nested-sum', type: 'checksum', targetFieldId: 'prefix', checksum: { type: 'sum',
+        start: { fieldId: 'prefix', edge: 'start' }, end: { fieldId: 'prefix', edge: 'end' }
+    } }] });
+    f.view._openRule('nested-sum');
+    const openPicker = wrapper => {
+        const trigger = wrapper.querySelector('.channel-binding-toggle'), popup = wrapper.querySelector('.binding-channel-options');
+        assert.ok(trigger);
+        trigger.getBoundingClientRect = popup.getBoundingClientRect = () => ({ left: 0, top: 0, bottom: 20, width: 140, height: 20 });
+        trigger.click();
+        return popup;
+    };
+    for (const [key, id] of [['rule.targetFieldId', 'sum-id'], ['rule.checksum.start.fieldId', 'start-id'], ['rule.checksum.end.fieldId', 'end-id']]) {
+        const popup = openPicker(f.control(key).parentNode);
+        const choice = () => popup.querySelectorAll('input').find(input => input.type === 'radio' && input.value === id);
+        assert.equal(choice(), undefined);
+        popup.querySelector('[data-choice-folder="section"]').click();
+        choice().dispatchEvent({ type: 'keydown', key: 'Enter' });
+        assert.equal(f.control(key).value, id);
+        assert.equal(f.document.activeElement, f.control(key).parentNode.querySelector('.channel-binding-toggle'));
+        assert.equal(popup.hidden, true);
+    }
+    const rule = f.view.draft.rules[0];
+    assert.equal(rule.targetFieldId, 'sum-id');
+    assert.deepEqual(rule.checksum.start, { fieldId: 'start-id', edge: 'start' });
+    assert.deepEqual(rule.checksum.end, { fieldId: 'end-id', edge: 'end' });
+    const oldInput = f.control('rule.targetFieldId'), oldTrigger = oldInput.parentNode.querySelector('.channel-binding-toggle');
+    const oldPopup = openPicker(oldInput.parentNode);
+    f.view.selectTab('json');
+    assert.equal(oldPopup.hidden, true);
+    f.view.selectTab('messages');
+    oldInput.value = 'prefix'; oldInput.dispatchEvent({ type: 'change' });
+    oldTrigger.click();
+    assert.equal(oldPopup.hidden, true);
+    assert.equal(rule.targetFieldId, 'sum-id');
+    f.view.dispose();
+});
 
 test('constraint page edits weak defaults, stages and backfill without changing the wire structure', () => {
     const f = fixture(); f.view.open(branchingSchema());
@@ -1478,9 +1546,16 @@ test('editor library actions, undo and redo retain isolated drafts and stable fi
     assert.equal(f.applied.length, 0);
 });
 
+test('Chinese protocol expression completion selects the full token at the caret', () => {
+    const { protocolCompletionRange } = require('../protocolAutocomplete');
+    const text = 'LEN(采样[0].温度值) + 1', caret = 'LEN(采样[0].温'.length;
+    const range = protocolCompletionRange({ value: text, selectionStart: caret, selectionEnd: caret });
+    assert.deepEqual(range, { start: 4, end: text.indexOf(')'), query: '采样[0].温', lengthArgument: true, hasParenthesis: false });
+});
+
 test('properties show readonly identity and inferred scalar width, cards support keyboard movement and copy', () => {
     const f = fixture(); f.view.open();
-    assert.equal(f.control('field.id').readOnly, true);
+    assert.equal(f.control('field.displayPath').readOnly, true);
     assert.match(f.control('field.width').textContent, /1/);
     const card = f.root.querySelector('[data-field-path="flags"]');
     card.dispatchEvent({ type: 'keydown', key: 'ArrowDown', altKey: true, bubbles: true });

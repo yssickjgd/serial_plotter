@@ -3,8 +3,10 @@
     'use strict';
     const dependencies = typeof module !== 'undefined' && module.exports
         ? { MonitorSearch: require('./monitorSearch'), FrameNavigation: require('./frameNavigation'),
-            ...require('./channelTransform'), ...require('./channelPages'), MonitorDisplay: require('./monitorDisplay'), PoseConfig: require('./poseConfig').PoseConfig } : root.SerialPlotter;
-    const { MonitorSearch, FrameNavigation, transformChannelValue, ChannelPages, MonitorDisplay, PoseConfig } = dependencies;
+            ...require('./channelTransform'), ...require('./channelPages'), ...require('./protocolRecords'),
+            MonitorDisplay: require('./monitorDisplay'), PoseConfig: require('./poseConfig').PoseConfig } : root.SerialPlotter;
+    const { MonitorSearch, FrameNavigation, transformChannelValue, ChannelPages, MonitorDisplay, PoseConfig,
+        parseProtocolFieldPaths, appendProtocolFieldPath, bindProtocolFieldPathPicker } = dependencies;
     const framesOf = widget => widget?.source?.frames ?? widget?.source;
     const timeScanBatch = 4096;
     const timeIndex = (frames, time) => {
@@ -54,7 +56,17 @@
             this.disposed = false;
             this.lastPaused = false;
             const el = id => this._el(id);
-            this._listen(el('monitor-search-origin'), 'change', () => this.syncSources({ referenceId: el('monitor-search-origin').value }));
+            const origin = el('monitor-search-origin');
+            this.originPicker = new ChannelPages.Choice(document, origin, {
+                filterId: 'monitor-search-origin-filter', filterLabel: '筛选参考控件', placeholder: '控件名称'
+            });
+            this._listen(origin, 'change', () => this.syncSources({ referenceId: origin.value }));
+            this.channelPicker = new ChannelPages.Menu(document, null, {
+                trigger: el('monitor-search-channel-toggle'), popup: el('monitor-search-channel-options'),
+                filterId: 'monitor-search-channel-filter', filterLabel: '筛选搜索通道'
+            });
+            this.channelPicker.render = () => this._renderChannelPage();
+            this.channelPicker.onFilter = () => this._filterChannels();
             for (const id of ['monitor-search-query', 'monitor-search-tolerance'])
                 this._listen(el(id), 'input', () => this.invalidate());
             this._listen(el('monitor-search-case-sensitive'), 'change', () => this.invalidate());
@@ -64,15 +76,6 @@
             for (const id of ['nav-jump-absolute', 'nav-jump-relative'])
                 this._listen(el(id), 'input', () => this._cancelTimeJump());
             this._listen(el('nav-jump-button'), 'click', () => { void this.jumpToTime(); });
-            this._listen(el('monitor-search-channel-toggle'), 'click', () => {
-                if (!this._enabled()) return;
-                el('monitor-search-channel-options').hidden = !el('monitor-search-channel-options').hidden;
-                el('monitor-search-channel-toggle').ariaExpanded = String(!el('monitor-search-channel-options').hidden);
-            });
-            this._listen(document, 'click', event => {
-                if (!el('monitor-search-channel')?.contains(event.target)) this._closeChannels();
-            });
-            this._listen(document, 'keydown', event => { if (event.key === 'Escape') this._closeChannels(); });
             this._buildProtocolControls();
             this.syncSources();
             this._syncTimeMode();
@@ -104,9 +107,24 @@
                 const option = this.document.createElement('option'); option.value = value; option.textContent = title; kind.append(option);
             }
             kind.value = 'number';
-            const path = this.document.createElement('input'); path.type = 'text'; path.id = 'monitor-search-protocol-path';
+            const path = this.document.createElement('input'); path.type = 'search'; path.id = 'monitor-search-protocol-path';
             path.placeholder = '字段路径（留空搜索全部，可用逗号分隔）'; path.setAttribute?.('aria-label', '搜索字段路径');
-            host.append(kind, path); this._el('nav-search-tools')?.append(host); this.protocolControls = { host, kind, path };
+            const pickerHost = this.document.createElement('div'), choice = this.document.createElement('input');
+            choice.type = 'hidden'; choice.id = 'monitor-search-protocol-picker'; pickerHost.append(choice);
+            const picker = new ChannelPages.PathChoice(this.document, choice, { filterId: 'monitor-search-protocol-picker-filter',
+                filterLabel: '筛选搜索字段路径', placeholder: '字段路径', empty: '最近记录暂无匹配字段',
+                pathFor: ([value]) => ChannelPages.fieldPathParts(value) });
+            picker.trigger.setAttribute('aria-label', '添加搜索字段路径');
+            picker.popup.setAttribute('aria-label', '选择搜索字段路径');
+            const currentSource = () => this._enabled() && this._kind() === 'protocol' ? this._source().source : null;
+            const binding = bindProtocolFieldPathPicker(picker, currentSource, value => {
+                const next = appendProtocolFieldPath(path.value, value, ', ');
+                if (next === path.value) return;
+                path.value = next; this.invalidate();
+            });
+            host.append(kind, path, pickerHost); this._el('nav-search-tools')?.append(host);
+            this.protocolControls = { host, kind, path, picker, binding };
+            this.cleanups.push(binding.dispose);
             this._listen(kind, 'change', () => { this.invalidate(); this._syncSearchFields(); this.syncPaused(); });
             this._listen(path, 'input', () => this.invalidate());
         }
@@ -121,16 +139,9 @@
             const desired = Object.hasOwn(selection, 'referenceId') ? selection.referenceId
                 : previous !== this.sourceId ? this.sourceId : this.referenceId;
             this.referenceId = !this.sourceId ? null : eligible(desired) ? desired : eligible(this.sourceId) ? this.sourceId : null;
-            const select = this._el('monitor-search-origin');
-            if (select) {
-                const options = [];
-                for (const widget of widgets.values()) {
-                    if (widget.view?.frames?.responseMode) continue;
-                    const option = this.document.createElement('option');
-                    option.value = widget.id; option.textContent = widget.title; options.push(option);
-                }
-                select.replaceChildren(...options); select.value = this.referenceId ?? '';
-            }
+            const references = [...widgets.values()].filter(widget => !widget.view?.frames?.responseMode);
+            this.originPicker.update(references.map(widget => [widget.id, widget.title]), this.referenceId ?? '',
+                { placeholder: '请选择参考控件' });
             if (previous !== this.sourceId) {
                 this.selectedChannels = null; this.invalidate(); this._status('nav-jump-status', '');
             } else if (oldReference && !eligible(oldReference)) this.invalidate();
@@ -157,18 +168,24 @@
 
         syncPaused() {
             const enabled = this._enabled(), source = !!this._source();
-            if (this._el('monitor-search-origin')) this._el('monitor-search-origin').disabled = !enabled;
+            this.originPicker.setDisabled(!enabled);
+            this.channelPicker.setDisabled(!enabled);
             for (const id of ['nav-jump-mode', 'nav-jump-absolute', 'nav-jump-relative', 'nav-jump-button',
-                'monitor-search-query', 'monitor-search-tolerance', 'monitor-search-channel-toggle',
+                'monitor-search-query', 'monitor-search-tolerance',
                 'monitor-search-case-sensitive', 'monitor-search-nearest', 'monitor-search-prev', 'monitor-search-next']) {
                 if (this._el(id)) this._el(id).disabled = !enabled || !source;
             }
             for (const id of ['nav-time-tools', 'nav-search-tools']) this._el(id)?.classList[enabled ? 'remove' : 'add']('tools-disabled');
             for (const { input } of this.channelInputs) input.disabled = !enabled || !source;
-            if (this.protocolControls) for (const input of [this.protocolControls.kind, this.protocolControls.path]) input.disabled = !enabled || !source;
-            this.channelPicker?.update(this.filteredChannels.length, this.channelPage, !enabled);
+            if (this.protocolControls) {
+                const { kind, path, picker, binding, host } = this.protocolControls;
+                kind.disabled = path.disabled = !enabled || !source;
+                if (kind.disabled || host.hidden) binding.close();
+                picker.setDisabled(kind.disabled || host.hidden);
+            }
+            this.channelPicker.updateToolbar(this.filteredChannels.length, this.channelPicker.page, !enabled);
             if (!enabled) {
-                this._closeChannels(); this._cancelTimeJump();
+                this._cancelTimeJump();
                 if (this.pending) this.invalidate();
             }
             if (enabled && !this.lastPaused) this._defaultAbsoluteTime();
@@ -193,32 +210,21 @@
         }
         _syncSearchFields() {
             const kind = this._kind(), structured = kind === 'protocol', type = structured ? this.protocolControls.kind.value : kind;
-            if (this.protocolControls) this.protocolControls.host.hidden = !structured;
+            if (this.protocolControls) {
+                const source = structured ? this._source()?.source : null;
+                if (this.protocolControls.source !== source) this.protocolControls.binding.close();
+                this.protocolControls.source = source;
+                this.protocolControls.host.hidden = !structured;
+            }
             if (this._el('monitor-search-tolerance')) this._el('monitor-search-tolerance').hidden = type !== 'number';
             if (this._el('monitor-search-channel')) this._el('monitor-search-channel').hidden = kind !== 'number';
             if (this._el('monitor-search-case-wrap')) this._el('monitor-search-case-wrap').hidden = type !== 'text';
             if (this._el('monitor-search-query')) this._el('monitor-search-query').placeholder = type === 'number' ? '目标数值'
                 : type === 'integer64' ? '精确十进制整数' : type === 'text' ? '文本搜索' : '十六进制字节';
-            this._closeChannels(); this._populateChannels();
-        }
-
-        _closeChannels() {
-            if (this._el('monitor-search-channel-options')) this._el('monitor-search-channel-options').hidden = true;
-            if (this._el('monitor-search-channel-toggle')) this._el('monitor-search-channel-toggle').ariaExpanded = 'false';
+            this.channelPicker.close(); this._populateChannels();
         }
 
         _populateChannels() {
-            const container = this._el('monitor-search-channel-options');
-            if (!container) return;
-            if (!this.channelPicker) {
-                const picker = ChannelPages.toolbar(this.document, 'monitor-search-channel-filter', '筛选搜索通道');
-                const rows = this.document.createElement('div'); rows.className = 'search-channel-results';
-                this.channelPicker = { ...picker, rows }; this.channelPage = 0;
-                this._listen(picker.filter, 'input', () => { this.channelPage = 0; this._filterChannels(); });
-                this._listen(picker.previous, 'click', () => { this.channelPage--; this._renderChannelPage(); });
-                this._listen(picker.next, 'click', () => { this.channelPage++; this._renderChannelPage(); });
-            }
-            container.replaceChildren(this.channelPicker.toolbar, this.channelPicker.rows);
             const frames = framesOf(this._source()), count = frames?.channelCount ?? 0, allowed = this._boundChannels();
             this.eligibleChannels = [];
             for (let channel = 0; channel < count; channel++) {
@@ -233,18 +239,19 @@
             this._filterChannels();
         }
 
+        _channelName(channel, names) {
+            return names[channel] ?? this._source()?.view?.channels?.[channel]?.name;
+        }
+
         _channelLabel(channel, names = this.getChannelNames()) {
             if (channel < 0) return this._boundChannels() !== null ? '全部绑定通道' : '全部通道';
-            const number = `CH${String(channel + 1).padStart(5, '0')}`;
-            const name = names[channel] ?? this._source()?.view?.channels?.[channel]?.name;
-            const defaultName = /^CH0*\d+$/i.test(name ?? '') && Number(name.slice(2)) === channel + 1;
-            return name && !defaultName ? `${number} · ${name}` : number;
+            return ChannelPages.channelName(channel, this._channelName(channel, names));
         }
 
         _filterChannels() {
-            const names = this.getChannelNames(), query = this.channelPicker.filter.value.trim().toLocaleLowerCase(), exact = /^ch0*(\d+)$/i.exec(query);
-            this.filteredChannels = query ? this.eligibleChannels.filter(channel => exact
-                ? channel + 1 === Number(exact[1]) : this._channelLabel(channel, names).toLocaleLowerCase().includes(query)) : this.eligibleChannels;
+            const names = this.getChannelNames();
+            this.filteredChannels = ChannelPages.searchChannels(this.eligibleChannels, this.channelPicker.filter.value,
+                channel => channel, channel => this._channelName(channel, names));
             this._renderChannelPage();
         }
 
@@ -254,8 +261,8 @@
             const picker = this.channelPicker, container = picker.rows;
             container.replaceChildren();
             const names = this.getChannelNames(), total = this.filteredChannels.length;
-            this.channelPage = ChannelPages.clamp(this.channelPage, Math.ceil(total / ChannelPages.size));
-            const start = this.channelPage * ChannelPages.size;
+            picker.page = ChannelPages.clamp(picker.page, Math.ceil(total / ChannelPages.size));
+            const start = picker.page * ChannelPages.size;
             const visible = this.filteredChannels.slice(start, start + ChannelPages.size);
             for (const channel of [-1, ...visible]) {
                 const label = this.document.createElement('label'), input = this.document.createElement('input');
@@ -263,7 +270,7 @@
                 text.textContent = this._channelLabel(channel, names);
                 text.className = 'search-channel-name'; input.type = 'checkbox'; input.value = String(channel);
                 label.append(input, text); label.title = text.textContent; container.appendChild(label);
-                this.channelInputs.push({ channel, input, text });
+                this.channelInputs.push({ channel, input });
                 this._listen(input, 'change', () => {
                     if (channel < 0) this.selectedChannels = null;
                     else {
@@ -274,18 +281,19 @@
                     this._channelLabels(); this.invalidate();
                 }, this.channelCleanups);
             }
-            picker.update(total, this.channelPage, !this._enabled());
+            picker.updateToolbar(total, picker.page, !this._enabled());
             container.scrollTop = 0;
             this._channelLabels();
+            if (!picker.popup.hidden) picker.position();
         }
 
         _channelLabels() {
-            for (const { channel, input, text } of this.channelInputs) {
+            for (const { channel, input } of this.channelInputs) {
                 input.checked = channel < 0 ? this.selectedChannels === null : !!this.selectedChannels?.has(channel);
             }
             const selected = this.selectedChannels ? [...this.selectedChannels] : [], names = selected.slice(0, 2).map(channel => this._channelLabel(channel));
-            const toggle = this._el('monitor-search-channel-toggle');
-            if (toggle) { toggle.textContent = !selected.length ? this._channelLabel(-1) : selected.length > 2 ? `已选 ${selected.length} 通道` : names.join('、'); toggle.title = names.join('、'); }
+            this.channelPicker.setCaption(!selected.length ? this._channelLabel(-1) :
+                selected.length > 2 ? `已选 ${selected.length} 通道` : names.join('、'));
         }
 
         invalidate() {
@@ -517,7 +525,7 @@
                 const kind = this._kind(), encoding = widget.settings.textEncoding ?? 'utf-8';
                 const caseSensitive = this._el('monitor-search-case-sensitive').checked;
                 const structured = kind === 'protocol', fieldKind = this.protocolControls.kind.value;
-                const paths = this.protocolControls.path.value.split(/[\n,]/).map(path => path.trim()).filter(Boolean);
+                const paths = parseProtocolFieldPaths(this.protocolControls.path.value);
                 const options = structured ? { ...MonitorSearch.parseProtocolFieldSearch(fieldKind, query, tolerance, paths.length ? paths : null, caseSensitive), query,
                     decodeRecord: index => {
                         const decoder = widget.source.decodeRecord ?? widget.view.protocolDecoder;
@@ -627,6 +635,7 @@
         dispose() {
             if (this.disposed) return;
             this.invalidate(); this.disposed = true;
+            this.originPicker.dispose(); this.channelPicker.dispose();
             for (const cleanup of [...this.cleanups, ...this.channelCleanups]) cleanup();
         }
     }

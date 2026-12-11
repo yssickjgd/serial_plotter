@@ -59,6 +59,17 @@ test('registry completion searches Chinese names and any channel width with a bo
     assert.equal(resolveChannelExpression('信号1+CH01', registry), 'CH00001+CH00001');
 });
 
+test('a batch can swap aliases without changing the formula references or partly committing a collision', () => {
+    const registry = new ChannelRegistry({ rawCount: 2, names: ['油温', '水温', '温差'], definitions: [
+        { number: 3, type: 'formula', expression: '油温-水温' }
+    ] });
+    assert.throws(() => registry.renameMany([[1, '环境'], [2, '温差']]), /重复/);
+    assert.deepEqual(registry.getNames(), ['油温', '水温', '温差']);
+    registry.renameMany([[1, '水温'], [2, '油温']]);
+    assert.deepEqual(registry.getNames(), ['水温', '油温', '温差']);
+    assert.equal(registry.getDefinitions()[0].expression, 'CH00001-CH00002');
+});
+
 
 test('system names are exact case while lowercase user aliases and insensitive search stay available', () => {
     const registry = new ChannelRegistry({ rawCount: 3, names: ['diff', 'x', 'ch12'] });

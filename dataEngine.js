@@ -25,31 +25,91 @@
         };
         return JSON.stringify(normalize(schema));
     }
-    function mappingField(compiled, mapping) {
-        const message = compiled.messageById.get(mapping.messageId); if (!message) return null;
-        const candidates = [], escape = text => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const visit = (fields, start, indexDepth = 0) => {
-            for (const field of fields) {
-                const repeated = field.count !== undefined || field.until==='end' || ['repeat', 'tlv'].includes(field.type);
-                const path = field.inline ? start.replace(/\\\.$/, '') : start + escape(field.name) + (repeated ? '\\[\\d+\\]' : '');
-                const depth = indexDepth + Number(repeated);
-                const childPath = field.inline ? start : path + '\\.';
-                if (['struct', 'repeat', 'tlv'].includes(field.type)) visit(field.fields ?? field.headerFields ?? [], childPath, depth);
-                if (field.branches) for (const branch of field.branches) visit(branch.fields ?? [], childPath, depth);
-                if (field.type === 'struct' || field.type === 'repeat' || field.type === 'tlv' || field.type === 'choice') { /* Containers do not map to scalar channels. */ }
-                else candidates.push({ field, path: new RegExp(`^${path}$`), depth });
-                for (const bit of field.bits ?? []) candidates.push({ field: bit, path: new RegExp(`^${path}\\.${escape(bit.name)}$`), depth });
+    const escapePath = part => part.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+    const mappingPathPattern = example => new RegExp('^' + escapePath(example).replaceAll('\\[0\\]', '\\[\\d+\\]') + '$');
+    const displayPathPattern = example => new RegExp('^' + example.split(/(?<!\\)(\[0\])/)
+        .map((part, index) => index % 2 ? '\\[\\d+\\]' : escapePath(part)).join('') + '$');
+    function visitMappingFields(fields, emit, prefix, messageId, indexDepth = 0, display) {
+        for (const field of fields) {
+            const repeated = field.count !== undefined || field.until === 'end' || ['repeat', 'tlv'].includes(field.type);
+            const part = field.name + (repeated ? '[0]' : '');
+            const example = field.inline ? prefix.slice(0, -1) : prefix + part;
+            const depth = indexDepth + Number(repeated);
+            const childPath = field.inline ? prefix : example + '.';
+            const displayParts = display && [...display.parts, display.model.displayFieldPart(field)];
+            const displayChild = display && { ...display, parts: displayParts };
+            const add = (leaf, bit) => {
+                const parts = display && (bit ? [...displayParts, bit] : displayParts);
+                emit({ field: leaf, example: bit ? example + '.' + bit : example,
+                    displayPath: parts?.join('.'), displayParts: parts, depth, messageId });
+            };
+            if (['struct', 'repeat', 'tlv'].includes(field.type))
+                visitMappingFields(field.fields ?? field.headerFields ?? [], emit, childPath, messageId, depth, displayChild);
+            for (const branch of field.branches ?? []) {
+                const displayBranch = display && { ...display, parts: [...displayParts, display.model.displayBranchPart(branch)] };
+                visitMappingFields(branch.fields, emit, childPath, branch.legacyMessage ? branch.id : messageId, depth, displayBranch);
             }
-        };
-        const chain = []; for (let current = message.frameAlias ? compiled.rootMessages[0] : message; current; current = current.parent) chain.unshift(current);
+            if (!['struct', 'repeat', 'tlv', 'choice'].includes(field.type)) add(field);
+            for (const bit of field.bits ?? []) add(bit.type === undefined ? { ...bit, type: 'uint' } : bit, bit.name);
+        }
+    }
+    function protocolMappingFields(compiled, messageId) {
+        const message = compiled.messageById.get(messageId);
+        if (!message) return [];
+        const candidates = [], add = candidate => candidates.push({ ...candidate, path: mappingPathPattern(candidate.example) });
+        const chain = [];
+        for (let current = message.frameAlias ? compiled.rootMessages[0] : message; current; current = current.parent) chain.unshift(current);
         let prefix = '';
         for (const current of chain) {
-            visit(current.fields, prefix);
-            if (current.dispatch) prefix += `${escape(current.dispatch.name || 'content')}\\.`;
+            visitMappingFields(current.fields, add, prefix, current.id);
+            if (current.dispatch) prefix += (current.dispatch.name || 'content') + '.';
         }
-        visit(compiled.headerFields ?? [], 'header\\.');
+        visitMappingFields(compiled.headerFields, add, 'header.', message.id);
+        return candidates;
+    }
+    function protocolMappingCatalog(compiled) {
+        const { ProtocolModel: model } = typeof module !== 'undefined' ? require('./protocolModel') : root.SerialPlotter;
+        const candidates = [], counts = new Map(), add = candidate => {
+            if (!isProtocolMappingField(candidate.field)) return;
+            const { displayPath, example } = candidate;
+            counts.set(displayPath, (counts.get(displayPath) ?? 0) + 1);
+            candidates.push({ ...candidate, path: mappingPathPattern(example), displayPattern: displayPathPattern(displayPath) });
+        };
+        const visit = (message, prefix = '', ownerPath = ['payload']) => {
+            const parts = compiled.unified ? [] : [...ownerPath, model.displayBranchPart({ label: message.name, id: message.id })];
+            visitMappingFields(message.fields, add, prefix, message.id, 0, { model, parts });
+            if (!message.parent) visitMappingFields(compiled.headerFields, add, 'header.', message.id, 0, { model, parts: ['header'] });
+            if (message.dispatch) {
+                const content = message.dispatch.name || 'content';
+                for (const child of message.dispatch.messages)
+                    visit(child, prefix + content + '.', [...parts, content, 'subcommands']);
+            }
+        };
+        for (const message of compiled.rootMessages) visit(message);
+        return candidates.map(candidate => ({
+            ...candidate, qualifier: counts.get(candidate.displayPath) > 1 ? candidate.field.id + ' · ' + candidate.messageId : ''
+        }));
+    }
+    function isProtocolMappingField(field) {
+        return Boolean(field && /^(?:u?int(?:8|16|32|64)?|float(?:32|64)|bool|enum|bitfield|checksum)$/.test(field.type));
+    }
+    function mappingField(compiled, mapping) {
         const mappedDepth = (mapping.path?.match(/\[\d+\]/g) ?? []).length;
-        return candidates.find(({ field, path, depth }) => mapping.fieldId ? field.id === mapping.fieldId && depth === mappedDepth : path.test(mapping.path))?.field ?? null;
+        return protocolMappingFields(compiled, mapping.messageId)
+            .find(({ field, path, depth }) => mapping.fieldId ? field.id === mapping.fieldId && depth === mappedDepth : path.test(mapping.path))?.field ?? null;
+    }
+    function changedMappingChannels(previous, next) {
+        const key = mapping => JSON.stringify([mapping.messageId, mapping.channel]);
+        const active = config => config.mappings.filter(mapping => mapping.protocolId === config.protocolId);
+        const before = new Map(active(previous).map(mapping => [key(mapping), mapping]));
+        const changed = new Set();
+        for (const mapping of active(next)) {
+            const id = key(mapping), old = before.get(id);
+            if (!old || old.fieldId !== mapping.fieldId || old.path !== mapping.path) changed.add(mapping.channel);
+            before.delete(id);
+        }
+        for (const mapping of before.values()) changed.add(mapping.channel);
+        return [...changed];
     }
     function normalizeDataEngine(input, globals = {}) {
         const defaults = { dataType: 'float32', endianness: 'little', channelsCount: '1', enableHeader: false,
@@ -130,7 +190,7 @@
             if (mapped.has(key)) throw new Error('通道字段映射无效或重复');
             mapped.add(key);
             const field = compiledProtocols.filter(compiled => compiled.id === mapping.protocolId).map(compiled => mappingField(compiled, mapping)).find(Boolean);
-            if (!field || !/^(?:u?int(?:8|16|32|64)?|float(?:32|64)|bool|enum|bitfield|checksum)$/.test(field.type))
+            if (!isProtocolMappingField(field))
                 throw new Error('字段映射必须引用已声明的数值或位字段');
             if (Number.isInteger(Number(globals.channelsCount)) && mapping.channel >= Number(globals.channelsCount))
                 throw new Error('字段映射超出全局原始通道目录');
@@ -159,6 +219,8 @@
         const messages = [];
         for (let message = compiled.messageById.get(record.messageId); message; message = message.parent) messages.unshift(message.id);
         if (!messages.length) messages.push(record.messageId);
+        const frameId = compiled.rootMessages[0]?.id;
+        if (compiled.unified && compiled.frameAliases.has(record.messageId) && mappingsByMessage.has(frameId)) messages.unshift(frameId);
         const indexed = path => (path.match(/\[\d+\]/g) ?? []).join('');
         for (const mapping of messages.flatMap(id => mappingsByMessage.get(id) ?? [])) {
             const item = mapping.fieldId ? fieldIds.get(mapping.fieldId)?.find(field => indexed(field.path) === indexed(mapping.path)) : fields.get(mapping.path);
@@ -197,9 +259,11 @@
             this._configure();
         }
         get mode() { return this.audioInput ? 'PCM_Audio' : this.config.mode; }
-        setAudioInput(enabled, channels = 1) {
-            if (Boolean(this.audioInput) !== enabled) {
+        setAudioInput(enabled, channels = 1, kind = 'microphone') {
+            const inputKind = enabled ? kind : null;
+            if ((this.numericInputKind ?? null) !== inputKind) {
                 this.audioInput = enabled;
+                this.numericInputKind = inputKind;
                 this.generation++;
                 this._configure({ rebuild: false });
             }
@@ -281,9 +345,9 @@
             this.arraySource.rebuilding = false; this.arraySource.progress = null; this.arraySource.replayStorage = null;
             this.arraySource.startByte = this.service.history.endByte; this.arraySource.ready = Promise.resolve(this.arraySource);
             if (this.audioInput) {
-                const source = this.pcmSource = this._source('microphone', this._numericFrames());
+                const source = this.pcmSource = this._source(this.numericInputKind, this._numericFrames());
                 source.sampleRate = { rate: 0 };
-                source.format.dataType = 'float32';
+                source.format.dataType = this.numericInputKind === 'probe' ? 'float64' : 'float32';
                 this.service.numericSource = source;
                 return;
             }
@@ -875,8 +939,8 @@
                 this.onChange(this.config); return this.config;
             }
             if (!force && unchangedProtocol) {
-                const activeMappings = config => config.mappings.filter(mapping => mapping.protocolId === config.protocolId);
-                const rulesChanged = JSON.stringify(activeMappings(previous)) !== JSON.stringify(activeMappings(next)) ||
+                const resetChannels = changedMappingChannels(previous, next);
+                const rulesChanged = resetChannels.length > 0 ||
                     JSON.stringify(previous.synchronization) !== JSON.stringify(next.synchronization);
                 this.config = next;
                 this.compiled = api().Protocol.compile(next.protocols.find(schema => schema.id === next.protocolId));
@@ -890,9 +954,9 @@
                         await this.rebuild({ preserveRecords: true });
                     } else {
                         const timestamp = this.anchor ? this.anchor.timestamp + this.service.now() - this.anchor.arrival : NaN;
-                        if (this.syncBackend.enqueue({ type: 'synchronization', settings: next.synchronization, timestamp }))
+                        if (this.syncBackend.enqueue({ type: 'synchronization', settings: next.synchronization, timestamp, resetChannels }))
                             await this.flushProtocolTable();
-                        else this.syncSource.frames.updateSynchronization(next.synchronization, { timestamp });
+                        else this.syncSource.frames.updateSynchronization(next.synchronization, { timestamp, resetChannels });
                     }
                 }
                 await rawReady;
@@ -1168,7 +1232,7 @@
             for (const source of this.managed) source.parser.reset();
         }
     }
-    const result = { DataEngine, normalizeDataEngine, preflightDataEngine, resolveProtocolMappingField: mappingField,
+    const result = { DataEngine, normalizeDataEngine, preflightDataEngine, resolveProtocolMappingField: mappingField, protocolMappingFields, protocolMappingCatalog, isProtocolMappingField,
         protocolFieldProjection, ENGINE_ARRAY_FIELDS: ARRAY_FIELDS };
     root.SerialPlotter ??= {}; Object.assign(root.SerialPlotter, result);
     if (typeof module !== 'undefined') module.exports = result;

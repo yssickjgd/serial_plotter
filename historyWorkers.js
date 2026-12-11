@@ -67,7 +67,7 @@ function createHistoryTaskProcessor(task, dependencies) {
                     const row = position++;
                     if (csv) {
                         lines.push(dependencies.formatCsvExportRow(task.start + row, task.times?.[row], task.channelSettings,
-                            channel => task.values[row * width + channel]));
+                            channel => task.values[row * width + channel], task.probeFields?.[row]));
                         remaining -= width * 8;
                     } else {
                         const { bytes, prefix } = task.records[row];

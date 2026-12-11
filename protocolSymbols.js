@@ -7,7 +7,12 @@
             index: 'INDEX', seq: 'SEQ', sequence: 'SEQ', SEQUENCE: 'SEQ', true: 'TRUE', false: 'FALSE' };
         const functions = { min: 'MIN', max: 'MAX', abs: 'ABS' };
         const expressionKeys = ['offset','count','length','condition','selector','lengthFrom'];
-        const pathToken = /[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*/g;
+        const identifierCharacters = '\\p{L}\\p{N}\\p{M}_$';
+        const identifier = '[\\p{L}_$][' + identifierCharacters + ']*';
+        const path = identifier + '(?:\\.' + identifier + '|\\[\\d+\\])*';
+        const pathToken = new RegExp('(?<![' + identifierCharacters + '.])' + path, 'gu');
+        const pathPart = new RegExp(identifier + '|\\[\\d+\\]', 'gu');
+        const fieldName = new RegExp('^' + identifier + '$', 'u');
         function migrate(schema) {
             if (schema.symbolVersion === 3) return { schema, renames: [] };
             if (schema.symbolVersion !== undefined && schema.symbolVersion !== 2) throw new Error('Unsupported protocol symbolVersion');
@@ -89,7 +94,7 @@
                 return null;
             }
             function rewritePath(token, scope) {
-                const parts = token.match(/[A-Za-z_$][\w$]*|\[\d+\]/g), out = [];
+                const parts = token.match(pathPart), out = [];
                 let context = scope, descriptor = null, map = null;
                 for (let index = 0; index < parts.length; index++) {
                     const part = parts[index];
@@ -112,7 +117,6 @@
             function rewrite(source, scope) {
                 if (typeof source !== 'string') return source;
                 return source.replace(pathToken, (token, offset) => {
-                    if (offset > 0 && /[\w.]/.test(source[offset - 1])) return token;
                     if (legacy && functions[token] && /^\s*\(/.test(source.slice(offset + token.length))) return functions[token];
                     return rewritePath(token, scope);
                 });
@@ -191,7 +195,7 @@
             for (const checksum of schema.checksums || []) for (const key of ['start','end','offset']) update(checksum, key, headerScope);
             schema.symbolVersion = 3; return { schema, renames };
         }
-        return { migrate, createFactorySource: () => createProtocolSymbols.toString() };
+        return { migrate, identifier, identifierCharacters, fieldName, path, pathToken, createFactorySource: () => createProtocolSymbols.toString() };
     }
     const reserved = typeof module !== 'undefined' && module.exports ? require('./reservedNames').ReservedNames : root.SerialPlotter.ReservedNames;
     const ProtocolSymbols = createProtocolSymbols(reserved);

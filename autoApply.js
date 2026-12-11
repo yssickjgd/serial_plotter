@@ -24,12 +24,14 @@ function bindSettingField(field, apply, listen = (target, event, handler) => tar
         pending = false; appliedValue = undefined;
         if (changed) apply();
     });
-    bindAutoApply(field, () => {
+    const commit = () => {
         if (!pending || field.disabled) return;
         pending = false;
         apply();
         appliedValue = field.value;
-    }, listen);
+    };
+    bindAutoApply(field, commit, listen);
+    listen(field, 'blur', commit);
 }
 
 globalThis.SerialPlotter ??= {};

@@ -20,6 +20,8 @@ test('65535 pose binding choices use searchable pages and retain an off-page cur
     picker.trigger.click();
     assert.equal(picker.popup.hidden, false);
     assert.ok(picker.popup.contains(picker.filter));
+    picker.filter.value = 'ch000'; picker.filter.dispatchEvent({ type: 'input' });
+    assert.ok(input.options.some(option => option.value === '0' && option.textContent.includes('CH00001')));
     picker.filter.value = '末端姿态'; picker.filter.dispatchEvent({ type: 'input' });
     assert.equal(input.value, '65534');
     assert.ok(input.options.some(option => option.textContent.includes('末端姿态')));
@@ -33,7 +35,9 @@ test('pose binding pagination exposes later channels while keeping filtering sep
     const f = bootApplication(); t.after(() => f.app.dispose());
     f.app.widgets.ensureRawChannels(101);
     const widget = f.app.widgets.create({ type: 'pose' }), view = f.app.widgets.poseConfigView;
-    f.app.widgets.channelMeta = () => Array.from({ length: 101 }, (_, index) => ({ index, name: '通道' + (index + 1), signal: true }));
+    f.app.widgets.channelMeta = () => Array.from({ length: 101 }, (_, index) => ({
+        index, name: ['ABC', 'about_c', 'xabc'][index - 98] ?? '通道' + (index + 1), signal: true
+    }));
     widget.settings.bindings.euler[0] = 99; view.render(widget);
     const picker = view.channelPickers.get('bindings.euler.0'), input = view.fields.get('bindings.euler.0').input;
     picker.trigger.click();
@@ -46,6 +50,9 @@ test('pose binding pagination exposes later channels while keeping filtering sep
     assert.equal(input.options.length, 2, 'placeholder and current binding survive an empty filter result');
     assert.equal(input.value, '99');
     assert.equal(picker.summary.textContent, '无匹配通道');
+    picker.filter.value = 'abc'; picker.filter.dispatchEvent({ type: 'input' });
+    assert.deepEqual(picker.popup.querySelectorAll('input').filter(radio => radio.type === 'radio').map(radio => radio.value),
+        ['', '100', '98', '99']);
     picker.filter.value = 'CH67'; picker.filter.dispatchEvent({ type: 'input' });
     const selected = picker.popup.querySelectorAll('input').find(radio => radio.type === 'radio' && radio.value === '66');
     selected.click();

@@ -66,7 +66,7 @@ test('engine channel editing works without an active widget and validates names 
     const rows = () => all(view.list, node => node.dataset.channelNumber);
     assert.equal(rows().length, 3);
     const name = role(rows()[0], 'channel-name'); name.value = '压力'; name.dispatchEvent(new Event('change'));
-    assert.match(role(rows()[0], 'channel-error').textContent, /重复/); assert.equal(f.calls.length, 0);
+    assert.match(role(rows()[0], 'channel-name-error').textContent, /重复/); assert.equal(f.calls.length, 0);
     name.value = '气温'; name.dispatchEvent(new Event('change')); assert.deepEqual(f.calls[0], ['name', 0, '气温']);
     rows()[2].children[0].click();
     const expression = role(rows()[2], 'channel-expression'); expression.value = '气温+CH2'; expression.dispatchEvent(new Event('input'));

@@ -68,6 +68,8 @@ test('browser capture decoder preserves cursor order, raw bytes and deinterleave
     const client = new PythonBackendClient({ createDecoderWorker });
     const socket = client.socket = {};
     const received = [];
+    client.captureDeliveryThrough = new Map();
+    client.onCaptureDelivery = () => assert.equal(received.length, client.captureDeliveryThrough.get('stream') - 100);
     const source = new PythonSource(client, 'a');
     Object.assign(source, { connected: true, stream: 'stream', protocolRevision: 7 });
     const decodedSnapshots = [];
@@ -95,7 +97,7 @@ test('browser capture decoder preserves cursor order, raw bytes and deinterleave
         const payload = new Uint8Array(padded[0] + padded[1]);
         payload.set(new Uint8Array(packets[0]));
         payload.set(new Uint8Array(packets[1]), padded[0]);
-        return { header: { lengths, gaps: [] }, payload };
+        return { header: { lengths, gaps: [], deliveredThrough: { stream: first + 101 } }, payload };
     }
     const first = batch(1, true);
     await client.applyCaptureBatch(socket, first.header, first.payload, active, true);
@@ -115,6 +117,7 @@ test('browser capture decoder preserves cursor order, raw bytes and deinterleave
     worker.facade.afterDispatch = () => { client.socket = {}; };
     await assert.rejects(client.applyCaptureBatch(socket, stale.header, stale.payload, active, true), /已掉线/);
     assert.equal(source.lastCursor, 6);
+    assert.equal(client.captureDeliveryThrough.get('stream'), 106);
 });
 
 test('V3 analysis preserves typed snapshots, non-finite samples and exact integers', () => {

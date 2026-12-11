@@ -240,11 +240,18 @@ class SerialTransport extends ByteTransport {
     }
 }
 
-async function openTransport(settings, callbacks = {}) {
+async function openTransport(settings, callbacks = {}, { signal } = {}) {
     const { mode } = settings;
     let resource = mode;
     try {
         if (mode === 'microphone') return await require('./node_audio.cjs').openAudio(settings, callbacks);
+        if (mode === 'probe') {
+            const { normalizeProbeSettings } = require('../widgetConfig.js');
+            const probe = normalizeProbeSettings(settings);
+            if (!probe.probeVariables.length) throw new Error('请先在探针采集参数中添加至少一个变量');
+            if (!probe.probeRamRanges.length) delete probe.probeRamRanges;
+            return await require('./probe/acquisition.cjs').openProbeAcquisition({ ...probe, probeMode: 'direct' }, callbacks, { signal });
+        }
         if (mode === 'serial' || mode === 'bridge-serial') {
             const path = address(settings.path ?? settings.pythonSerialPath, 'serial path');
             const baudRate = integer(settings.baudRate ?? 115200, 'baudRate', 1, 2147483647);

@@ -53,7 +53,7 @@ class ChannelRegistry {
 
     _reindexNames() {
         this.aliases.clear(); this.nameErrors.clear();
-        const groups = new Map();
+        const groups = new Map(); this.duplicateAliases = new Map();
         for (const entry of this.entries.values()) {
             if (channelRegistryFormat.parseChannelId(entry.name) === entry.number) continue;
             const name = normalizeChannelName(entry.name), error = channelNameError(entry.name);
@@ -62,8 +62,10 @@ class ChannelRegistry {
             groups.get(name).push(entry);
         }
         for (const [name, entries] of groups) {
-            if (entries.length > 1) for (const entry of entries) this.nameErrors.set(entry.number, '通道名称重复（含 Unicode 等价名称）');
-            else this.aliases.set(name, entries[0]);
+            if (entries.length > 1) {
+                this.duplicateAliases.set(name, entries);
+                for (const entry of entries) this.nameErrors.set(entry.number, '通道名称重复（含 Unicode 等价名称）');
+            } else this.aliases.set(name, entries[0]);
         }
     }
 
@@ -104,16 +106,38 @@ class ChannelRegistry {
     }
 
     rename(numberOrId, name) {
-        const entry = this.get(numberOrId);
-        if (!entry) throw new Error('通道不存在');
-        const result = this.validateName(name, entry.number);
-        if (!result.valid) throw new Error(result.error);
-        // Bind all saved expressions before removing the old alias.
+        return this.renameMany([[numberOrId, name]])[0];
+    }
+
+    checkNameUpdates(updates) {
+        const names = new Map(), owners = new Map(), errors = new Map();
+        for (const [key, name] of updates) {
+            const entry = this.get(key);
+            const error = entry ? channelNameError(name) : '通道不存在';
+            if (error) { errors.set(key, error); continue; }
+            const normalized = normalizeChannelName(name);
+            names.set(entry, { key, name: normalized });
+        }
+        for (const { name } of names.values()) owners.set(name, (owners.get(name) ?? 0) + 1);
+        for (const { key, name } of names.values()) {
+            const existing = this.aliases.get(name);
+            if (owners.get(name) > 1 || existing && !names.has(existing) || this.duplicateAliases.get(name)?.some(entry => !names.has(entry)))
+                errors.set(key, `通道名称「${name}」重复（含 Unicode 等价名称）`);
+        }
+        return { names, errors };
+    }
+
+    renameMany(updates) {
+        const { names, errors } = this.checkNameUpdates(updates);
+        if (errors.size) throw new Error(errors.values().next().value);
+        // Keep existing formula references bound to the old channel identities.
         this.canonicalizeDefinitions();
-        entry.name = result.name;
-        if (entry.definition?.name !== undefined) entry.definition.name = result.name;
+        for (const [entry, { name }] of names) {
+            entry.name = name;
+            if (entry.definition?.name !== undefined) entry.definition.name = name;
+        }
         this._reindexNames();
-        return entry;
+        return [...names.keys()];
     }
 
     canonicalizeDefinitions() {

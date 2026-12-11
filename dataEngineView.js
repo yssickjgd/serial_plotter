@@ -1,9 +1,25 @@
 /** Global parsing drafts and channel editing remain available in an empty workspace. */
 (function(root) {
+    const fieldPathIndices = path => path.match(/(?<!\\)\[\d+\]/g) ?? [];
+    function fieldPathWithIndices(template, indices) {
+        let index = 0;
+        return template.replace(/(?<!\\)\[0\]/g, () => indices[index++]);
+    }
+    function editMapping(mappings, mapping, remove) {
+        const index = mappings.findIndex(item => item.channel === mapping.channel && item.messageId === mapping.messageId &&
+            (item.protocolId ?? mapping.protocolId) === mapping.protocolId);
+        if (index < 0) return remove ? mappings : [...mappings, mapping];
+        if (!remove && mappings[index].fieldId === mapping.fieldId && mappings[index].path === mapping.path) return mappings;
+        const next = [...mappings];
+        next.splice(index, 1, ...(remove ? [] : [mapping]));
+        return next;
+    }
+
     class DataEngineView {
-        constructor({ document, engine, controller, onChange = () => {}, onApply = () => {}, onTabChange = () => {}, onProtocolOpen, onProtocolClose, onSampleProgress, onSaveProtocolDraft, onSettingsAction, getSourceName, getProtocolReferences = () => [] }) {
-            Object.assign(this, { document, engine, controller, onChange, onApply, getProtocolReferences });
-            this.listeners = []; this.mappingPage = 0; this.binding = false; this.rebuildDrafts = new WeakMap();
+        constructor({ document, engine, controller, onChange = () => {}, onApply = () => {}, onTabChange = () => {}, onProtocolOpen, onProtocolClose, onSampleProgress, onSaveProtocolDraft, onSettingsAction, getSourceName, getProtocolReferences = () => [], getPendingSourceSettings = () => [], checkDraftNames }) {
+            Object.assign(this, { document, engine, controller, onChange, onApply, getProtocolReferences, getPendingSourceSettings });
+            this.listeners = []; this.mappingPage = 0; this.binding = false;
+            this.rebuildDrafts = new WeakMap(); this.applications = new WeakMap();
             this.arrayIds = { dataType: 'data-type', endianness: 'endianness', channelsCount: 'channels-count',
                 enableHeader: 'chk-header', headerHex: 'frame-header', enableFooter: 'chk-footer', footerHex: 'frame-footer', enableChecksum: 'chk-checksum' };
             this.draft = JSON.parse(JSON.stringify(engine.config.draft ?? engine.serialize())); this.draft.draft = null;
@@ -49,10 +65,14 @@
                 if (!desktop.matches && focused?.classList.contains('engine-pane-heading')) tab.focus({ preventScroll: true });
             });
             this.channels = new root.SerialPlotter.EngineChannelView({ document, root: this.el('engine-channel-panel'), controller,
-                capture: engine.service, manualMetadata: true,
-                onDraft: () => this.status('通道设置待应用'), onChange: () => this.changedChannels() });
+                capture: engine.service, manualMetadata: true, getChannels: capture => this.channelManagementEntries(capture),
+                checkDraftNames, onDraft: () => this.status(), onChange: () => this.changedChannels() });
             this.editor = new root.SerialPlotter.ProtocolEditorView({ document, root: this.el('protocol-editor-host'),
-                embedded: true, onOpen: onProtocolOpen, onClose: onProtocolClose, onSampleProgress,
+                embedded: true, onOpen: onProtocolOpen, onSampleProgress,
+                onClose: () => {
+                    onProtocolClose?.();
+                    if (!this.disposed) this.renderMappings();
+                },
                 onSaveDraft: onSaveProtocolDraft, getSourceName,
                 getProtocol: () => this.currentProtocol(), getProtocols: () => this.draft.protocols,
                 getWorkerPool: () => this.engine.service.workerPool,
@@ -74,6 +94,7 @@
                     if (this.disposed || !this.draft.protocols.some(item => item.id === schema.id)) throw new Error('协议已删除或不存在，请重新选择协议');
                     this.replaceProtocol(schema); this.draft.protocolId = schema.id; await this.apply();
                 } });
+            this.listen(this.el('serial-config-dialog'), 'close', () => this.mappingPickers?.forEach(picker => picker.close()));
             for (const id of ['engine-mode', 'engine-protocol', 'engine-sync-rate', ...Object.values(this.timeoutIds), ...Object.values(this.arrayIds)])
                 this.listen(this.el(id), 'change', () => { if (!this.binding) {
                     if (id === 'engine-mode') {
@@ -86,7 +107,7 @@
                 } });
             this.listen(this.el('rebuild-history'), 'change', () => {
                 this.rebuildDrafts.set(this.engine, this.el('rebuild-history').checked);
-                this.status('重建历史设置待应用');
+                this.status();
             });
             this.listen(this.el('engine-validate'), 'click', () => onSettingsAction(true));
             this.listen(this.el('engine-apply'), 'click', () => onSettingsAction(false));
@@ -99,10 +120,10 @@
             this.applyRevision = (this.applyRevision ?? 0) + 1;
             this.editor.close();
             this.engine = engine; this.mappingPage = 0;
-            this.channels.setCapture(engine.service);
             this.draft = JSON.parse(JSON.stringify(engine.config.draft ?? engine.serialize()));
             this.draft.draft = null;
-            this.el('engine-apply').disabled = false;
+            this.channels.setCapture(engine.service);
+            this.el('engine-apply').disabled = this.applications.has(engine);
             this.render();
         }
         listen(node, name, callback) { node?.addEventListener(name, callback); this.listeners.push(() => node?.removeEventListener(name, callback)); }
@@ -151,11 +172,13 @@
         }
         syncInputKind() {
             const audio = Boolean(this.engine.audioInput);
-            this.el('engine-audio-hint').hidden = !audio;
+            const probe = this.engine.numericInputKind === 'probe';
+            this.el('engine-audio-hint').hidden = !audio || probe;
+            this.el('probe-acquisition').hidden = !probe;
             this.el('engine-byte-parsing').hidden = audio;
             this.el('engine-raw-idle-settings').hidden = audio;
-            this.el('engine-applied-mode').textContent = audio ? '麦克风 · PCM' : this.engine.mode;
-            this.status(!audio && this.engine.config.draft ? '草稿待应用' : '当前规则已应用');
+            this.el('engine-applied-mode').textContent = probe ? '调试探针 · 变量' : audio ? '麦克风 · PCM' : this.engine.mode;
+            this.status();
         }
         renderTimeouts() {
             for (const [key, id] of Object.entries(this.timeoutIds)) this.el(id).value = this.draft[key][this.draft.mode];
@@ -186,12 +209,12 @@
         markDraft() {
             this.draftRevision = (this.draftRevision ?? 0) + 1;
             this.engine.config.draft = JSON.parse(JSON.stringify({ ...this.draft, draft: null }));
-            this.status('草稿待应用；采集仍使用已应用规则'); this.onChange();
+            this.status(); this.onChange();
         }
         prepareApply() {
             if (this.draft.mode === 'Self_Defined_Frame' && this.draft.editorState?.navigation?.[this.draft.protocolId]?.unfinishedJson)
                 throw new Error('请先在协议编辑器中修正 JSON 草稿');
-            const settings = { ...this.collect(), draft: null };
+            const settings = JSON.parse(JSON.stringify({ ...this.collect(), draft: null }));
             let required = Number(this.engine.globals.channelsCount);
             if (settings.mode === 'Data_Array') required = Math.max(required, Number(settings.array.channelsCount));
             for (const mapping of settings.mappings) required = Math.max(required, mapping.channel + 1);
@@ -203,93 +226,271 @@
             return root.SerialPlotter.preflightDataEngine(settings, expansion?.globals ?? this.engine.globals,
                 { memoryLimitBytes: this.engine.service.memory.limitBytes }).normalized;
         }
-        status(text, error = false) { const status = this.el('engine-status'); status.textContent = text; status.classList.toggle('is-error', error); }
+        pendingParsingFields() {
+            const { config } = this.engine, draft = config.draft;
+            if (!draft || this.engine.audioInput) return [];
+            if (this.pendingParsing?.config === config && this.pendingParsing.draft === draft) return this.pendingParsing.items;
+            const items = [];
+            if (draft.mode !== config.mode) items.push('解析方式');
+            const labels = { dataType: '数据类型', endianness: '字节顺序', channelsCount: '采样通道数',
+                enableHeader: '启用帧首匹配', headerHex: '帧首字节序列', enableFooter: '启用帧尾匹配',
+                footerHex: '帧尾字节序列', enableChecksum: '启用末尾和校验' };
+            for (const [key, label] of Object.entries(labels)) {
+                if (String(draft.array[key]) !== String(config.array[key])) items.push(label);
+            }
+            for (const [key, label] of [['idleTimeouts', '解析残帧超时'], ['rawIdleTimeouts', '原始记录空闲间隔']]) {
+                for (const mode of Object.keys(draft[key])) {
+                    if (String(draft[key][mode]) !== String(config[key][mode])) items.push(mode + ' ' + label);
+                }
+            }
+            if (draft.protocolId !== config.protocolId) items.push('当前协议');
+            if (JSON.stringify(draft.protocols) !== JSON.stringify(config.protocols)) items.push('协议模板');
+            if (JSON.stringify(draft.mappings) !== JSON.stringify(config.mappings)) items.push('字段映射');
+            if (draft.synchronization.sampleRate !== config.synchronization.sampleRate) items.push('因果同步采样率');
+            const expiry = draft.synchronization.expiry, previousExpiry = config.synchronization.expiry;
+            for (const index of new Set([...Object.keys(expiry), ...Object.keys(previousExpiry)])) {
+                if (expiry[index] !== previousExpiry[index]) items.push(root.SerialPlotter.formatChannelId(Number(index)) + ' 样点有效期');
+            }
+            this.pendingParsing = { config, draft, items };
+            return items;
+        }
+        status(text = '', error = false) {
+            const status = this.el('engine-status'), items = [...this.pendingParsingFields()];
+            if (this.rebuildHistoryDraft() !== this.engine.globals.rebuildHistory) items.push('重建历史数据');
+            const fields = items.concat(this.channels.pendingMetadataLabels(), this.getPendingSourceSettings(this.engine));
+            const pending = fields.length ? '待应用草稿 · ' + fields.join('、') : '';
+            const nameError = this.channels.firstMetadataNameError();
+            status.textContent = [text || nameError, pending].filter(Boolean).join('。') || '当前设置已应用';
+            status.classList.toggle('is-error', error || Boolean(nameError));
+        }
         rebuildHistoryDraft() { return this.rebuildDrafts.get(this.engine) ?? this.engine.globals.rebuildHistory; }
         commitRebuildHistory(engine, rebuild) {
             engine.globals.rebuildHistory = engine.service.rebuildHistory = rebuild;
             if (this.rebuildDrafts.get(engine) === rebuild) this.rebuildDrafts.delete(engine);
         }
-        async apply() {
+        queueApply(engine, apply) {
+            const previous = this.applications.get(engine);
+            const pending = previous ? previous.then(apply, apply) : Promise.resolve(apply());
+            const finish = () => {
+                if (this.applications.get(engine) !== pending) return;
+                this.applications.delete(engine);
+                if (!this.disposed && this.engine === engine) this.el('engine-apply').disabled = false;
+            };
+            this.applications.set(engine, pending);
+            void pending.then(finish, finish);
+            if (this.engine === engine) this.el('engine-apply').disabled = true;
+            return pending;
+        }
+        withHistoryHandoff(engine, apply) {
+            if (this.disposed || engine.service.disposed) return false;
+            if (!engine.service.captureBackend) return apply();
+            return (async () => {
+                if (engine.service.captureBackend.state !== 'bound')
+                    throw new Error('本地后端未在线，请恢复绑定后再应用解析规则');
+                const releaseHandoff = engine.service.beginHistoryHandoff();
+                try {
+                    await engine.service.waitForBackendProjections();
+                    if (this.disposed || engine.service.disposed) return false;
+                    return await apply();
+                } finally { releaseHandoff(); }
+            })();
+        }
+        applySettings(engine, settings, expansion, rebuild) {
+            const previous = engine.config;
+            const ready = engine.apply(settings, { rebuild, channelExpansion: expansion && {
+                globals: expansion.globals, numberMap: expansion.numberMap,
+                commit: () => this.controller.commitChannelRemap(expansion)
+            } });
+            if (engine.config !== previous) {
+                engine.config.draft = previous.draft;
+                this.controller.rebindEngineSources(engine.service);
+            }
+            return ready;
+        }
+        apply() {
+            const engine = this.engine;
+            return this.queueApply(engine, () => !this.disposed && this.engine === engine && this.applyDraft(engine));
+        }
+        async applyDraft(engine) {
             const revision = this.applyRevision = (this.applyRevision ?? 0) + 1, draftRevision = this.draftRevision ?? 0;
-            let releaseHandoff;
             try {
                 const { settings, expansion } = this.prepareApply();
-                this.el('engine-apply').disabled = true; this.status('');
-                const engine = this.engine, previous = engine.config, rebuild = this.rebuildHistoryDraft();
-                if (engine.service.captureBackend) {
-                    if (engine.service.captureBackend.state !== 'bound')
-                        throw new Error('本地后端未在线，请恢复绑定后再应用解析规则');
-                    releaseHandoff = engine.service.beginHistoryHandoff();
-                    await engine.service.waitForBackendProjections();
-                    if (this.disposed || engine.service.disposed || this.engine !== engine) return false;
-                }
-                const ready = engine.apply(settings, { rebuild, channelExpansion: expansion && {
-                    globals: expansion.globals, numberMap: expansion.numberMap,
-                    commit: () => this.controller.commitChannelRemap(expansion)
-                } });
-                if (engine.config !== previous) this.controller.rebindEngineSources(engine.service);
-                await ready;
-                if (this.disposed || engine.service.disposed) return false;
-                this.commitRebuildHistory(engine, rebuild);
-                this.controller.rebindEngineSources(engine.service); await this.onApply(engine); this.onChange();
-                if (revision !== this.applyRevision) return true;
-                this.channels.refresh();
-                if ((this.draftRevision ?? 0) === draftRevision) {
-                    this.engine.config.draft = null; this.draft = this.engine.serialize(); this.render();
-                } else { this.markDraft(); this.el('engine-applied-mode').textContent = this.engine.mode; }
-                this.onChange();
-                return true;
+                this.status('');
+                const rebuild = this.rebuildHistoryDraft(), prepared = engine.config, submitted = prepared.draft;
+                return await this.withHistoryHandoff(engine, async () => {
+                    if (this.engine !== engine || engine.config !== prepared) return false;
+                    await this.applySettings(engine, settings, expansion, rebuild);
+                    if (this.disposed || engine.service.disposed) return false;
+                    engine.config.draft ??= prepared.draft;
+                    if (engine.config.draft === submitted) engine.config.draft = null;
+                    this.commitRebuildHistory(engine, rebuild);
+                    this.controller.rebindEngineSources(engine.service); await this.onApply(engine); this.onChange();
+                    if (revision !== this.applyRevision) return true;
+                    this.channels.refresh();
+                    if ((this.draftRevision ?? 0) === draftRevision) {
+                        this.draft = this.engine.serialize(); this.render();
+                    } else { this.markDraft(); this.el('engine-applied-mode').textContent = this.engine.mode; }
+                    this.onChange();
+                    return true;
+                });
             } catch (error) { if (!this.disposed && revision === this.applyRevision) this.status(error.message, true); throw error; }
-            finally {
-                releaseHandoff?.();
-                if (!this.disposed && revision === this.applyRevision) this.el('engine-apply').disabled = false;
-            }
         }
-        renderMappings() {
-            const host = this.el('engine-mappings'), list = this.node('div', undefined, 'engine-mapping-list');
-            const title = this.node('div', '字段 → 数值通道', 'section-title');
-            title.append(this.node('span', '来源共用', 'scope-badge'));
-            const message = this.node('select'), path = this.node('input'), channel = this.node('input');
-            const add = this.node('button', '映射'), create = this.node('button', '新建通道并映射');
-            path.placeholder = '字段路径，如 position.x / items[0]'; channel.placeholder = 'CH00001';
-            path.setAttribute('aria-label', '字段路径'); channel.setAttribute('aria-label', '目标通道编号或名称'); message.setAttribute('aria-label', '来源消息');
+        changeMapping(mapping, remove = false) {
+            mapping = { protocolId: this.draft.protocolId, ...mapping };
+            this.draft.mappings = editMapping(this.draft.mappings, mapping, remove);
+            this.renderMappings(); this.markDraft();
+            const engine = this.engine;
+            this.status('正在应用字段映射…');
+            void this.queueApply(engine, () => this.applyMapping(engine, mapping, remove));
+        }
+        async applyMapping(engine, mapping, remove) {
+            if (this.disposed || engine.service.disposed) return;
+            const S = root.SerialPlotter, previous = engine.config;
+            if (!previous.draft) return;
+            if (!remove && (previous.mode !== 'Self_Defined_Frame' || previous.protocolId !== mapping.protocolId ||
+                !S.isProtocolMappingField(S.resolveProtocolMappingField(engine.compiled, mapping)))) {
+                if (this.engine === engine) this.status('字段映射已保存为草稿');
+                return;
+            }
+            let expanded = false, feedback;
             try {
-                const compiled = root.SerialPlotter.Protocol.compile(this.currentProtocol());
-                for (const item of compiled.messages) { const option = this.node('option', item.name ?? item.id); option.value = item.id; message.append(option); }
-            } catch { /* Invalid protocol drafts are edited in the wide editor. */ }
+                const mappings = editMapping(previous.mappings, mapping, remove);
+                if (mappings !== previous.mappings) {
+                    const applied = await this.withHistoryHandoff(engine, async () => {
+                        if (engine.config !== previous) return false;
+                        const settings = { ...previous, mappings, draft: null };
+                        const expansion = this.controller.prepareRawChannelExpansion(mapping.channel + 1, engine.service);
+                        await this.applySettings(engine, settings, expansion, engine.globals.rebuildHistory);
+                        if (this.disposed || engine.service.disposed) return false;
+                        expanded = Boolean(expansion);
+                        this.controller.rebindEngineSources(engine.service);
+                        await this.onApply(engine);
+                        return true;
+                    });
+                    if (!applied) return;
+                }
+            } catch (error) {
+                feedback = engine.config === previous ? `字段映射应用失败 · ${error.message}`
+                    : `字段映射已应用；刷新数据失败 · ${error.message}`;
+            }
+            if (this.disposed || engine.service.disposed) return;
+            if (JSON.stringify({ ...engine.config, draft: null }) === JSON.stringify(engine.config.draft)) engine.config.draft = null;
+            if (this.engine === engine) {
+                if (!engine.config.draft) this.draft = engine.serialize();
+                if (expanded) this.channels.refresh();
+                this.status(feedback ?? '字段映射已应用', Boolean(feedback));
+            }
+            this.onChange();
+        }
+        disposeMappingPickers() {
+            for (const picker of this.mappingPickers ?? []) picker.dispose();
+            this.mappingPickers = [];
+        }
+        channelManagementEntries(capture) {
+            if (this.engine.audioInput || this.draft.mode !== 'Self_Defined_Frame')
+                return this.controller.channelMeta(null, capture);
+            const mapped = new Set(this.draft.mappings.filter(mapping => (mapping.protocolId ?? this.draft.protocolId) === this.draft.protocolId)
+                .map(mapping => mapping.channel));
+            return this.controller.channelMeta(null, capture, { rawChannelVisible: index => mapped.has(index) });
+        }
+        mappingForm(fields) {
+            const S = root.SerialPlotter, form = this.node('div', undefined, 'engine-mapping-form');
+            const makePicker = (key, title, placeholder, Picker, options = {}) => {
+                const group = this.node('div', undefined, 'input-group'), label = this.node('label', title);
+                const input = this.node('input'); input.type = 'hidden'; input.id = 'engine-mapping-' + key;
+                group.append(label, input); form.append(group);
+                const picker = new Picker(this.document, input, {
+                    filterId: input.id + '-search', filterLabel: '搜索' + title, placeholder, ...options
+                });
+                this.mappingPickers.push(picker);
+                return picker;
+            };
+            const label = (field, displayPath) => [displayPath, field.qualifier].filter(Boolean).join(' · ');
+            const option = (field, index, displayPath) => [JSON.stringify([index, displayPath]), label(field, displayPath), field];
+            const indexedFields = fields.map((field, index) => ({ field, index })).filter(({ field }) => field.depth > 0);
+            const path = makePicker('path', '字段路径', '字段名或路径，如 items[0]', S.ChannelPages.PathChoice, {
+                pathFor: ([,, field]) => field.displayParts,
+                labelAt: ([,, field], segment) => [segment, field.qualifier].filter(Boolean).join(' · '),
+                searchFields: ([, title, field]) => [title, field.example, field.messageId],
+                customChoices: value => {
+                    const indices = fieldPathIndices(value);
+                    if (!indices.some(index => index !== '[0]')) return [];
+                    return indexedFields.filter(({ field }) => field.path.test(value) || field.displayPattern.test(value))
+                        .map(({ field, index }) => option(field, index, fieldPathWithIndices(field.displayPath, indices)));
+                },
+                customLabel: value => {
+                    const [index, displayPath] = JSON.parse(value);
+                    return label(fields[index], displayPath);
+                }
+            });
+            path.update(fields.map((field, index) => option(field, index, field.displayPath)), '', { placeholder: '请选择字段路径' });
+            path.setDisabled(!fields.length);
+            const channel = makePicker('channel', '目标通道', 'CH 编号或名称', S.ChannelPages.Single);
+            const refreshChannels = () => {
+                const registry = this.controller.getChannelRegistry(this.engine.service);
+                const entries = registry.getChannels().filter(item => item.type === 'raw').map(item => ({ index: item.number - 1, name: item.name }));
+                const selected = channel.input.value || null;
+                channel.update(entries, selected === null ? null : Number(selected), '请选择目标通道');
+            };
+            channel.trigger.addEventListener('click', () => { if (!channel.popup.hidden) refreshChannels(); });
+            channel.input.addEventListener('change', () =>
+                channel.update(channel.channels, channel.input.value === '' ? null : Number(channel.input.value), '请选择目标通道'));
+            refreshChannels();
             const action = isNew => {
                 try {
-                    if (!path.value.trim() || !message.value) throw new Error('请选择消息并输入字段路径');
-                    let entry;
+                    if (!path.input.value) throw new Error('请选择字段路径');
+                    let index;
                     if (isNew) {
-                        let number = Number(this.engine.globals.channelsCount);
-                        for (const mapping of this.draft.mappings) number = Math.max(number, mapping.channel + 1);
-                        number++;
-                        if (number + this.engine.globals.channelDefinitions.length > 65535) throw new Error('通道总数不能超过 65535');
-                        entry = { type: 'raw', number };
-                    } else entry = this.controller.getChannelRegistry(this.engine.service).resolve(channel.value.trim());
-                    if (!entry || entry.type !== 'raw') throw new Error('请选择已有原始字段通道，或新建通道');
-                    const mapping = { channel: entry.number - 1, protocolId: this.draft.protocolId,
-                        messageId: message.value, path: path.value.trim() };
-                    const compiled = root.SerialPlotter.Protocol.compile(this.currentProtocol());
-                    const resolved = root.SerialPlotter.resolveProtocolMappingField(compiled, mapping);
-                    if (!resolved) throw new Error('字段路径不存在，请在协议编辑器的 Hex 预览中核对');
-                    mapping.fieldId = resolved.id;
-                    this.draft.mappings = this.draft.mappings.filter(m => m.channel !== mapping.channel || m.messageId !== mapping.messageId);
-                    this.draft.mappings.push(mapping); this.renderMappings(); this.channels.refresh(); this.markDraft();
+                        index = Number(this.engine.globals.channelsCount);
+                        for (const mapping of this.draft.mappings) index = Math.max(index, mapping.channel + 1);
+                        if (index + 1 + this.engine.globals.channelDefinitions.length > 65535) throw new Error('通道总数不能超过 65535');
+                    } else {
+                        const registry = this.controller.getChannelRegistry(this.engine.service);
+                        const entry = channel.input.value === '' ? null : registry.get(Number(channel.input.value) + 1);
+                        if (entry?.type !== 'raw') throw new Error('请选择已有原始字段通道，或新建通道');
+                        index = entry.number - 1;
+                    }
+                    const [selected, displayPath] = JSON.parse(path.input.value);
+                    const { field, messageId, example } = fields[selected];
+                    const mapping = { channel: index, protocolId: this.draft.protocolId, messageId,
+                        path: fieldPathWithIndices(example, fieldPathIndices(displayPath)), fieldId: field.id };
+                    this.changeMapping(mapping);
                 } catch (error) { this.status(error.message, true); }
             };
-            add.type = create.type = 'button'; add.className = create.className = 'btn btn-secondary';
-            add.addEventListener('click', () => action(false)); create.addEventListener('click', () => action(true));
-            const form = this.node('div', undefined, 'engine-mapping-form'), actions = this.node('div', undefined, 'row');
-            actions.append(add, create); form.append(message, path, channel, actions);
+            const actions = this.node('div', undefined, 'row');
+            for (const [key, label, isNew] of [['add', '映射', false], ['create', '新建通道并映射', true]]) {
+                const button = this.node('button', label, 'btn btn-secondary');
+                button.id = 'engine-mapping-' + key; button.type = 'button';
+                button.addEventListener('click', () => action(isNew)); actions.append(button);
+            }
+            form.append(actions);
+            return form;
+        }
+        renderMappings() {
+            this.disposeMappingPickers();
+            const host = this.el('engine-mappings');
+            this.channels.refresh();
+            if (this.draft.mode !== 'Self_Defined_Frame') { host.replaceChildren(); return; }
+            const list = this.node('div', undefined, 'engine-mapping-list');
+            const title = this.node('div', '字段 → 数值通道', 'section-title');
+            title.append(this.node('span', '来源共用', 'scope-badge'));
+            const S = root.SerialPlotter;
+            let fields = [];
+            try { fields = S.protocolMappingCatalog(S.Protocol.compile(this.currentProtocol())); }
+            catch { /* Invalid protocol drafts remain editable in the protocol editor. */ }
+            const form = this.mappingForm(fields);
             const first = this.mappingPage * 30, mappings = this.draft.mappings.slice(first, first + 30);
             mappings.forEach(mapping => {
                 const row = this.node('div', undefined, 'engine-mapping-row');
-                const label = this.node('span', `${root.SerialPlotter.formatChannelId(mapping.channel)} ← ${mapping.messageId} · ${mapping.path}`);
+                const field = (mapping.protocolId ?? this.draft.protocolId) === this.draft.protocolId &&
+                    fields.find(item => item.messageId === mapping.messageId &&
+                        (mapping.fieldId ? item.field.id === mapping.fieldId : item.path.test(mapping.path)));
+                const path = field ? fieldPathWithIndices(field.displayPath, fieldPathIndices(mapping.path)) : mapping.path;
+                const label = this.node('span', [S.formatChannelId(mapping.channel) + ' ← ' + path,
+                    field ? field.qualifier : mapping.messageId].filter(Boolean).join(' · '));
                 label.title = label.textContent;
                 const remove = this.node('button', '移除'); remove.type = 'button'; remove.className = 'btn btn-secondary';
-                remove.addEventListener('click', () => { this.draft.mappings.splice(this.draft.mappings.indexOf(mapping), 1); this.renderMappings(); this.markDraft(); });
+                remove.addEventListener('click', () => this.changeMapping(mapping, true));
                 row.append(label, remove); list.append(row);
             });
             const previous = this.node('button', '上一页'), next = this.node('button', '下一页');
@@ -312,7 +513,11 @@
         // The channel editor owns row updates; replacing it on every preview
         // removes the input that owns the browser's open native color picker.
         changedChannels() { this.onChange(); }
-        dispose() { this.disposed = true; this.applyRevision++; this.listeners.forEach(cleanup => cleanup()); this.channels.dispose(); this.editor.dispose(); }
+        dispose() {
+            this.disposed = true; this.applyRevision++;
+            this.disposeMappingPickers();
+            this.listeners.forEach(cleanup => cleanup()); this.channels.dispose(); this.editor.dispose();
+        }
     }
     root.SerialPlotter ??= {}; root.SerialPlotter.DataEngineView = DataEngineView;
     if (typeof module !== 'undefined') module.exports = { DataEngineView };

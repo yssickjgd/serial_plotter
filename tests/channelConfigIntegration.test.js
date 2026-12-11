@@ -134,6 +134,236 @@ test('renamed Unicode channel names use the registry canonical value in every vi
     assert.equal(f.app.engineView.channels.list.children[0].querySelector('[data-role="channel-name"]').value, 'Café');
 });
 
+test('global channel renames refresh both editors and preserve formula bindings after reload', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    f.change('chk-header', false); f.change('chk-footer', false); f.change('data-type', 'uint8'); await applyEngine(f);
+    const { service, widgets, workspaceChannels: workspace } = f.app;
+    service.wallNow = () => 1000;
+    widgets.setChannelName(0, '速度');
+    f.applyCommunicationSettings(); await f.tick(20);
+    const wave = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    widgets.setChannelVisible(0, true);
+    const rawId = widgets.getChannelRegistry(workspace).get(1).id;
+    const number = widgets.addChannel('formula', workspace);
+    await widgets.updateChannelDefinition({ number, type: 'formula', expression: '速度 * 2' }, {}, workspace);
+    service.receive(Uint8Array.of(3), { timestamp: 1000 }); await f.tick(20);
+    const frames = wave.source.frames;
+    assert.equal(frames.getValue(number - 1, 0), 6);
+
+    const name = (app, editor) => app.get(editor).querySelectorAll('[data-role="channel-name"]')
+        .find(input => input.parentNode.dataset.channelNumber === '1');
+    const rename = (editor, value) => {
+        const input = name(f, editor);
+        input.value = value; input.dispatchEvent({ type: 'change' });
+        return input;
+    };
+    const renamed = rename('channel-config-list', '航速');
+    assert.equal(renamed.getAttribute('aria-invalid'), null, f.get('channel-edit-status-wave').textContent);
+    assert.equal(name(f, 'workspace-channel-panel').value, '航速');
+    rename('workspace-channel-panel', '前向速度');
+    assert.equal(name(f, 'channel-config-list').value, '前向速度');
+    assert.equal(wave.view.getChannelMeta()[0].name, '前向速度');
+    assert.equal(frames.names[0], '前向速度');
+    assert.equal(widgets.getChannelRegistry(workspace).get(1).id, rawId);
+    assert.equal(f.app.getConfig().global.channelNames[0], '前向速度');
+
+    service.receive(Uint8Array.of(4), { timestamp: 1001 }); await f.tick(20);
+    assert.equal(wave.source.frames, frames);
+    assert.deepEqual(Array.from(frames.copyChannel(number - 1)), [6, 8]);
+    await f.app.flushConfig();
+    const saved = JSON.parse(f.storage.get('serialplot_v3_config'));
+    assert.equal(saved.workspaceChannels.channelNames[0], '前向速度');
+    assert.equal(saved.workspaceChannels.channelDefinitions[0].expression, 'CH00001 * 2');
+    const restored = bootApplication(saved); t.after(() => restored.app.dispose());
+    assert.equal(name(restored, 'workspace-channel-panel').value, '前向速度');
+    assert.equal(restored.app.widgets.widgets.get(wave.id).view.getChannelMeta()[0].name, '前向速度');
+    restored.app.service.receive(Uint8Array.of(5), { timestamp: 1000 }); await restored.tick(20);
+    assert.equal(restored.app.workspaceChannels.numericSource.frames.getValue(number - 1, 0), 10);
+});
+
+test('mapped aliases are shared by both channel catalogs and widgets and reject global collisions', async t => {
+    const mapping = (sourceId, name) => ({ sourceId, number: 1, channelId: 'raw:1', name, color: '#ff0000' });
+    const f = bootApplication({ version: 3, global: { channelNames: ['Café'] }, dataEngine: { mode: 'Data_Array' }, widgets: [],
+        serialSources: { nextNumber: 3, entries: [{ id: 'serial-2', name: '第二路', mode: 'serial',
+            channelCount: 1, channelNames: ['温度'], engine: { mode: 'Data_Array' } }] },
+        workspaceChannels: { mappings: [mapping('primary', 'Café'), mapping('serial-2', '温度')],
+            channelNames: ['Café', '温度', '温度计算'], channelDefinitions: [{ number: 3, type: 'formula', expression: 'CH00002 * 2' }] } });
+    t.after(() => f.app.dispose());
+    const { widgets, serialSources, workspaceChannels: workspace } = f.app;
+    const source = serialSources.get('serial-2').capture;
+    const localWave = widgets.create({ type: 'wave', settings: { connectionSource: 'serial-2' } });
+    const globalWave = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    const frames = workspace.numericSource.frames;
+    const alias = (capture, number) => widgets.getChannelRegistry(capture).get(number).name;
+    const rename = (editor, value) => { editor.value = value; editor.dispatchEvent({ type: 'change', bubbles: true }); };
+    const inputAt = (node, n) => node.children.find(row => row.dataset.channelNumber === String(n))
+        .querySelector('[data-role="channel-name"]');
+    const checkNames = name => {
+        assert.equal(alias(source, 1), name);
+        assert.equal(alias(workspace, 2), name);
+        assert.equal(localWave.view.getChannelMeta()[0].name, name);
+        assert.equal(globalWave.view.getChannelMeta()[1].name, name);
+        assert.equal(frames.names[1], name);
+    };
+    f.selectConnection('serial-2', 'engine-channels');
+    const sourceEditor = () => editorRow(f, 1).querySelector('[data-role="channel-name"]');
+    rename(sourceEditor(), 'Cafe\u0301');
+    const invalidSource = editorRow(f, 1);
+    assert.equal(invalidSource.querySelector('[data-role="channel-name"]').getAttribute('aria-invalid'), 'true');
+    assert.match(invalidSource.querySelector('[data-role="channel-name-error"]').textContent, /全局.*重复/);
+    assert.match(f.get('engine-status').textContent, /全局.*重复/);
+    f.click('engine-validate');
+    assert.match(f.get('engine-status').textContent, /全局.*重复/);
+    f.click('engine-apply');
+    assert.match(f.get('engine-status').textContent, /全局.*重复/);
+    checkNames('温度');
+    rename(sourceEditor(), '出口温度');
+    assert.equal(sourceEditor().getAttribute('aria-invalid'), null);
+    f.click('engine-validate'); checkNames('温度');
+    f.click('engine-apply'); await f.tick(20);
+    checkNames('出口温度');
+    f.click('serial-manager-close');
+    const globalEditor = () => inputAt(f.get('workspace-channel-panel').querySelector('.engine-channel-list'), 2);
+    globalEditor().value = 'Café';
+    globalEditor().dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(globalEditor().getAttribute('aria-invalid'), 'true');
+    assert.match(globalEditor().parentNode.querySelector('[data-role="channel-name-error"]').textContent, /重复/);
+    rename(globalEditor(), '气温');
+    checkNames('气温');
+    widgets.activate(localWave.id);
+    const widgetEditor = inputAt(f.get('channel-config-list'), 1);
+    widgetEditor.value = '温度计算'; widgetEditor.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(widgetEditor.getAttribute('aria-invalid'), 'true');
+    assert.match(f.get('channel-edit-status-wave').textContent, /全局.*重复/);
+    checkNames('气温');
+    rename(widgetEditor, '环境温度'); checkNames('环境温度');
+    assert.equal(workspace.numericSource.frames, frames);
+    assert.equal(workspace.settings.channelDefinitions[0].expression, 'CH00002 * 2');
+    const config = f.app.getConfig();
+    const restored = bootApplication(config); t.after(() => restored.app.dispose());
+    assert.equal(restored.app.getConfig().workspaceChannels.channelNames[1], '环境温度');
+    assert.equal(restored.app.getConfig().serialSources.entries[0].channelNames[0], '环境温度');
+});
+
+test('mapped colors follow stable source channels in both directions and keep draft names independent', async t => {
+    const f = bootApplication({ version: 3, global: { channelColors: ['#998877'] }, dataEngine: { mode: 'Data_Array' }, widgets: [],
+        serialSources: { nextNumber: 3, entries: [{ id: 'serial-2', name: '第二路', mode: 'serial',
+            channelCount: 1, channelNames: ['温度'], channelColors: ['#123456'], engine: { mode: 'Data_Array' } }] },
+        workspaceChannels: { mappings: [
+            { sourceId: 'primary', number: 1, channelId: 'raw:1', name: 'CH00001', color: '#998877' },
+            { sourceId: 'serial-2', number: 1, channelId: 'raw:1', name: '温度', color: '#123456' }
+        ], channelDefinitions: [{ number: 3, type: 'formula', expression: 'CH00002 * 2' }] } });
+    t.after(() => f.app.dispose());
+    const { widgets, workspaceChannels } = f.app;
+    const globalWave = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    const sourceWave = widgets.create({ type: 'wave', settings: { connectionSource: 'serial-2' } });
+    const frames = workspaceChannels.numericSource.frames;
+    const field = (list, number, key = 'color') => [...list.children].find(row => row.dataset.channelNumber === String(number))
+        .querySelector(`[data-role="channel-${key}"]`);
+    const sourceList = f.app.engineView.channels.list, globalList = f.get('workspace-channel-panel').querySelector('.engine-channel-list');
+    const widgetList = f.get('channel-config-list');
+    const edit = (input, value) => { input.value = value; input.dispatchEvent({ type: 'input', bubbles: true }); };
+    const checkColors = color => {
+        const config = f.app.getConfig();
+        assert.equal(field(sourceList, 1).value, color);
+        assert.equal(field(globalList, 2).value, color);
+        assert.equal(sourceWave.view.getChannelMeta()[0].color, color);
+        assert.equal(globalWave.view.getChannelMeta()[1].color, color);
+        assert.equal(config.serialSources.entries[0].channelColors[0], color);
+        assert.equal(config.workspaceChannels.channelColors[1], color);
+        assert.equal(config.workspaceChannels.mappings[1].color, color);
+        assert.equal(config.global.channelColors[0], '#998877');
+    };
+    f.selectConnection('serial-2', 'engine-channels');
+    edit(field(sourceList, 1, 'name'), '出口温度');
+    widgets.activate(globalWave.id);
+    const picker = field(widgetList, 2);
+    edit(picker, '#245678');
+    checkColors('#245678');
+    assert.equal(field(widgetList, 2), picker);
+    assert.match(f.get('engine-status').textContent, /CH00001 名称/);
+    assert.doesNotMatch(f.get('engine-status').textContent, /颜色/);
+    assert.equal(field(sourceList, 1, 'name').value, '出口温度');
+
+    edit(field(sourceList, 1), '#245678');
+    assert.doesNotMatch(f.get('engine-status').textContent, /颜色/);
+    edit(field(sourceList, 1), '#112233');
+    assert.equal(field(globalList, 2).value, '#245678');
+    assert.match(f.get('engine-status').textContent, /名称与颜色/);
+    f.click('engine-apply'); await f.tick(20);
+    checkColors('#112233');
+    assert.equal(field(globalList, 2, 'name').value, '出口温度');
+    assert.equal(workspaceChannels.numericSource.frames, frames);
+
+    edit(field(globalList, 2), '#334455');
+    checkColors('#334455');
+    widgets.activate(sourceWave.id);
+    edit(field(widgetList, 1), '#556677');
+    checkColors('#556677');
+    const formulaColor = field(globalList, 3).value;
+    edit(field(globalList, 3), '#778899');
+    assert.notEqual(formulaColor, field(globalList, 3).value);
+    checkColors('#556677');
+});
+
+test('legacy configurations recover mapped colors from either catalog by channel identity', t => {
+    const f = bootApplication({ version: 3, global: { channelColors: ['#123456'] },
+        dataEngine: { mode: 'Data_Array' }, widgets: [], serialSources: { nextNumber: 4, entries: [
+            { id: 'serial-2', name: '第二路', mode: 'serial', channelCount: 1, channelColors: ['#667788'], engine: { mode: 'Data_Array' } },
+            { id: 'serial-3', name: '第三路', mode: 'serial', channelCount: 1, engine: { mode: 'Data_Array' } }
+        ] }, workspaceChannels: { mappings: ['serial-2', 'primary', 'serial-3'].map(sourceId =>
+            ({ sourceId, number: 1, channelId: 'raw:1', name: 'CH00001', color: '#123456' })),
+            channelColors: ['#123456', '#445566', '#8899aa'] } });
+    t.after(() => f.app.dispose());
+    const read = app => {
+        const config = app.getConfig();
+        assert.deepEqual(Array.from(config.workspaceChannels.channelColors), ['#667788', '#445566', '#8899aa']);
+        assert.deepEqual(Array.from(config.workspaceChannels.mappings, item => item.color), ['#667788', '#445566', '#8899aa']);
+        assert.equal(config.global.channelColors[0], '#445566');
+        assert.deepEqual(Array.from(config.serialSources.entries, item => item.channelColors[0]), ['#667788', '#8899aa']);
+        return config;
+    };
+    const restored = bootApplication(read(f.app)); t.after(() => restored.app.dispose());
+    read(restored.app);
+});
+
+test('applying the first global mapping rejects duplicate source names before committing a draft', async t => {
+    const f = bootApplication({ version: 3, global: { channelNames: ['Café'] }, dataEngine: { mode: 'Data_Array' }, widgets: [],
+        serialSources: { nextNumber: 3, entries: [{ id: 'serial-2', name: '第二路', mode: 'serial',
+            channelCount: 1, channelNames: ['温度'], engine: { mode: 'Data_Array' } }] } });
+    t.after(() => f.app.dispose());
+    f.selectConnection('serial-2', 'engine-channels');
+    const input = editorRow(f, 1).querySelector('[data-role="channel-name"]');
+    input.value = 'Cafe\u0301'; input.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(input.getAttribute('aria-invalid'), 'true');
+    assert.match(input.parentNode.querySelector('[data-role="channel-name-error"]').textContent, /全局.*重复/);
+    f.click('engine-validate');
+    assert.match(f.get('engine-status').textContent, /全局.*重复/);
+    f.click('engine-apply');
+    assert.match(f.get('engine-status').textContent, /全局.*重复/);
+    assert.equal(f.app.getConfig().serialSources.entries[0].channelNames[0], '温度');
+    assert.equal(f.app.workspaceChannels.mappings.length, 0);
+    input.value = '出口温度'; input.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(input.getAttribute('aria-invalid'), null);
+    assert.doesNotMatch(f.get('engine-status').textContent, /重复/);
+    f.click('engine-apply'); await f.tick(20);
+    assert.deepEqual(Array.from(f.app.getConfig().workspaceChannels.channelNames), ['Café', '出口温度']);
+});
+
+test('older configs recover a source rename and retain a global-only alias by channel identity', t => {
+    const mapping = (sourceId, name) => ({ sourceId, number: 1, channelId: 'raw:1', name, color: '#ff0000' });
+    const f = bootApplication({ version: 3, global: { channelNames: ['新转速'] },
+        dataEngine: { mode: 'Data_Array' }, widgets: [], serialSources: { nextNumber: 3, entries: [
+            { id: 'serial-2', name: '第二路', mode: 'serial', channelCount: 1, engine: { mode: 'Data_Array' } }
+        ] }, workspaceChannels: { mappings: [mapping('primary', '旧转速'), mapping('serial-2', '环境温度')],
+            channelNames: ['旧转速', '环境温度'] } });
+    t.after(() => f.app.dispose());
+    const config = f.app.getConfig();
+    assert.deepEqual(Array.from(config.workspaceChannels.channelNames), ['新转速', '环境温度']);
+    assert.equal(config.serialSources.entries[0].channelNames[0], '环境温度');
+    assert.equal(config.workspaceChannels.mappings[0].channelId, 'raw:1');
+});
+
 test('shared renames refresh channel search membership and counts', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     f.change('channels-count', '2'); await applyEngine(f);
@@ -469,6 +699,7 @@ test('formula drafts apply when leaving the editor or pressing Enter and update 
     const f = bootApplication(); t.after(() => f.app.dispose());
     const wave = f.app.widgets.create({ type: 'wave' });
     f.change('chk-header', false); f.change('chk-footer', false); f.change('data-type', 'uint8'); await applyEngine(f);
+    f.applyCommunicationSettings(); await f.tick(0);
     const number = f.app.widgets.addChannel('formula'); await f.settle();
     f.app.widgets.setChannelVisible(number - 1, true);
     f.app.service.receive(Uint8Array.of(2, 3)); await f.settle();

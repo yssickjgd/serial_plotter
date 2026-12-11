@@ -15,18 +15,19 @@ const MONITOR_SCROLL_HEIGHT_LIMIT = 8_000_000;
 
 function monitorPrefix(row, options, frames) {
     const direction = row.kind === 'rx' || row.kind === 'error' ? 'RX' : 'TX';
-    const reason = row.reason === 'timeout' || row.type === 'timeout' ? '超时残帧'
+    const reason = row.probeMetadata?.gap ? '缺样' : row.reason === 'timeout' || row.type === 'timeout' ? '超时残帧'
         : row.reason || (row.endReason === 'limit' ? '超限' : row.incomplete ? '帧未完整' : '');
     let time = row.time;
     if (options.timestamp === 'none') time = '';
     else if (options.timestamp === 'relative' && Number.isFinite(row.timestamp) && Number.isFinite(frames?.originTimestamp))
         time = `${((row.timestamp - frames.originTimestamp) / 1000).toFixed(3)} s`;
-    else if (options.timestamp === 'absolute' && Number.isFinite(row.timestamp)) {
+    else if (Number.isFinite(row.timestamp) && (options.timestamp === 'absolute' || options.timestamp === 'clock' && !time)) {
         const date = new Date(row.timestamp);
-        time = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-` +
-            `${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:` +
-            `${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}.` +
-            String(date.getMilliseconds()).padStart(3, '0');
+        const clock = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}:` +
+            `${String(date.getSeconds()).padStart(2, '0')}.${String(date.getMilliseconds()).padStart(3, '0')}`;
+        time = options.timestamp === 'absolute'
+            ? `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${clock}`
+            : clock;
     }
     const text = `${time ? `[${time}] ` : ''}${options.showDirection ? direction : ''}${reason ? `[${reason}]` : ''}`;
     return text && !text.endsWith(' ') ? text + ' ' : text;
@@ -201,6 +202,7 @@ function compactVisibleParts(data, lineStarts, firstLine, lastLine) {
 /** Compute a row's exact line count without converting offscreen bytes to Hex. */
 function decodedRowFields(row, frames, options = monitorDisplayUtils.DEFAULTS) {
     if (row.kind !== 'rx' || row.frameIndex === undefined) return null;
+    if (row.probeMetadata?.gap) return [];
     const fields = [];
     for (let channel = 0; channel < frames.channelCount; channel++) {
         if (frames.isSignal && !frames.isSignal(channel)) continue;
@@ -385,6 +387,7 @@ class MonitorView {
         this.extras = [];
         this.rowHeight = 20;
         this.charWidth = 8;
+        this.presentation = options.presentation;
         this.pending = null;
         this.pendingAnimationFrame = false;
         this.followTail = true;
@@ -607,6 +610,10 @@ class MonitorView {
 
     appendFrame() { this.schedule(); }
     invalidateData() { this.schedule(); }
+    deferZoomRender() {
+        this._renderedScrollTop = this.container.scrollTop;
+        this.schedule();
+    }
     onDataChanged() { this.schedule(); }
 
     _logSelection() {
@@ -1680,7 +1687,8 @@ class MonitorView {
     setSearchResults(matches, current = -1) {
         this.matches = matches;
         this.currentMatch = current;
-        this.render({ userAction: true });
+        if (this.presentation?.isBackground()) this.schedule();
+        else this.render({ userAction: true });
     }
 
     selectSearchMatch(index) {
@@ -1771,7 +1779,8 @@ class MonitorView {
 
     _cancelScheduledRender() {
         if (this.pending === null) return;
-        if (this.pendingAnimationFrame) cancelAnimationFrame(this.pending);
+        if (typeof this.pending === 'function') this.pending();
+        else if (this.pendingAnimationFrame) cancelAnimationFrame(this.pending);
         else clearTimeout(this.pending);
         this.pending = null;
     }
@@ -1783,7 +1792,8 @@ class MonitorView {
         const update = () => { this.pending = null; this.render(); };
         this.pendingAnimationFrame = typeof requestAnimationFrame === 'function' &&
             typeof cancelAnimationFrame === 'function';
-        this.pending = this.pendingAnimationFrame ? requestAnimationFrame(update) : setTimeout(update, 0);
+        this.pending = this.presentation ? this.presentation.request(update) :
+            this.pendingAnimationFrame ? requestAnimationFrame(update) : setTimeout(update, 0);
     }
 
     render({ userAction = false, preserveSelection = false } = {}) {

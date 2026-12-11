@@ -117,6 +117,20 @@ test('fresh workspace is empty; legacy configuration migrates both monitors with
     assert.deepEqual(validateWorkspaceConfig(JSON.parse(JSON.stringify(config))), config);
 });
 
+test('legacy widget colors only supply the primary catalog from a waveform bound to the primary source', () => {
+    const config = migrateWorkspaceConfig({});
+    config.global.channelColors = [];
+    config.serialSources = { nextNumber: 3, entries: [{ id: 'serial-2', name: '第二路',
+        mode: 'serial', channelCount: 1 }] };
+    const wave = config.widgets.find(widget => widget.type === 'wave');
+    wave.settings.connectionSource = 'serial-2';
+    wave.settings.channels = [{ index: 0, visible: true, color: '#224466' }];
+    assert.deepEqual(validateWorkspaceConfig(config).global.channelColors, []);
+    config.widgets.push({ id: 'wave-10', type: 'wave', title: '主来源',
+        settings: { channels: [{ index: 0, visible: true, color: '#556677' }] } });
+    assert.deepEqual(validateWorkspaceConfig(config).global.channelColors, ['#556677']);
+});
+
 test('global derived channels and colors roundtrip and reject conflicting or invalid definitions', () => {
     const config = migrateWorkspaceConfig(null);
     config.global.channelDefinitions = [{ number: 2, type: 'constant', expression: '[0]=1,[1]=2' },

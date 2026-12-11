@@ -17,6 +17,8 @@ async function startSerialPlotterApplication() {
     let nextConnectionSourceNumber = 2;
     const captureQuota = (global, count) => Math.floor(Number(global.captureMemoryMiB) * 1048576 / (count + 1));
     let previousStats = { time: performance.now(), rx: 0, tx: 0, epoch: 0 };
+    const probeStats = new Map();
+    let probeStatsSession = null, probeStatsRequest = null;
     const listen = (target, name, fn, options) => {
         target?.addEventListener(name, fn, options);
         cleanups.push(() => target?.removeEventListener(name, fn, options));
@@ -232,7 +234,9 @@ async function startSerialPlotterApplication() {
     let batchingWorkspace = false, workspaceChanged = false;
     let workspaceSyncPending = null, workspaceSyncRequested = false;
     let workspaceScope = null, workspaceScopeDirty = false, historyScopeWaiter = null;
+    const workspaceKnownColumns = new Map();
     const historySources = new Set(), historyChannels = new Set();
+    const pendingVisibilityHistory = new Set();
     function publishWorkspaceChange() {
         if (!workspaceChanged || disposed) return;
         workspaceChanged = false;
@@ -256,7 +260,7 @@ async function startSerialPlotterApplication() {
     listen(document, 'visibilitychange', () => { syncCaptureVisibility(); wakeWorkspacePump(); });
     listen(window, 'focus', wakeWorkspacePump);
     function scheduleWorkspaceChannelPump(delay = 0) {
-        if (disposed || visibilityCutoff || python?.replaying ||
+        if (disposed || visibilityCutoff || python?.replaying && (!python.replayPendingStreams || pauseDrain) ||
             service.paused && !pauseDrain && !replayWorkspace && !alignmentReplay && !workspaceScopeDirty) return;
         if (delay === 0 && workspaceSyncPending) {
             workspaceSyncRequested = true;
@@ -284,12 +288,56 @@ async function startSerialPlotterApplication() {
             return workspaceColumns ? [{ ...connection, workspaceColumns }] : [];
         });
     }
+    function workspaceAlignmentSource({ dataEngine: engine }) {
+        if (engine.mode === 'Raw_Data') return null;
+        return engine.mode === 'Self_Defined_Frame' ? engine.recordsSource : engine.pcmSource ?? engine.arraySource;
+    }
+    function workspaceReplayCutoff(inputs, cutoff) {
+        const pendingStreams = python.replayPendingStreams;
+        if (!pendingStreams) return -Infinity;
+        for (const { adapter, capture } of inputs) {
+            const source = workspaceAlignmentSource(capture);
+            if (!source) continue;
+            if (source.rebuilding) return -Infinity;
+            if (!pendingStreams.has(adapter?.stream) && !capture.hasPendingBackendProjection(source)) continue;
+            const { frames } = source;
+            if (!frames.length || frames.timestampsMonotonic === false) return -Infinity;
+            // Keep the newest millisecond unsealed until the rest of its capture batch can be replayed.
+            const through = frames.timestampAt(frames.length - 1) - 1;
+            if (!Number.isFinite(through)) return -Infinity;
+            cutoff = Math.min(cutoff, through);
+        }
+        return cutoff;
+    }
     function expandsWorkspaceScope(scope, previous) {
         for (const [id, columns] of scope) {
             const priorColumns = previous?.get(id);
             if (!priorColumns || [...columns].some(channel => !priorColumns.has(channel))) return true;
         }
         return false;
+    }
+    function rememberWorkspaceScope(scope) {
+        workspaceScope = scope;
+        for (const [id, columns] of scope) {
+            if (!workspaceKnownColumns.has(id)) workspaceKnownColumns.set(id, new Set());
+            const known = workspaceKnownColumns.get(id);
+            for (const column of columns) known.add(column);
+        }
+    }
+    function startWorkspaceWidgetBindings() {
+        if (restoring || !workspaceScope) return;
+        const history = workspaceChannels.requiredColumns([], historySources,
+            [...historyChannels, ...pendingVisibilityHistory, ...(alignmentReplay?.visibilityHistory ?? [])]);
+        const added = new Map();
+        for (const [id, columns] of workspaceAlignmentScope()) {
+            const known = workspaceKnownColumns.get(id), historical = history.get(id);
+            const fresh = [...columns].filter(column => !known?.has(column) && !historical?.has(column));
+            if (fresh.length) added.set(id, new Set(fresh));
+        }
+        if (!added.size) return;
+        const time = service.wallNow();
+        workspaceChannels.startLiveColumns(added, time);
+        alignmentReplay?.capture.startLiveColumns(added, time);
     }
     function scheduleWorkspaceScopeCheck() {
         if (!workspaceChannels.mappings.length) return;
@@ -307,19 +355,42 @@ async function startSerialPlotterApplication() {
         setTaskProgress('alignment');
         resolveHistoryScope(false);
     }
-    function restartAlignmentReplay(settings, scoped = false) {
+    function restartAlignmentReplay(settings, scoped = false, visibilityHistory = alignmentReplay?.visibilityHistory ?? new Set()) {
         const capture = workspaceChannels.createAlignmentReplay(settings, scoped);
+        for (const channel of visibilityHistory) capture.numericSource.frames.liveStarts.delete(channel);
         if (alignmentReplay) void workspaceSync?.dispose(alignmentReplay.capture).catch(report);
         alignmentReplay?.capture.dispose();
-        alignmentReplay = { epoch: workspaceChannels.epoch, definitions: workspaceChannels.settings.channelDefinitions, capture, scoped };
-        setTaskProgress('alignment', scoped ? '正在对齐新绑定来源的历史' : '正在按新时基重新对齐保留历史');
+        const label = !scoped ? '正在按新时基重新对齐保留历史' : visibilityHistory.size
+            ? '正在补齐显示通道的历史' : '正在对齐新绑定来源的历史';
+        alignmentReplay = { epoch: workspaceChannels.epoch, definitions: workspaceChannels.settings.channelDefinitions,
+            capture, scoped, visibilityHistory, label };
+        setTaskProgress('alignment', label);
+    }
+    function workspaceVisibilityHistory(scope, previous, inputs) {
+        if (!pendingVisibilityHistory.size) return [];
+        const capture = alignmentReplay?.capture ?? workspaceChannels;
+        const retained = new Set(alignmentScanTargets(inputs, capture).map(({ id }) => id));
+        const { liveStarts } = capture.numericSource.frames;
+        const requests = [...pendingVisibilityHistory].filter(channel => {
+            const { sourceId, number } = workspaceChannels.mappings[channel];
+            return scope.get(sourceId)?.has(number - 1) &&
+                (liveStarts.has(channel) || retained.has(sourceId) && !previous?.get(sourceId)?.has(number - 1));
+        });
+        pendingVisibilityHistory.clear();
+        return requests;
+    }
+    function workspaceScopeWithRetainedColumns(scope) {
+        // The replay replaces the table, including traces that other widgets have since hidden.
+        const retained = new Map(scope);
+        for (const [id, columns] of workspaceKnownColumns)
+            retained.set(id, new Set([...(scope.get(id) ?? []), ...columns]));
+        return retained;
     }
     function alignmentScanTargets(inputs, replay) {
         const mappedSources = new Set(replay.mappings.map(entry => entry.sourceId));
         return inputs.flatMap(({ settings, capture }) => {
-            const engine = capture.dataEngine;
-            if (!mappedSources.has(settings.id) || engine.mode === 'Raw_Data') return [];
-            const source = engine.mode === 'Self_Defined_Frame' ? engine.recordsSource : engine.pcmSource ?? engine.arraySource;
+            if (!mappedSources.has(settings.id)) return [];
+            const source = workspaceAlignmentSource(capture);
             if (!source || source.rebuilding || !source.frames.length) return [];
             const frames = source.frames;
             return [{ id: settings.id, source, first: frames.frameOrdinalAt(Math.max(0, frames.length - replay.capacity)),
@@ -341,7 +412,7 @@ async function startSerialPlotterApplication() {
             total += count - skipped;
         }
         const label = caughtUp ? '时基重新对齐等待有效样点' : done && done === total
-            ? '正在生成对齐结果' : alignmentReplay.scoped ? '正在对齐新绑定来源的历史' : '正在按新时基重新对齐保留历史';
+            ? '正在生成对齐结果' : alignmentReplay.label;
         setTaskProgress('alignment', label, total ? done / total : null, total ? itemsProcessed(done, total, '帧') : '');
     }
     function realignWorkspaceChannels(sourceId) {
@@ -373,7 +444,8 @@ async function startSerialPlotterApplication() {
             scanning ? done / total : null, scanning ? itemsProcessed(done, total, '帧') : '');
     }
     async function pumpWorkspaceChannels(firstPauseBatch = false) {
-        if (disposed || visibilityCutoff || python?.replaying || pauseDrain && !pauseDrain.targets) return;
+        if (disposed || visibilityCutoff || python?.replaying && (!python.replayPendingStreams || pauseDrain) ||
+            pauseDrain && !pauseDrain.targets) return;
         const remote = workspaceSync && python.session && python.supportsAnalysis({ kind: 'workspace-sync' });
         if (remote && (python.state !== 'bound' || workspaceSyncPending)) {
             if (workspaceSyncPending && firstPauseBatch) workspaceSyncRequested = true;
@@ -382,8 +454,8 @@ async function startSerialPlotterApplication() {
         if (alignmentReplay && alignmentReplay.epoch !== workspaceChannels.epoch) cancelAlignmentReplay();
         if (pauseDrain && (!workspaceChannels.mappings.length || pauseDrain.epoch !== workspaceChannels.epoch)) finishPauseDrain();
         if (!workspaceChannels.mappings.length) return;
-        const scope = workspaceAlignmentScope(), inputs = workspaceAlignmentInputs(scope);
-        const cutoff = service.paused ? Infinity : Date.now(), drain = pauseDrain;
+        let scope = workspaceAlignmentScope(), inputs = workspaceAlignmentInputs(scope);
+        const drain = pauseDrain;
         let next;
         const pendingRequest = remote ? {} : null;
         if (pendingRequest) workspaceSyncPending = pendingRequest;
@@ -392,13 +464,28 @@ async function startSerialPlotterApplication() {
             if (alignmentReplay && alignmentReplay.definitions !== workspaceChannels.settings.channelDefinitions)
                 restartAlignmentReplay(undefined, alignmentReplay.scoped);
             const previous = alignmentReplay?.scope ?? workspaceScope;
+            const visibility = workspaceVisibilityHistory(scope, previous, inputs);
             const expanding = previous && expandsWorkspaceScope(scope, previous);
-            if (expanding && (alignmentReplay?.scope || !alignmentReplay && (service.paused || workspaceChannels.numericSource.frames.active)))
-                restartAlignmentReplay(alignmentReplay?.capture.settings, alignmentReplay?.scoped ?? true);
+            const needsHistory = expanding && !alignmentReplay && (service.paused || workspaceChannels.numericSource.frames.active) &&
+                expandsWorkspaceScope(workspaceChannels.requiredColumns([], historySources, historyChannels), previous);
+            if (visibility.length || expanding && (alignmentReplay?.scope || needsHistory))
+                restartAlignmentReplay(alignmentReplay?.capture.settings, alignmentReplay?.scoped ?? true,
+                    new Set([...(alignmentReplay?.visibilityHistory ?? []), ...visibility]));
+            if (alignmentReplay?.visibilityHistory.size) {
+                scope = workspaceScopeWithRetainedColumns(scope);
+                inputs = workspaceAlignmentInputs(scope);
+            }
+            const restoringCapture = python?.replaying;
+            const now = service.paused ? Infinity : Date.now();
+            const cutoff = restoringCapture ? workspaceReplayCutoff(inputs, now) : now;
+            if (cutoff === -Infinity) return;
             workspaceScopeDirty = false;
-            if (service.paused && !drain && !replayWorkspace && !alignmentReplay) return;
+            if (service.paused && !drain && !replayWorkspace && !alignmentReplay) {
+                rememberWorkspaceScope(scope);
+                return;
+            }
             if (!inputs.length && !alignmentReplay) {
-                workspaceScope = scope;
+                rememberWorkspaceScope(scope);
                 replayWorkspace = false;
                 finishPauseDrain();
                 resolveHistoryScope(true);
@@ -413,11 +500,11 @@ async function startSerialPlotterApplication() {
                 alignmentReplay.targets ??= alignmentScanTargets(inputs, replay);
                 if (drain && scopeChanged) drain.targets = capture.alignmentTargets(inputs);
             } else {
-                workspaceScope = scope;
+                rememberWorkspaceScope(scope);
             }
             if (remote) {
                 workspaceSync.attach?.(capture);
-                next = await workspaceSync.collect(capture, inputs, cutoff, { boundaries: drain?.targets });
+                next = await workspaceSync.collect(capture, inputs, cutoff, { boundaries: drain?.targets, replay: restoringCapture });
                 if (disposed || python.state !== 'bound' || replay && alignmentReplay?.capture !== replay) return;
             } else {
                 // Drain more than one bounded batch when there is backlog, then yield to receive and paint.
@@ -429,12 +516,12 @@ async function startSerialPlotterApplication() {
                     ++batches < (firstPauseBatch ? 1 : 8) && performance.now() < deadline);
             }
             const pending = Number.isFinite(next);
-            const caughtUp = !pending || next > cutoff;
+            const caughtUp = (!pending || next > cutoff) && !restoringCapture;
             if (replay) {
                 if (caughtUp && (alignmentReplay.scoped || replay.numericSource.frames.length || !workspaceChannels.numericSource.frames.length)) {
                     workspaceChannels.finishAlignmentReplay(replay);
                     if (remote) workspaceSync.adopt?.(replay, workspaceChannels);
-                    workspaceScope = scope;
+                    rememberWorkspaceScope(scope);
                     alignmentReplay = null; setTaskProgress('alignment');
                     tools?.invalidate();
                     resolveHistoryScope(true);
@@ -445,7 +532,8 @@ async function startSerialPlotterApplication() {
                 else finishPauseDrain();
             }
             replayWorkspace = replayWorkspace && pending;
-            if (pending) scheduleWorkspaceChannelPump(Math.max(0, Math.min(1000, next - cutoff)));
+            if (pending && (!restoringCapture || next <= cutoff))
+                scheduleWorkspaceChannelPump(Math.max(0, Math.min(1000, next - cutoff)));
         } catch (error) {
             if (remote && python.state !== 'bound') return;
             cancelAlignmentReplay();
@@ -468,17 +556,21 @@ async function startSerialPlotterApplication() {
     const { isSerialConnectionMode } = S.WidgetConfig;
     const microphoneHub = new S.MicrophoneHub();
     python = new S.PythonBackendClient({ onState: pythonStatusChanged });
+    python.onCaptureDelivery = () => {
+        const { frames } = (alignmentReplay?.capture ?? workspaceChannels).numericSource;
+        if (frames.active && frames.definitions.some(item => item.type === 'formula')) scheduleWorkspaceChannelPump();
+    };
     const workspaceSync = python && S.WorkspaceSyncClient ? new S.WorkspaceSyncClient(python) : null;
     workspaceSync?.attach(workspaceChannels);
     if (python) python.onCaptureReplay = progress => {
         if (disposed) return;
         const total = progress && progress.processed + progress.pending;
-        setTaskProgress('backend-replay', progress && '正在恢复后端采集历史',
+        setTaskProgress('backend-replay', progress && (progress.freshCapture ? '正在接收新采样' : '正在恢复后端采集历史'),
             total ? progress.processed / total : null, progress ? itemsProcessed(progress.processed, total, '批') : '');
         if (!progress) {
             configureBackendHistory();
             scheduleSourceUi();
-        }
+        } else scheduleWorkspaceChannelPump();
     };
     service.numericBatchDecoder = python;
     service.workerPool.backend = python;
@@ -490,6 +582,10 @@ async function startSerialPlotterApplication() {
     const unavailableTransport = { onStatusChange() {}, async disconnect() {} };
     const primaryFields = { mode: 'connType', name: 'serialName', baudRate: 'serialBaud', dataBits: 'serialData',
         stopBits: 'serialStop', parity: 'serialParity', host: 'netHost', port: 'netPort', localPort: 'netLocalPort' };
+    const numericTransport = settings => settings?.mode === 'microphone' || settings?.mode === 'probe';
+    function setNumericTransport(engine, settings, channels = S.WidgetConfig.probeChannelCount(settings) ?? settings.microphoneChannels) {
+        engine.setAudioInput(numericTransport(settings), channels, settings.mode);
+    }
     function currentConnectionSettings(settings, legacyPaths) {
         if (!isSerialConnectionMode(settings.mode)) return settings;
         return { ...settings, mode: 'serial',
@@ -504,11 +600,11 @@ async function startSerialPlotterApplication() {
         }), ...(settings.mode === 'microphone' && {
             microphoneDeviceId: globals.microphoneDeviceId, microphoneChannels: Number(globals.microphoneChannels),
             audioKind: globals.audioKind, audioDeviceId: globals.audioDeviceId
-        }) }, legacyPaths);
+        }), ...(settings.mode === 'probe' && S.WidgetConfig.normalizeProbeSettings(globals.probeSettings ?? {})) }, legacyPaths);
     }
     const primarySource = { adapter: createTransport(globals.connType, true), capture: service,
         connected: false, pending: false, error: '', bindingMessage: '', settings: primaryConnectionSettings() };
-    dataEngine.setAudioInput(globals.connType === 'microphone', primarySource.settings.microphoneChannels);
+    setNumericTransport(dataEngine, primarySource.settings);
     let connectionBusy = false;
     function orderedConnections() {
         const { order } = connectionView.navigationSettings();
@@ -550,7 +646,7 @@ async function startSerialPlotterApplication() {
     function showTimebaseFields(panel, source = panel.source()) {
         const { timebase, sampling } = panel;
         const mode = timebase?.mode.value ?? workspaceChannels.timebases[source?.settings.id]?.mode;
-        const audio = source?.settings.mode === 'microphone';
+        const audio = numericTransport(source?.settings);
         if (timebase) {
             timebase.mode.disabled = audio;
             timebase.fixed.hidden = audio || mode !== 'fixed';
@@ -589,6 +685,19 @@ async function startSerialPlotterApplication() {
         el(panel.feedbackId).classList.toggle('is-error', error);
         status(panel.feedbackId, message);
     }
+    function pendingSourceSettings(engine) {
+        const items = [], source = dialogAlignment.currentSource;
+        if (source?.capture.dataEngine === engine) {
+            const draft = dialogAlignment.drafts.get(source.settings.id);
+            const labels = { 'serial-config-offset': '对齐偏移', 'channel-timebase-mode': '时间基准',
+                'channel-timebase-rate': '来源帧率', 'channel-grid-method': '欠采样恢复策略',
+                'channel-resync-enabled': '自动重新同步', 'channel-resync-delay': '延迟阈值',
+                'channel-resync-batches': '连续批次数', 'channel-resync-confirmation': '确认时间' };
+            for (const id of Object.keys(draft ?? {})) if (labels[id]) items.push(labels[id]);
+        }
+        if (Number(el('max-raw-frame-bytes').value) !== globals.maxRawFrameBytes) items.push('原始帧分段上限');
+        return items;
+    }
     function renderAlignmentTimebase(panel, source = panel.source(), changed = panel) {
         panel.currentSource = source;
         const { timebase, sampling } = panel;
@@ -596,7 +705,7 @@ async function startSerialPlotterApplication() {
         if (timebase && changed.timebase) {
             timebase.offset.disabled = !source || source === primarySource;
             timebase.offset.value = String(source?.settings.timeOffsetMs ?? 0);
-            timebase.mode.value = source?.settings.mode === 'microphone' ? 'audio' : timing.mode;
+            timebase.mode.value = source?.settings.mode === 'probe' ? 'probe' : source?.settings.mode === 'microphone' ? 'audio' : timing.mode;
             timebase.rate.value = String(timing.sampleRate);
         }
         if (sampling && changed.sampling) {
@@ -607,6 +716,12 @@ async function startSerialPlotterApplication() {
             sampling.method.value = workspaceChannels.methods[source?.settings.id] ?? 'hold';
         }
         if (timebase && changed.timebase || sampling && changed.sampling) setTimingFeedback(panel);
+        if (panel.drafts) {
+            panel.appliedValues ??= new Map();
+            const remember = field => panel.appliedValues.set(field.id, field.type === 'checkbox' ? field.checked : field.value);
+            if (changed.timebase) [timebase.offset, timebase.mode, timebase.rate].forEach(remember);
+            if (changed.sampling) [sampling.resync, sampling.delay, sampling.batches, sampling.confirmation, sampling.method].forEach(remember);
+        }
         const draft = panel.drafts?.get(source?.settings.id);
         for (const [id, { property, value }] of Object.entries(draft ?? {}))
             el(id)[property] = value;
@@ -628,7 +743,7 @@ async function startSerialPlotterApplication() {
         const id = source.settings.id, saved = workspaceChannels.timebases[id];
         const previous = S.normalizeSourceTimebase(saved);
         const { timebase, sampling } = panel;
-        const audio = source.settings.mode === 'microphone';
+        const audio = numericTransport(source.settings);
         const mode = audio ? previous.mode : timebase?.mode.value ?? previous.mode, fixed = !audio && mode === 'fixed';
         const resyncEnabled = fixed && sampling ? sampling.resync.checked : previous.resyncEnabled;
         const resyncActive = fixed && resyncEnabled && sampling;
@@ -702,7 +817,10 @@ async function startSerialPlotterApplication() {
                 if (view.source() === source) renderAlignmentTimebase(view, source, panel);
             }
             connectionView.refresh(source); tools?.invalidate(); saveSoon();
-            if (panel.picker) setTimingFeedback(panel, '设置已应用');
+            if (panel.picker) {
+                setTimingFeedback(panel, '设置已应用');
+                if (engineView?.engine === source.capture.dataEngine) engineView.status();
+            }
             return true;
         } catch (error) { setTimingFeedback(panel, error.message, true); return false; }
     }
@@ -715,19 +833,20 @@ async function startSerialPlotterApplication() {
         if (!id || !['INPUT', 'SELECT'].includes(target.tagName)) return;
         const property = target.type === 'checkbox' ? 'checked' : 'value';
         const draft = dialogAlignment.drafts.get(id) ?? {};
-        draft[target.id] = { property, value: target[property] };
+        if (dialogAlignment.appliedValues?.get(target.id) === target[property]) delete draft[target.id];
+        else draft[target.id] = { property, value: target[property] };
         dialogAlignment.drafts.set(id, draft);
-        setTimingFeedback(dialogAlignment, '时间对齐与同步采样待应用');
+        setTimingFeedback(dialogAlignment);
+        engineView.status();
     });
     for (const panel of sidebarPanels) {
-        S.bindAutoApply(panel.container, () => commitAlignment(panel, panel.currentSource), listen);
-        for (const event of ['input', 'change']) listen(panel.container, event, ({ target }) => {
-            if (target !== panel.picker) setTimingFeedback(panel);
-        });
-        // The change handler applies the previous draft while Enter stays available to the picker.
-        listen(panel.picker, 'keydown', event => {
-            if (event.key === 'Enter') event.stopPropagation();
-        });
+        const { timebase, sampling } = panel;
+        const fields = timebase ? [timebase.offset, timebase.mode, timebase.rate]
+            : [sampling.method, sampling.resync, sampling.delay, sampling.batches, sampling.confirmation];
+        for (const field of fields) {
+            listen(field, 'input', () => setTimingFeedback(panel));
+            S.bindSettingField(field, () => commitAlignment(panel, panel.currentSource), listen);
+        }
         listen(panel.picker, 'change', () => {
             const previous = panel.currentSource;
             if (previous && !commitAlignment(panel, previous)) {
@@ -760,6 +879,57 @@ async function startSerialPlotterApplication() {
         for (const id of ['engine-parsing', 'engine-raw-records']) for (const badge of el(id).querySelectorAll('.scope-badge'))
             badge.textContent = multiple && badge.getAttribute('data-global-scope') === null ? '来源共用' : '全局共用';
     }
+    const deleteConfirmation = setupDeleteConfirmation();
+    function setupDeleteConfirmation() {
+        const dialog = el('widget-delete-dialog'), heading = el('widget-delete-heading'), message = el('widget-delete-message');
+        let pending = null;
+        function cancel(target) {
+            if (target && pending?.target !== target) return;
+            pending = null;
+            if (dialog.open) dialog.close();
+        }
+        listen(el('widget-delete-cancel'), 'click', () => cancel());
+        listen(dialog, 'cancel', event => { event.preventDefault(); cancel(); });
+        listen(dialog, 'close', () => { if (!dialog.open) pending = null; });
+        listen(el('widget-delete-confirm'), 'click', () => {
+            if (!dialog.open) return;
+            const onConfirm = pending?.onConfirm;
+            cancel();
+            onConfirm?.();
+        });
+        return {
+            request(target, title, text, onConfirm) {
+                if (disposed || dialog.open) return false;
+                pending = { target, onConfirm };
+                heading.textContent = title; message.textContent = text;
+                dialog.showModal();
+                return true;
+            },
+            cancel
+        };
+    }
+    function canRemoveConnectionSource(source) {
+        if (connectionSources.get(source.settings.id) !== source || source.connected || source.pending || connectionBusy) return false;
+        if ([...widgets.widgets.values()].some(widget => widget.capture === source.capture)) {
+            source.error = '仍有控件使用该来源，请先更改控件的接收来源。';
+            connectionView.refresh(source);
+            return false;
+        }
+        return true;
+    }
+    function removeConnectionSource(source) {
+        if (!canRemoveConnectionSource(source)) return;
+        try {
+            const mappings = workspaceChannels.mappings.filter(entry => entry.sourceId !== source.settings.id);
+            if (mappings.length !== workspaceChannels.mappings.length) {
+                applyWorkspaceMappings(prepareWorkspaceMappings(mappings));
+                scheduleWorkspaceReplay();
+            }
+        } catch (error) { source.error = error.message; connectionView.refresh(source); return; }
+        delete workspaceChannels.methods[source.settings.id];
+        dialogAlignment.drafts.delete(source.settings.id);
+        dropConnectionSource(source); applyCaptureQuotas(); refreshConnectionChoices(); syncConnection(); saveSoon();
+    }
     const connectionView = new S.SerialSourceView(el('serial-source-list'), {
         dialog: el('serial-config-dialog'),
         onNavigationChange(change) {
@@ -775,6 +945,7 @@ async function startSerialPlotterApplication() {
         onDialogChange(open) {
             if (open && engineView && connectionView.selectedSource) engineView.setEngine(connectionView.selectedSource.capture.dataEngine);
             if (open && connectionView.selectedSource?.settings.mode === 'microphone') void refreshMicrophones(false);
+            if (open && connectionView.selectedSource?.settings.mode === 'probe') probeView.sync(true);
             const slot = open ? el('dialog-task-slot') : workspaceTaskSlot;
             if (taskProgress.parentElement !== slot) slot.append(taskProgress);
             syncTaskProgressVisibility();
@@ -793,22 +964,10 @@ async function startSerialPlotterApplication() {
             connectionView.restoreEnginePosition(connectionView.enginePositions.get(source.settings.id), focus, tab);
         },
         onRemove(source) {
-            if (source.connected || source.pending || connectionBusy) return;
-            if ([...widgets.widgets.values()].some(widget => widget.capture === source.capture)) {
-                source.error = '仍有控件使用该来源，请先更改控件的接收来源。'; connectionView.refresh(source); return;
-            }
-            if (source.capture.history.endByte > source.capture.history.startByte &&
-                !window.confirm('删除「' + source.settings.name + '」及其接收记录？')) return;
-            try {
-                const mappings = workspaceChannels.mappings.filter(entry => entry.sourceId !== source.settings.id);
-                if (mappings.length !== workspaceChannels.mappings.length) {
-                    applyWorkspaceMappings(mappings);
-                    scheduleWorkspaceReplay();
-                }
-            } catch (error) { source.error = error.message; connectionView.refresh(source); return; }
-            delete workspaceChannels.methods[source.settings.id];
-            dialogAlignment.drafts.delete(source.settings.id);
-            dropConnectionSource(source); applyCaptureQuotas(); refreshConnectionChoices(); syncConnection(); saveSoon();
+            if (!canRemoveConnectionSource(source)) return;
+            deleteConfirmation.request(source, '删除通讯来源',
+                `确定删除通讯来源“${source.settings.name}”吗？该来源的接收记录将一并删除。`,
+                () => removeConnectionSource(source));
         },
         onSelect(source) {
             renderAlignmentTimebase(dialogAlignment, source);
@@ -828,6 +987,7 @@ async function startSerialPlotterApplication() {
                 globals.audioKind = settings.audioKind; globals.audioDeviceId = settings.audioDeviceId;
             }
             if (isSerialConnectionMode(settings.mode)) globals.pythonSerialPath = settings.pythonSerialPath ?? '';
+            if (settings.mode === 'probe') globals.probeSettings = S.WidgetConfig.normalizeProbeSettings(settings);
             if (settings.mode === 'tcp-server') globals.netLocalPort = '';
             replaceConnectionSettings(source, primaryConnectionSettings());
         } else {
@@ -904,6 +1064,11 @@ async function startSerialPlotterApplication() {
         const normalize = source === primarySource ? S.WidgetConfig.normalizeConnectionSettings : S.WidgetConfig.normalizeConnectionSource;
         return normalize(settings);
     }
+    const probeView = new S.ProbeSourceView({ el, listen, selected: () => connectionView.selectedSource, backend: () => python,
+        save(source, settings) {
+            saveConnectionSettings(source, normalizeSourceConnection(source, settings));
+            saveSoon();
+        } });
     function connectionPortOrDefault(value, fallback) {
         try { S.parsePort(value); return value; }
         catch { return fallback; }
@@ -938,7 +1103,7 @@ async function startSerialPlotterApplication() {
             settings.microphoneChannels = Number(globals.microphoneChannels);
             settings.audioKind = globals.audioKind; settings.audioDeviceId = globals.audioDeviceId;
         }
-        if (mode !== 'microphone' && !isSerialConnectionMode(mode)) {
+        if (!numericTransport(settings) && !isSerialConnectionMode(mode)) {
             settings.port = connectionPortOrDefault(settings.port, netPort);
             if (mode !== 'tcp-server') settings.host = settings.host?.trim() || netHost;
             if (mode === 'udp') settings.localPort = connectionPortOrDefault(settings.localPort, netLocalPort);
@@ -972,6 +1137,7 @@ async function startSerialPlotterApplication() {
             const parsingChanged = !engine.audioInput && Boolean(engine.config.draft);
             if (validateOnly) {
                 if (parsingChanged) engineView.validate();
+                else prepareAutomaticWorkspaceMappings(source.capture, metadata);
                 engineView.status('草稿校验通过；点击「应用设置」生效');
                 return;
             }
@@ -979,6 +1145,7 @@ async function startSerialPlotterApplication() {
             el('engine-validate').disabled = el('engine-apply').disabled = true;
             if (parsingChanged && !await engineView.apply()) return;
             if (!isCurrentConnection(source, revision)) return;
+            const mappings = prepareAutomaticWorkspaceMappings(source.capture, metadata);
             engineView.commitRebuildHistory(engine, rebuild);
             if (!commitAlignment(dialogAlignment, source, timing))
                 throw new Error(el(dialogAlignment.feedbackId).textContent);
@@ -986,6 +1153,9 @@ async function startSerialPlotterApplication() {
             if (connectionView.selectedSource === source) renderAlignmentTimebase(dialogAlignment, source);
             engineView.channels.commitMetadata(source.capture, metadata);
             if (rawLimit !== globals.maxRawFrameBytes) applyRawFrameLimit(rawLimit);
+            const mappingChanged = updateAutomaticWorkspaceMappings(mappings);
+            if (mappingChanged) await mappingChanged;
+            if (!isCurrentConnection(source, revision)) return;
             tools?.invalidate();
             saveSoon();
             if (connectionView.selectedSource === source) engineView.status('设置已应用');
@@ -1034,13 +1204,28 @@ async function startSerialPlotterApplication() {
         const source = { settings, adapter, capture, connected: false, pending: false, error: '', bindingMessage: '' };
         connectionSources.set(settings.id, source);
         const engine = new S.DataEngine(capture, settings.engine, local, { onProgress: showProgress });
-        engine.setAudioInput(settings.mode === 'microphone', settings.microphoneChannels);
+        setNumericTransport(engine, settings);
         capture.pause(service.paused);
         watchTransport(source, adapter);
         connectionView.add(source);
         return source;
     }
     function allConnections() { return [primarySource, ...connectionSources.values()]; }
+
+    function linkedRawChannel(capture, channel) {
+        if (channel.type !== 'raw') return null;
+        if (capture === workspaceChannels) {
+            const mapping = workspaceChannels.mappings[channel.number - 1];
+            if (!mapping) return null;
+            const source = mapping.sourceId === 'primary' ? primarySource : connectionSources.get(mapping.sourceId);
+            return source ? { capture: source.capture, key: mapping.channelId } : null;
+        }
+        const source = allConnections().find(entry => entry.capture === capture);
+        if (!source) return null;
+        const index = workspaceChannels.mappings.findIndex(mapping =>
+            mapping.sourceId === source.settings.id && mapping.channelId === channel.id);
+        return index >= 0 ? { capture: workspaceChannels, key: index + 1 } : null;
+    }
 
     function renderWorkspaceChannelRanges() {
         const ranges = new Map();
@@ -1066,64 +1251,128 @@ async function startSerialPlotterApplication() {
         el('workspace-hold-ms').value = String(workspaceChannels.holdMs);
         el('workspace-rebuild-sync-history').checked = workspaceChannels.rebuildSyncHistory;
         el('workspace-channel-panel').hidden = !workspaceChannels.mappings.length;
+        status('workspace-channel-status', '已映射 ' + workspaceChannels.mappings.length + ' 路原始通道');
         workspaceChannelView.refresh();
     }
 
-    function applyWorkspaceMappings(mappings, legacy = []) {
+    function prepareWorkspaceMappings(mappings, legacy = []) {
         if (!mappings.length && [...widgets.widgets.values()].some(widget => widget.capture === workspaceChannels))
             throw new Error('仍有控件使用全局通道，请先更改其接收来源');
-        const local = workspaceChannels.dataEngine.globals;
         const plan = S.planWorkspaceChannels(workspaceChannels.settings, mappings, legacy);
-        const { channelNames, channelColors, channelDefinitions } = plan.globals;
+        const names = new Set();
+        for (const name of plan.globals.channelNames) {
+            const normalized = S.normalizeChannelName(name);
+            if (names.has(normalized)) throw Object.assign(new Error(`全局通道名称「${name}」重复，请先修改重名通道`),
+                { duplicateChannelName: normalized });
+            names.add(normalized);
+        }
+        return plan;
+    }
+
+    function applyWorkspaceMappings(plan) {
+        const local = workspaceChannels.dataEngine.globals;
+        const { mappings, channelNames, channelColors, channelDefinitions } = plan.globals;
+        workspaceScope = null;
+        workspaceKnownColumns.clear();
+        pendingVisibilityHistory.clear();
         workspaceChannels.configure(plan.globals, () => widgets.commitChannelRemap({
             globals: { channelsCount: String(Math.max(1, mappings.length)), channelNames, channelColors, channelDefinitions, channelRecords: [] },
             numberMap: plan.numberMap, previous: local.channelDefinitions, previousRawCount: local.channelsCount, capture: workspaceChannels
         }));
         applyCaptureQuotas(); renderWorkspaceChannels(); widgets.rebindEngineSources(workspaceChannels);
-        if (widgets.active) widgets.activate(widgets.active.id);
+        if (widgets.active?.capture === workspaceChannels) widgets.activate(widgets.active.id);
         saveSoon();
     }
 
-    listen(el('workspace-channel-auto-map'), 'click', async () => {
-        const button = el('workspace-channel-auto-map');
-        if (button.disabled) return;
-        button.disabled = true;
-        try {
-            const mappings = [], legacy = [];
-            for (const { settings, capture } of orderedConnections()) {
-                const engine = capture.dataEngine, local = engine.globals;
-                if (engine.mode === 'Raw_Data') continue;
-                for (const entry of widgets.getChannelRegistry(capture).getChannels()) if (entry.type === 'raw' &&
-                    engine.isMappedRawChannel(entry.number - 1))
-                    mappings.push({ sourceId: settings.id, channelId: entry.id, number: entry.number, name: entry.name,
-                        color: widgets.channelColor(entry.number - 1, local.channelColors) });
-                if (!workspaceChannels.mappings.length) legacy.push({ id: settings.id,
-                    definitions: local.channelDefinitions, names: local.channelNames, colors: local.channelColors });
+    function prepareAutomaticWorkspaceMappings(editedCapture, edits) {
+        const current = workspaceChannels.mappings;
+        const drafts = new Map(edits);
+        const mappings = [], legacy = [];
+        for (const { settings, capture } of orderedConnections()) {
+            const engine = capture.dataEngine, globals = engine.globals;
+            if (engine.mode === 'Raw_Data' || settings.mode === 'probe' && !settings.probeVariables?.length) continue;
+            const entries = widgets.getChannelRegistry(capture).getChannels();
+            for (const entry of entries) if (entry.type === 'raw' &&
+                engine.isMappedRawChannel(entry.number - 1)) {
+                const draft = capture === editedCapture ? drafts.get(entry.id) : undefined;
+                mappings.push({ sourceId: settings.id, channelId: entry.id, number: entry.number,
+                    name: draft?.name === undefined ? entry.name : S.normalizeChannelName(draft.name),
+                    color: draft?.color ?? widgets.channelColor(entry.number - 1, globals.channelColors) });
             }
-            if (!mappings.length) throw new Error('请先配置至少一路数值来源，例如设备麦克风、数组或自定义帧');
-            applyWorkspaceMappings(mappings, legacy);
-            el('workspace-channel-status').classList.remove('is-error');
-            const mapped = '已映射 ' + mappings.length + ' 路原始通道';
-            status('workspace-channel-status', mapped + '，正在清空采集缓冲');
-            const cleared = await clearCaptureBuffers();
-            status('workspace-channel-status', mapped + '，' + cleared);
-        } catch (error) {
-            el('workspace-channel-status').classList.add('is-error'); status('workspace-channel-status', error.message);
-        } finally { button.disabled = false; }
-    });
-    S.bindAutoApply(el('workspace-grid-settings'), () => {
-        const rate = el('workspace-sample-rate').value, hold = el('workspace-hold-ms').value;
+            if (!current.length) {
+                const names = [...globals.channelNames], colors = [...globals.channelColors];
+                if (capture === editedCapture) for (const entry of entries) {
+                    const draft = drafts.get(entry.id);
+                    if (draft?.name !== undefined) names[entry.number - 1] = S.normalizeChannelName(draft.name);
+                    if (draft?.color !== undefined) colors[entry.number - 1] = draft.color;
+                }
+                legacy.push({ id: settings.id, definitions: globals.channelDefinitions, names, colors });
+            }
+        }
+        if (mappings.length === current.length && mappings.every((entry, index) => {
+            const old = current[index];
+            return entry.sourceId === old.sourceId && entry.channelId === old.channelId && entry.number === old.number;
+        })) return null;
+        return prepareWorkspaceMappings(mappings, legacy);
+    }
+
+    function checkDraftMappingNames(capture, edits) {
+        const registry = widgets.getChannelRegistry(capture);
+        if (!edits.some(([key, { name }]) => {
+            const channel = registry.get(key);
+            return name !== channel.name && channel.type === 'raw' && !linkedRawChannel(capture, channel);
+        })) return new Map();
+        try { prepareAutomaticWorkspaceMappings(capture, edits); }
+        catch (error) {
+            if (error.duplicateChannelName !== undefined) return new Map(edits.filter(([, { name }]) =>
+                S.normalizeChannelName(name) === error.duplicateChannelName).map(([key]) => [key, error.message]));
+        }
+        return new Map();
+    }
+
+    function updateAutomaticWorkspaceMappings(plan) {
+        const revision = importRevision, feedback = el('workspace-channel-status');
+        if (!plan) {
+            if (feedback.classList.contains('is-error')) {
+                feedback.classList.remove('is-error');
+                status('workspace-channel-status', '已映射 ' + workspaceChannels.mappings.length + ' 路原始通道');
+            }
+            return;
+        }
         try {
-            if (!rate.trim() || !hold.trim()) throw new Error('请输入同步采样率和样点有效期');
-            const wait = el('workspace-wait-ms').value;
-            if (!wait.trim()) throw new Error('请输入最多等待时间');
+            applyWorkspaceMappings(plan);
+            feedback.classList.remove('is-error');
+            const mapped = '已映射 ' + plan.globals.mappings.length + ' 路原始通道';
+            status('workspace-channel-status', mapped + '，正在清空采集缓冲');
+            return clearCaptureBuffers().then(cleared => {
+                if (!disposed && importRevision === revision) status('workspace-channel-status', mapped + '，' + cleared);
+            }, reportMappingError);
+        } catch (error) {
+            reportMappingError(error);
+        }
+
+        function reportMappingError(error) {
+            if (!disposed && importRevision === revision) {
+                feedback.classList.add('is-error');
+                status('workspace-channel-status', error.message);
+            }
+            throw error;
+        }
+    }
+    function applyWorkspaceGrid(id, key) {
+        const input = el(id), feedback = el('workspace-grid-state');
+        const value = input.type === 'checkbox' ? input.checked : input.value.trim() ? Number(input.value) : NaN;
+        try {
             const { sampleRate, holdMs, waitMs, rebuildSyncHistory } = S.normalizeWorkspaceChannels({
-                ...workspaceChannels.settings, sampleRate: Number(rate), holdMs: Number(hold), waitMs: Number(wait),
-                rebuildSyncHistory: el('workspace-rebuild-sync-history').checked
+                ...workspaceChannels.settings, [key]: value
             });
             const gridChanged = sampleRate !== workspaceChannels.sampleRate || holdMs !== workspaceChannels.holdMs ||
                 waitMs !== workspaceChannels.waitMs;
-            if (!gridChanged && rebuildSyncHistory === workspaceChannels.rebuildSyncHistory) return;
+            if (!gridChanged && rebuildSyncHistory === workspaceChannels.rebuildSyncHistory) {
+                if (feedback.classList.contains('is-error')) status('workspace-grid-state', '');
+                feedback.classList.remove('is-error');
+                return;
+            }
             const grid = { sampleRate, holdMs, waitMs, rebuildSyncHistory };
             if (gridChanged && rebuildSyncHistory && workspaceChannels.mappings.length) {
                 restartAlignmentReplay({ ...workspaceChannels.settings, ...grid });
@@ -1133,11 +1382,14 @@ async function startSerialPlotterApplication() {
                 workspaceChannels.changeGridForFuture(grid);
             } else workspaceChannels.rebuildSyncHistory = rebuildSyncHistory;
             scheduleSourceUi();
-            status('workspace-grid-state', '同步表设置已应用'); el('workspace-grid-state').classList.remove('is-error'); saveSoon();
+            status('workspace-grid-state', '同步表设置已应用'); feedback.classList.remove('is-error'); saveSoon();
         } catch (error) {
-            el('workspace-grid-state').classList.add('is-error'); status('workspace-grid-state', error.message);
+            feedback.classList.add('is-error'); status('workspace-grid-state', error.message);
         }
-    }, listen);
+    }
+    for (const [id, key] of [['workspace-sample-rate', 'sampleRate'], ['workspace-hold-ms', 'holdMs'],
+        ['workspace-wait-ms', 'waitMs'], ['workspace-rebuild-sync-history', 'rebuildSyncHistory']])
+        S.bindSettingField(el(id), () => applyWorkspaceGrid(id, key), listen);
     function endConnectionStream(source) {
         source.connected = false;
         source.capture.endStream();
@@ -1151,8 +1403,8 @@ async function startSerialPlotterApplication() {
             adapter instanceof S.PythonSource && python.strictCaptureProjection ? python : null);
         adapter.onProjectionDrain?.(() => source.capture.waitForBackendProjections());
         adapter.setArrayFormatProvider?.(() => source.capture.backendArrayFormat(), () => source.capture.backendRawFormat(),
-            () => source.settings.mode === 'microphone' ? null : source.capture.dataEngine?.backendProtocolFormat(),
-            () => source.settings.mode === 'microphone' ? null : source.capture.backendRawFollowFormat());
+            () => numericTransport(source.settings) ? null : source.capture.dataEngine?.backendProtocolFormat(),
+            () => numericTransport(source.settings) ? null : source.capture.backendRawFollowFormat());
         adapter.onRestoreAudio?.(info => configureSourceAudio(source, info, importRevision));
         source.capture.onStreamBoundary = () => {
             if (current()) void adapter.refreshArrayFormat?.().catch(report);
@@ -1185,7 +1437,8 @@ async function startSerialPlotterApplication() {
         adapter.onProtocolIdle?.((packet, stamp) => boundary(stamp, () => source.capture.finishBackendProtocolIdle(packet, stamp)));
         adapter.onRawFollowIdle?.((follow, stamp) => boundary(stamp, () => source.capture.finishBackendRawFollow(follow, stamp)));
         adapter.onAudio?.((channels, timestamp, rate, timing) => {
-            if (canReceive(timestamp)) source.capture.receiveAudio(channels, timestamp, rate, timing);
+            const arrival = timing?.encoding === 'probe-f64' && timing.clock === 'mcu' ? timing.timing?.arrivedAt : timestamp;
+            if (canReceive(arrival)) source.capture.receiveAudio(channels, timestamp, rate, timing);
         });
         adapter.onStatusChange((connected, error, info) => {
             if (!current()) return;
@@ -1217,9 +1470,12 @@ async function startSerialPlotterApplication() {
     function replaceConnectionSettings(source, settings) {
         const previous = source.settings, adapter = source.adapter;
         const serial = isSerialConnectionMode(settings.mode);
-        const microphoneChanged = (settings.mode === 'microphone') !== (previous.mode === 'microphone');
+        const numericChanged = settings.mode !== previous.mode && (numericTransport(settings) || numericTransport(previous));
+        const variablesChanged = settings.mode === 'probe' && previous.mode === 'probe' &&
+            ['probeFingerprint', 'probeTarget', 'probeVariables']
+                .some(key => JSON.stringify(settings[key]) !== JSON.stringify(previous[key]));
         source.settings = settings;
-        if (settings.mode !== previous.mode && (serial || isSerialConnectionMode(previous.mode) || microphoneChanged)) {
+        if (settings.mode !== previous.mode && (serial || isSerialConnectionMode(previous.mode) || numericChanged)) {
             const wasConnected = source.connected;
             if (wasConnected) endConnectionStream(source);
             source.bindingMessage = '';
@@ -1232,9 +1488,13 @@ async function startSerialPlotterApplication() {
                 : ['mode', 'host', 'port', 'localPort'];
             if (source.connected && keys.some(key => previous[key] !== settings[key])) void adapter.disconnect();
         }
-        if (microphoneChanged) {
+        if (variablesChanged) {
+            source.capture.clear();
+            void source.adapter.forgetCapture?.().catch(report);
+        }
+        if (numericChanged || variablesChanged) {
             const engine = source.capture.dataEngine;
-            engine.setAudioInput(settings.mode === 'microphone', settings.microphoneChannels);
+            setNumericTransport(engine, settings);
             if (engineView?.engine === engine) {
                 engineView.syncInputKind();
                 engineView.channels.refresh();
@@ -1302,9 +1562,10 @@ async function startSerialPlotterApplication() {
                 rebuild: false, numberMap: expanded.numberMap
             });
         }
-        engine.setAudioInput(true, info.channels);
+        setNumericTransport(engine, source.settings, info.channels);
         engine.pcmSource.sampleRate.rate = info.sampleRate;
-        saveConnectionSettings(source, { ...source.settings, microphoneChannels: info.channels });
+        if (source.settings.mode === 'microphone')
+            saveConnectionSettings(source, { ...source.settings, microphoneChannels: info.channels });
         widgets.rebindEngineSources(source.capture);
         if (engineView.engine === engine) engineView.channels.refresh();
         saveSoon();
@@ -1341,8 +1602,8 @@ async function startSerialPlotterApplication() {
                             const path = settings.pythonSerialPath;
                             if (!path) throw new Error('请在通讯配置中绑定系统串口');
                             options = { ...settings, path };
-                        } else if (settings.mode !== 'microphone') options = networkOptions(settings);
-                        await adapter.connect(options, configureAudio);
+                        } else if (!numericTransport(settings)) options = networkOptions(settings);
+                        await adapter.connect(options, numericTransport(settings) ? configureAudio : undefined);
                         return;
                     }
                     if (settings.mode === 'microphone') {
@@ -1371,6 +1632,7 @@ async function startSerialPlotterApplication() {
         }
     }
     function dropConnectionSource(source) {
+        deleteConfirmation.cancel(source);
         const { id } = source.settings;
         connectionSources.delete(id); portBindings.remove(id); connectionView.remove(id);
         delete workspaceChannels.timebases[id];
@@ -1441,28 +1703,48 @@ async function startSerialPlotterApplication() {
         onZoomChange: zoom => {
             el('workspace-zoom-percent').value = String(Math.round(zoom * 100));
             for (const widget of widgets?.widgets.values() ?? []) {
+                if (widgets.presentationFocus && widget.id !== widgets.presentationFocus) {
+                    if (widget.type === 'byte') widget.view.deferZoomRender();
+                    else {
+                        widget.presentationResize = true;
+                        widget.view.invalidateData();
+                    }
+                    continue;
+                }
                 // Synchronize the log offset before the browser reports zoom-induced scrolling.
                 if (widget.type === 'byte') widget.view.render();
                 else widget.view.resize();
             }
         },
+        onFocusChange: id => widgets?.setPresentationFocus(id),
         onActivate: id => widgets?.activate(id), onResize: id => widgets?.resize(id),
         onDelete: id => widgets?.requestRemove(id), onDrop: ({ type, rect }) => widgets?.create({ type, rect }),
         onLayoutChange: saveSoon, onScrollChange: saveSoon });
-    widgets = new S.WidgetController({ document, service, globals, workspace, getConnections: connectionChoices,
+    widgets = new S.WidgetController({ document, service, globals, workspace, deleteConfirmation, getConnections: connectionChoices,
+        getLinkedChannel: linkedRawChannel,
         getWorkspaceCapture: () => workspaceChannels, projectReceiveTime: projectVisibleReceiveTime, getSourcePlotTimeline: source => sourcePlotTimelines.get(source),
         onTextPreparation: (widget, fraction, done, total) => setTaskProgress(widget,
             fraction === null || !total ? null : '正在准备字节流文本 · ' + widget.title, fraction,
             total ? bytesLabel(done) + ' / ' + bytesLabel(total) : ''),
-        onChange() {
+        onChange({ widget, shownChannels = [] } = {}) {
             if (!widgets || disposed) return;
             tools?.syncSources(); syncExportSources(); showProgress(null, null); saveSoon();
+            if (!restoring && widget?.capture === workspaceChannels && widget.settings.plotContent !== 'response') {
+                for (const channel of shownChannels) {
+                    if (workspaceChannels.mappings[channel]) pendingVisibilityHistory.add(channel);
+                }
+            }
+            startWorkspaceWidgetBindings();
             scheduleWorkspaceScopeCheck();
         },
         onRulesChange() { tools?.invalidate(); rates.clear(); syncExportSources(); },
         onChannelMetadataChange(index, patch, capture) {
             engineView?.channels.updateMetadata(index, patch, capture);
-            if (capture === workspaceChannels) workspaceChannelView?.updateMetadata(index, patch);
+            if (capture === workspaceChannels) {
+                const mapping = workspaceChannels.mappings[index];
+                if (mapping) Object.assign(mapping, patch);
+                workspaceChannelView?.updateMetadata(index, patch);
+            }
         },
         onBeforeChannelRenumber(numberMap, capture) {
             if (capture === workspaceChannels) workspaceChannelView?.remapDrafts(numberMap, capture);
@@ -1479,6 +1761,7 @@ async function startSerialPlotterApplication() {
         onActivate() { tools?.syncSources(); syncExportSources(); }
     });
     engineView = new S.DataEngineView({ document, engine: dataEngine, controller: widgets, onChange: saveSoon,
+        getPendingSourceSettings: pendingSourceSettings, checkDraftNames: checkDraftMappingNames,
         onTabChange: tab => connectionView.handleTab(tab),
         onSettingsAction: validateOnly => { void applySourceSettings(validateOnly); },
         getSourceName: () => allConnections().find(source => source.capture.dataEngine === engineView.engine)?.settings.name,
@@ -1876,7 +2159,13 @@ async function startSerialPlotterApplication() {
             }, () => [svg], svg.length * 2);
         }
         if (format === 'spectrogram-csv') {
-            const { view } = active, snapshot = view.waveletDrawSnapshot;
+            const { view } = active;
+            // A completed STFT update may arrive before the scheduled paint.
+            if (view.heatmap.snapshot !== view.waveletDrawSnapshot) {
+                view.renderNow(false, true);
+                view.invalidateData(false);
+            }
+            const snapshot = view.waveletDrawSnapshot;
             if (snapshot?.result.engine !== 'stft' || view.heatmap.snapshot !== snapshot ||
                 !S.WaveletPlot.hasWaveletCoefficients(snapshot.result)) {
                 status('widget-export-source-status', '当前没有可导出的 STFT 系数。');
@@ -1939,6 +2228,9 @@ async function startSerialPlotterApplication() {
                 return S.synchronizedCsvChunks(frames, channels, settings);
             }
             const pool = service.workerPool;
+            if (engine?.numericInputKind === 'probe' && source === engine.pcmSource && frames === source.frames)
+                settings.probeSource = (allConnections().find(connection => connection.capture === widget.capture)?.settings.name ??
+                    widget.settings.connectionSource) || '调试探针';
             if (pool.backend?.session && pool.backend.supportsAnalysis({ kind: 'csv-export' }) ||
                 pool.available && frames.length * (channelIndices?.length ?? 0) >= 32768)
                 return S.frameCsvChunksInWorkers(frames, channels, service.workerPool, settings);
@@ -1998,7 +2290,7 @@ async function startSerialPlotterApplication() {
         status('backend-session-status', browser ? 'Web 试用版' : online ? '已绑定后端' : '后端已掉线');
         el('python-backend-status').hidden = !connectionView.selectedSource;
         const banner = online ? '通讯由 本地后端处理。' :
-            browser ? 'Web 试用版支持原生串口和麦克风输入。TCP、UDP 和设备输出需登录后端。' :
+            browser ? 'Web 试用版支持原生串口和麦克风输入。TCP、UDP、设备输出和调试探针需登录后端。' :
                 '后端已掉线。恢复后端连接，或从标题行退出后使用 Web 采集。';
         status('python-backend-status', banner);
         for (const option of el('conn-type').options)
@@ -2010,6 +2302,7 @@ async function startSerialPlotterApplication() {
         for (const option of kind.options) if (option.value === 'output') option.disabled = !online;
         if (source?.settings.mode === 'microphone' && !online && (python.state === 'offline' || kind.value === 'output'))
             el('microphone-device').disabled = el('microphone-devices-refresh').disabled = true;
+        probeView.sync();
     }
     async function probePythonBackend({ startup = false } = {}) {
         const { protocol, hostname } = globalThis.location;
@@ -2044,8 +2337,9 @@ async function startSerialPlotterApplication() {
         if (python?.state !== 'bound' || python.replaying) return;
         void python.configureCaptureRetention(Number(globals.captureMemoryMiB) * 1048576, Number(globals.maxPoints)).catch(report);
     }
-    function pythonStatusChanged(state) {
+    function pythonStatusChanged(state, { freshCapture } = {}) {
         if (disposed || !widgets) return;
+        if (freshCapture) clearLocalCaptureBuffers();
         rememberPythonSession();
         pythonWavelet.reset();
         service.workerPool.clearFftCache();
@@ -2221,7 +2515,7 @@ async function startSerialPlotterApplication() {
     }
     for (const event of ['input', 'change']) listen(el('max-raw-frame-bytes'), event, () => {
         status('engine-raw-limit-status', '');
-        engineView.status('原始帧分段上限待应用');
+        engineView.status();
     });
     function applyBufferSetting(key, id) {
         const value = key === 'maxPoints' ? el(id).value : Number(el(id).value);
@@ -2242,10 +2536,7 @@ async function startSerialPlotterApplication() {
         } catch (error) { report(error); }
     }
     const bufferFields = [['maxPoints', 'max-points'], ['captureMemoryMiB', 'capture-memory-mib']];
-    for (const [key, id] of bufferFields) listen(el(id), 'change', () => applyBufferSetting(key, id));
-    S.bindAutoApply(el('board-toolbar'), () => {
-        for (const [key, id] of bufferFields) applyBufferSetting(key, id);
-    }, listen);
+    for (const [key, id] of bufferFields) S.bindSettingField(el(id), () => applyBufferSetting(key, id), listen);
     let sendConnectionId = initial.send.connectionSource;
     const sendingEngine = () => sendConnectionId === 'primary' ? dataEngine : connectionSources.get(sendConnectionId)?.capture.dataEngine;
     const protocolSession = new S.ProtocolSendSession({ getProtocols: () => sendingEngine()?.config.protocols ?? [],
@@ -2258,7 +2549,7 @@ async function startSerialPlotterApplication() {
     let commandView = null, sendTab = 'regular';
     function renderSendConnections() {
         const select = el('send-connection-source');
-        const items = orderedConnections().filter(source => source.settings.mode !== 'microphone').map(source => ({
+        const items = orderedConnections().filter(source => !numericTransport(source.settings)).map(source => ({
             id: source.settings.id, name: source.settings.name, connected: source.connected,
             unavailable: source.connectionUnavailable
         }));
@@ -2275,7 +2566,7 @@ async function startSerialPlotterApplication() {
     function getSendEngine() {
         if (disposed) return null;
         const target = sendConnectionId === 'primary' ? primarySource : connectionSources.get(sendConnectionId);
-        return target?.connected && target.settings.mode !== 'microphone' ? target.adapter : null;
+        return target?.connected && !numericTransport(target.settings) ? target.adapter : null;
     }
     function captureForTransport(transport = primarySource.adapter) {
         if (transport === primarySource.adapter || transport === serialAdapter) return service;
@@ -2454,7 +2745,7 @@ async function startSerialPlotterApplication() {
         if (!paused) {
             historySources.clear();
             historyChannels.clear();
-            if (historyScopeWaiter && alignmentReplay?.scoped) cancelAlignmentReplay();
+            if (historyScopeWaiter && alignmentReplay?.scoped && !alignmentReplay.visibilityHistory.size) cancelAlignmentReplay();
             else resolveHistoryScope(false);
             finishPauseDrain(); scheduleSourceUi();
         }
@@ -2477,8 +2768,28 @@ async function startSerialPlotterApplication() {
         if (key === 'p') setPaused(!service.paused);
         else el('btn-clear').click();
     });
-    async function clearCaptureBuffers() {
+    function clearLocalCaptureBuffers() {
         replayWorkspace = false;
+        service.clear();
+        for (const { capture } of connectionSources.values()) capture.clear();
+        workspaceChannels.clear();
+        historySources.clear();
+        historyChannels.clear();
+        pendingVisibilityHistory.clear();
+        finishPauseDrain();
+        workspaceChannels.pauses.length = 0;
+        visibilityPauses.length = 0;
+        if (workspaceChannels.paused) workspaceChannels.pauseStarted = service.wallNow();
+        tools.invalidate(); rates.clear(); draws.clear();
+        probeStats.clear();
+        probeStatsRequest = null;
+        widgets.clearCaptureViews();
+        previousStats = { time: performance.now(), rx: 0, tx: 0, epoch: service.epoch };
+        cancelAlignmentReplay(); showProgress();
+        setTaskProgress('export');
+        tools.syncPaused(); updateStats(); syncExportAvailability();
+    }
+    async function clearCaptureBuffers() {
         const backendOffline = python?.state === 'offline';
         let backendClear;
         if (python?.session) {
@@ -2486,21 +2797,7 @@ async function startSerialPlotterApplication() {
             rememberPythonSession();
             backendClear = python.clearCaptureHistory();
         }
-        service.clear();
-        for (const { capture } of connectionSources.values()) capture.clear();
-        workspaceChannels.clear();
-        historySources.clear();
-        historyChannels.clear();
-        finishPauseDrain();
-        workspaceChannels.pauses.length = 0;
-        visibilityPauses.length = 0;
-        if (workspaceChannels.paused) workspaceChannels.pauseStarted = service.wallNow();
-        tools.invalidate(); rates.clear(); draws.clear();
-        for (const widget of widgets.widgets.values()) widget.view.clear();
-        previousStats = { time: performance.now(), rx: 0, tx: 0, epoch: service.epoch };
-        cancelAlignmentReplay(); showProgress();
-        setTaskProgress('export');
-        tools.syncPaused(); updateStats(); syncExportAvailability();
+        clearLocalCaptureBuffers();
         await backendClear;
         return backendOffline ? '已清空本页采集缓冲，后端已掉线' : '已清空采集缓冲';
     }
@@ -2519,8 +2816,68 @@ async function startSerialPlotterApplication() {
         if (state.blockedReason) message += '；' + state.blockedReason;
         status('capture-memory-status', message);
     }
+    function probeSourceForStats(widget) {
+        const source = widget.capture === service ? primarySource : connectionSources.get(widget.settings.connectionSource);
+        return source?.settings.mode === 'probe' ? source : null;
+    }
+    function renderProbeStats(widget, source) {
+        const { refs } = widget, sample = probeStats.get(source.settings.id);
+        const live = python?.state === 'bound' && probeStatsSession === python.session && sample?.reading != null;
+        refs['stat-rx-label'].textContent = '读回:';
+        refs['stat-fps-label'].textContent = '采样帧率:';
+        refs['stat-rx-value'].textContent = sample
+            ? `${live ? bytesLabel(sample.reading) + '/s' : '—'} (${bytesLabel(sample.receivedBytes)})` : '—';
+        refs['stat-rx-value'].title = sample ? `成功读回内存 · 累计 ${sample.receivedBytes.toLocaleString()} B` : '成功读回的内存字节数';
+        refs['stat-fps-value'].textContent = live ? Math.round(sample.fps) + ' f/s' : '—';
+        refs['stat-fps-value'].title = '每秒录入后端的有效采样整组数';
+        refs['stat-tx-value'].textContent = '不适用';
+    }
+    function refreshProbeStats() {
+        if (probeStatsRequest || python?.state !== 'bound') return;
+        const request = python.request({ cmd: 'probe-stats' }, undefined, { timeout: 3000 });
+        probeStatsRequest = request;
+        const current = () => !disposed && probeStatsRequest === request && python.state === 'bound' &&
+            probeStatsSession === python.session;
+        const render = () => {
+            if (visibilityCutoff) return;
+            for (const widget of widgets.widgets.values()) {
+                if (widget.type !== 'byte') continue;
+                const source = probeSourceForStats(widget);
+                if (source) renderProbeStats(widget, source);
+            }
+        };
+        void request.then(({ header: { observedAt, sources } }) => {
+            if (!current() || !Number.isFinite(observedAt) || !sources) return;
+            for (const id of probeStats.keys()) if (!Object.hasOwn(sources, id)) probeStats.delete(id);
+            for (const [id, counters] of Object.entries(sources)) {
+                const previous = probeStats.get(id);
+                const elapsed = previous?.revision === counters.revision && previous.active && counters.active
+                    ? (observedAt - previous.observedAt) / 1000 : 0;
+                probeStats.set(id, { ...counters, observedAt,
+                    reading: elapsed > 0 ? Math.max(0, counters.receivedBytes - previous.receivedBytes) / elapsed : 0,
+                    fps: elapsed > 0 ? Math.max(0, counters.frames - previous.frames) / elapsed : 0 });
+            }
+            render();
+        }).catch(() => {
+            if (!current()) return;
+            for (const sample of probeStats.values()) {
+                sample.reading = null;
+                sample.fps = null;
+                sample.active = false;
+            }
+            render();
+        }).finally(() => {
+            if (probeStatsRequest === request) probeStatsRequest = null;
+        });
+    }
     function updateStats() {
         if (disposed || visibilityCutoff) return;
+        if (probeStatsSession !== python?.session) {
+            probeStatsSession = python?.session;
+            probeStats.clear();
+            probeStatsRequest = null;
+        }
+        let hasProbeWidgets = false;
         service.memory.enforce();
         for (const source of connectionSources.values()) { source.capture.memory.enforce(); connectionView.refresh(source); }
         updateMemoryStatus();
@@ -2561,11 +2918,21 @@ async function startSerialPlotterApplication() {
             } else {
                 const capture = widget.capture;
                 const local = capture === service ? { rxRate, txRate } : connectionSources.get(widget.settings.connectionSource)?.rates ?? { rxRate: 0, txRate: 0 };
-                widget.refs['stat-rx-value'].textContent = bytesLabel(local.rxRate) + '/s (' + bytesLabel(capture.stats.rxBytes) + ')';
-                widget.refs['stat-tx-value'].textContent = bytesLabel(local.txRate) + '/s (' + bytesLabel(capture.stats.txBytes) + ')';
+                const probe = probeSourceForStats(widget);
+                if (probe) {
+                    hasProbeWidgets = true;
+                    renderProbeStats(widget, probe);
+                } else {
+                    const { refs } = widget;
+                    refs['stat-rx-label'].textContent = 'RX:';
+                    refs['stat-fps-label'].textContent = '帧率:';
+                    refs['stat-rx-value'].textContent = bytesLabel(local.rxRate) + '/s (' + bytesLabel(capture.stats.rxBytes) + ')';
+                    refs['stat-tx-value'].textContent = bytesLabel(local.txRate) + '/s (' + bytesLabel(capture.stats.txBytes) + ')';
+                    refs['stat-fps-value'].textContent = Math.round(sourceRates.get(widget.source) ?? 0) + ' f/s';
+                    refs['stat-rx-value'].title = refs['stat-fps-value'].title = '';
+                }
                 const text = widget.settings.captureMode === 'text';
                 const counts = text ? capture.getTextStats(widget.source, widget.settings.textEncoding) : null;
-                widget.refs['stat-fps-value'].textContent = Math.round(sourceRates.get(widget.source) ?? 0) + ' f/s';
                 widget.refs['stat-fail-label'].textContent = text ? '失败字符 / 总字符:' : '校验失败:';
                 const total = text ? counts.total : widget.source.parser.frameCount + widget.source.parser.failCount;
                 const failed = text ? counts.failed : widget.source.parser.failCount;
@@ -2573,6 +2940,8 @@ async function startSerialPlotterApplication() {
                 widget.refs['stat-fail-value'].textContent = text ? `${failed} / ${total} (${ratio})` : ratio;
             }
         }
+        if (hasProbeWidgets) refreshProbeStats();
+        else probeStats.clear();
         for (const source of rates.keys()) if (!hasCaptureSource(source)) rates.delete(source);
         for (const id of draws.keys()) if (!widgets.widgets.has(id)) draws.delete(id);
         previousStats = { time: now, rx: service.stats.rxBytes, tx: service.stats.txBytes, epoch: service.epoch }; syncExportAvailability();
@@ -2623,6 +2992,7 @@ async function startSerialPlotterApplication() {
         return applyValidatedConfig(validateStoredConfig(input));
     }
     function applyValidatedConfig(config) {
+        deleteConfirmation.cancel();
         connectionView.close(false);
         dialogAlignment.drafts.clear();
         engineView.rebuildDrafts = new WeakMap();
@@ -2632,6 +3002,7 @@ async function startSerialPlotterApplication() {
         cancelAlignmentReplay();
         historySources.clear();
         historyChannels.clear();
+        pendingVisibilityHistory.clear();
         const wasRestoring = restoring, revision = ++importRevision; restoring = true;
         try {
             for (const source of allConnections()) if (source.pending && !source.connected)
@@ -2640,6 +3011,8 @@ async function startSerialPlotterApplication() {
             sendController.stop(); commandRunner.stop();
             for (const id of [...widgets.widgets.keys()]) widgets.remove(id);
             Object.assign(globals, config.global); service.rebuildHistory = globals.rebuildHistory;
+            workspaceScope = null;
+            workspaceKnownColumns.clear();
             workspaceChannels.resize(Number(globals.maxPoints)); workspaceChannels.configure(config.workspaceChannels);
             service.setMemoryLimit(captureQuota(globals, config.serialSources.entries.length + Number(config.workspaceChannels.mappings.length > 0)));
             // Install validated definitions against the incoming raw count atomically.
@@ -2746,10 +3119,10 @@ async function startSerialPlotterApplication() {
     listen(el('workspace-help-dismiss'), 'click', () => setWorkspaceHelp(false));
     listen(el('workspace-step'), 'change', () => { workspace.setStep(Number(el('workspace-step').value)); saveSoon(); });
     listen(el('workspace-reset'), 'click', () => workspace.reset());
-    listen(el('workspace-zoom-reset'), 'click', () => workspace.setZoom(1));
+    listen(el('workspace-zoom-reset'), 'click', () => workspace.animateZoom(1));
     S.bindSettingField(el('workspace-zoom-percent'), () => {
         const value = Number(el('workspace-zoom-percent').value);
-        if (Number.isInteger(value) && value >= 25 && value <= 500) workspace.setZoom(value / 100);
+        if (Number.isInteger(value) && value >= 25 && value <= 500) workspace.animateZoom(value / 100);
         el('workspace-zoom-percent').value = String(Math.round(workspace.zoom * 100));
     }, listen);
     let panelDrag = null;
@@ -2914,13 +3287,14 @@ async function startSerialPlotterApplication() {
         endPanelResize(null);
         if (saveTimer !== null) saveNow();
         disposed = true; if (saveTimer !== null) clearTimeout(saveTimer);
+        deleteConfirmation.cancel();
         clearTimeout(visibilityTimer);
         if (uiFrame !== null) cancelAnimationFrame(uiFrame);
         if (workspaceChannelTimer !== null) clearTimeout(workspaceChannelTimer);
         alignmentReplay?.capture.dispose(); resolveHistoryScope(false); resetTaskProgress();
         workspaceChannelView.dispose(); workspaceChannels.dispose();
         clearInterval(statsTimer); regularProtocolView.dispose(); commandRunner.dispose(); commandView.dispose(); sendController.stop(); sendController.dispose?.(); exportView.dispose(); widgetExportView.dispose();
-        engineView.dispose(); tools.dispose(); widgets.dispose(); workspace.dispose();
+        engineView.dispose(); tools.dispose(); widgets.dispose(); workspace.dispose(); probeView.closeChoices();
         python?.socket?.close();
         connectionView.dispose();
         for (const source of connectionSources.values()) dropConnectionSource(source);
@@ -2971,6 +3345,7 @@ async function startSerialPlotterApplication() {
             const saved = JSON.parse(globalThis.sessionStorage?.getItem(pythonSessionKey) ?? 'null');
             if (saved && /^[\w-]{16,128}$/.test(saved.session) && /^[\w-]{16,128}$/.test(saved.instance)) {
                 Object.assign(python, { session: saved.session, instance: saved.instance, base: globalThis.location.origin,
+                    clearCaptureOnResume: true,
                     clearedAt: Number.isFinite(saved.clearedAt) ? saved.clearedAt : undefined });
                 python.setState('offline');
             }

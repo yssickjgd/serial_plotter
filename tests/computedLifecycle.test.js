@@ -8,7 +8,7 @@ test('disposing shared computation cancels its scheduled yield and does not reta
     const controller = f.app.widgets;
     controller.create({ type: 'wave' });
     f.selectConnection();
-    f.change('rebuild-history', false); f.click('engine-apply');
+    f.change('rebuild-history', false); f.click('engine-apply'); await f.tick(0);
     const number = controller.addChannel('formula');
     f.app.service.receive(Uint8Array.of(0, 0, 128, 63, 0, 0, 128, 127));
     f.change('rebuild-history', true); f.click('engine-apply');

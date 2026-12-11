@@ -4,6 +4,7 @@
     const M = typeof module !== 'undefined' ? require('./poseMath').PoseMath : root.SerialPlotter.PoseMath;
     const D = typeof module !== 'undefined' ? require('./poseData').PoseData : root.SerialPlotter.PoseData;
     const R = typeof module !== 'undefined' ? require('./poseRenderer').PoseRenderer : root.SerialPlotter.PoseRenderer;
+    const cameraTransitionMs = 200;
     const timeText = timestamp => {
         if (!Number.isFinite(timestamp)) return '无时间';
         const d = new Date(timestamp), pad = (n, width = 2) => String(n).padStart(width, '0');
@@ -16,6 +17,9 @@
             this.now = options.now ?? (() => performance.now());
             this.raf = options.requestAnimationFrame ?? root.requestAnimationFrame.bind(root);
             this.cancelRaf = options.cancelAnimationFrame ?? root.cancelAnimationFrame.bind(root);
+            this.presentation = options.presentation;
+            this.reducedMotion = root.matchMedia?.('(prefers-reduced-motion: reduce)');
+            this.cameraTransition = null; this.paintedCamera = null;
             this.cleanups = []; this.visible = true; this.followTail = true; this.targetOrder = null;
             this.isPaused = false; this.disposed = false; this.completedDraws = 0; this.lastDrawAt = -Infinity;
             this.revision = 0; this.renderedKey = null; this.lastValid = null; this.target = null;
@@ -33,6 +37,11 @@
         _bind() {
             this._listen(this.canvas, 'pointerdown', event => {
                 if (event.button !== 0 || event.ctrlKey) return;
+                if (this.cameraTransition && this.paintedCamera) {
+                    this.settings.camera = this.paintedCamera;
+                    this.cameraTransition = null;
+                    this.revision++;
+                }
                 event.preventDefault(); this.drag = { x: event.clientX, y: event.clientY, id: event.pointerId };
                 this.canvas.setPointerCapture?.(event.pointerId);
             });
@@ -43,7 +52,7 @@
                 angles.azimuth -= (event.clientX - this.drag.x) / zoom * 0.01;
                 angles.elevation = Math.max(-Math.PI / 2, Math.min(Math.PI / 2,
                     angles.elevation + (event.clientY - this.drag.y) / zoom * 0.01));
-                camera.direction = M.cameraDirection(angles.azimuth, angles.elevation);
+                this.settings.camera = { ...camera, direction: M.cameraDirection(angles.azimuth, angles.elevation) };
                 this.drag.x = event.clientX; this.drag.y = event.clientY;
                 this.revision++; this.requestRender();
             });
@@ -52,11 +61,16 @@
             this._listen(this.canvas, 'wheel', event => {
                 if (event.ctrlKey || event.metaKey || event.shiftKey || !event.deltaY) return;
                 event.preventDefault(); event.stopPropagation?.();
-                this.settings.camera.scale = Math.max(0.25, Math.min(4, this.settings.camera.scale * (event.deltaY < 0 ? 1.1 : 1 / 1.1)));
-                this.revision++; this.requestRender(); this.onCameraChange({ ...this.settings.camera });
+                const camera = this.settings.camera;
+                // Accumulate steps in the saved target and start each transition at the last paint.
+                const targetScale = Math.max(0.25, Math.min(4, camera.scale * (event.deltaY < 0 ? 1.1 : 1 / 1.1)));
+                if (targetScale === camera.scale) return;
+                const target = { ...camera, scale: targetScale };
+                this._easeCameraTo(target);
+                this.revision++; this.requestRender(); this.onCameraChange({ ...target });
             }, { passive: false });
             this._listen(this.canvas, 'contextmenu', event => {
-                event.preventDefault(); this.settings.camera = C.defaults().camera;
+                event.preventDefault(); this._easeCameraTo(C.defaults().camera);
                 this.revision++; this.followLatest(); this.onCameraChange({ ...this.settings.camera });
             });
             this._listen(root.window, 'resize', () => this.resize());
@@ -71,12 +85,13 @@
         setSettings(settings) {
             const next = C.normalize(settings);
             if (JSON.stringify(next) === JSON.stringify(this.settings)) return;
+            if (JSON.stringify(next.camera) !== JSON.stringify(this.settings.camera)) this._easeCameraTo(next.camera);
             this.settings = next; this.revision++; this.lastValid = null; this.requestRender();
         }
         setPaused(paused) { this.isPaused = paused; this.requestRender(); }
         setVisible(visible) {
             this.visible = visible;
-            if (visible) this.requestRender(); else if (this.pending) { this.cancelRaf(this.pending); this.pending = null; }
+            if (visible) this.requestRender(); else this._cancelRender();
         }
         resize() {
             if (this.disposed) return;
@@ -99,7 +114,13 @@
         }
         requestRender() {
             if (this.disposed || !this.visible || this.pending) return;
-            this.pending = this.raf(() => { this.pending = null; this._render(); });
+            const render = () => { this.pending = null; this._render(); };
+            this.pending = this.presentation ? this.presentation.request(render) : this.raf(render);
+        }
+        _cancelRender() {
+            if (typeof this.pending === 'function') this.pending();
+            else if (this.pending) this.cancelRaf(this.pending);
+            this.pending = null;
         }
         _index() {
             const frames = this.frames;
@@ -111,25 +132,56 @@
             }
             return index;
         }
+        _easeCameraTo(target) {
+            const from = this.paintedCamera ?? this.settings.camera;
+            const moved = from.direction.some((value, index) => value !== target.direction[index]);
+            this.cameraTransition = null;
+            if (!this.reducedMotion?.matches && (moved || from.scale !== target.scale)) {
+                const angles = moved ? M.cameraAngles(from.direction) : null;
+                const end = moved ? M.cameraAngles(target.direction) : null;
+                const turn = moved ? end.azimuth - angles.azimuth : 0;
+                this.cameraTransition = { from, angles, end, turn: Math.atan2(Math.sin(turn), Math.cos(turn)), startedAt: this.now() };
+            }
+            this.settings.camera = target;
+        }
+        _cameraForRender(now) {
+            const camera = this.settings.camera, transition = this.cameraTransition;
+            if (!transition) return camera;
+            const progress = Math.max(0, (now - transition.startedAt) / cameraTransitionMs);
+            if (progress >= 1 || this.reducedMotion?.matches) {
+                this.cameraTransition = null;
+                return camera;
+            }
+            const eased = 1 - (1 - progress) ** 3;
+            const { from, angles, end, turn } = transition;
+            return { scale: from.scale + (camera.scale - from.scale) * eased,
+                direction: angles ? M.cameraDirection(angles.azimuth + turn * eased,
+                    angles.elevation + (end.elevation - angles.elevation) * eased) : camera.direction };
+        }
         _render() {
             if (this.disposed || !this.visible || this.poseJob) return;
+            const now = this.now(), camera = this._cameraForRender(now);
             const rebuilding = Boolean(this.getRebuilding());
-            const index = this._index(), key = [this.frames?.version, this.frames?.orderAt(index), this.revision, this.width, this.height, this.density, rebuilding].join(':');
-            if (key === this.renderedKey) return;
-            if (this.now() - this.lastDrawAt < 1000 / 30) { this.requestRender(); return; }
+            const index = this._index(), key = [this.frames?.version, this.frames?.orderAt(index), this.revision,
+                camera.scale, ...camera.direction, this.width, this.height, this.density, rebuilding].join(':');
+            if (key === this.renderedKey) {
+                if (this.cameraTransition) this.requestRender();
+                return;
+            }
+            if (now - this.lastDrawAt < 1000 / 30) { this.requestRender(); return; }
             this.target = D.read(this.frames, index, this.settings);
             if (index < 0) this.lastValid = null;
             if (this.target.valid) this.lastValid = this.target;
             const stale = !this.target.valid && this.lastValid;
             const pose = this.target.valid ? this.target : this.lastValid;
-            if (this._requestPoseBitmap(key, rebuilding, pose, Boolean(stale))) return;
+            if (this._requestPoseBitmap(key, rebuilding, pose, Boolean(stale), camera)) return;
             this.ctx.setTransform(this.density, 0, 0, this.density, 0, 0);
             this.ctx.save(); this.ctx.globalAlpha = stale ? 0.35 : 1;
-            R.draw(this.ctx, R.buildScene(this.settings, pose), this.settings.camera, this.width, this.height);
+            R.draw(this.ctx, R.buildScene(this.settings, pose), camera, this.width, this.height);
             this.ctx.restore();
-            this._finishRender(key, rebuilding, stale);
+            this._finishRender(key, rebuilding, stale, camera);
         }
-        _requestPoseBitmap(key, rebuilding, pose, stale) {
+        _requestPoseBitmap(key, rebuilding, pose, stale, camera) {
             if (!this.poseWorkerUrl) return false;
             try {
                 if (!this.poseWorker) {
@@ -144,7 +196,7 @@
                             this.ctx.setTransform(1, 0, 0, 1, 0, 0);
                             this.ctx.clearRect(0, 0, job.pixelWidth, job.pixelHeight);
                             this.ctx.drawImage(bitmap, 0, 0);
-                            this._finishRender(job.key, job.rebuilding, job.stale);
+                            this._finishRender(job.key, job.rebuilding, job.stale, job.camera);
                         } catch { this._disablePoseWorker(); }
                         finally {
                             bitmap?.close?.();
@@ -159,8 +211,8 @@
                 }
                 const { width, height, density, settings, frames, revision, targetOrder } = this;
                 const pixelWidth = this.canvas.width, pixelHeight = this.canvas.height;
-                this.poseJob = { key, rebuilding, stale, frames, revision, targetOrder, pixelWidth, pixelHeight };
-                this.poseWorker.postMessage({ pixelWidth, pixelHeight, width, height, density, settings, pose, stale });
+                this.poseJob = { key, rebuilding, stale, frames, revision, targetOrder, pixelWidth, pixelHeight, camera };
+                this.poseWorker.postMessage({ pixelWidth, pixelHeight, width, height, density, settings: { ...settings, camera }, pose, stale });
                 return true;
             } catch {
                 this._disablePoseWorker();
@@ -171,7 +223,7 @@
             this.poseWorker?.terminate();
             this.poseWorker = this.poseWorkerUrl = this.poseJob = null;
         }
-        _finishRender(key, rebuilding, stale) {
+        _finishRender(key, rebuilding, stale, camera) {
             let status = this.target.valid ? `${timeText(this.target.timestamp)} · 有效位姿` : `${timeText(this.target.timestamp)} · ${this.target.reason}`;
             if (rebuilding) status = '重建中 · ' + status;
             if (stale) status += `；上一有效位姿 ${timeText(this.lastValid.timestamp)}`;
@@ -181,7 +233,8 @@
             if (matches.some(match => this.target.order >= match.startOrder && this.target.order <= match.endOrder))
                 status += matches[currentMatch] && this.target.order >= matches[currentMatch].startOrder && this.target.order <= matches[currentMatch].endOrder ? ' · 当前搜索命中' : ' · 搜索命中';
             if (this.statusElement) { this.statusElement.textContent = status; this.statusElement.dataset.valid = String(this.target.valid); }
-            this.completedDraws++; this.lastDrawAt = this.now(); this.renderedKey = key;
+            this.completedDraws++; this.lastDrawAt = this.now(); this.renderedKey = key; this.paintedCamera = camera;
+            if (this.cameraTransition) this.requestRender();
         }
         jumpToFrame(index) {
             if (!Number.isInteger(index) || index < 0 || index >= this.frames.length) return false;
@@ -202,7 +255,7 @@
         dispose() {
             if (this.disposed) return; this.disposed = true;
             this._disablePoseWorker();
-            if (this.pending) this.cancelRaf(this.pending); this.pending = null;
+            this._cancelRender();
             this.cleanups.splice(0).forEach(fn => fn()); this.observer?.disconnect(); this.drag = null; this.lastValid = null;
         }
     }

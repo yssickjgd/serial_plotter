@@ -4,7 +4,7 @@
     const sourceFields = { order: 0, timestamp: 1, byteOffset: 2, endByte: 3, streamStart: 4, length: 5 };
     const empty = new Float64Array(0);
     const originFields = ['epoch', 'generation', 'order', 'timestamp', 'captureTime', 'alignedTime', 'missingBefore', 'period',
-        'sampleRate', 'fixedSampleRate', 'breakBefore', 'byteOffset', 'endByte', 'arrival'];
+        'sampleRate', 'fixedSampleRate', 'breakBefore', 'byteOffset', 'endByte', 'arrival', 'probeRate'];
     const originStride = originFields.length + 1, eventStride = 7;
     // Leave room for settings and wire metadata under the 96 MiB analysis request limit.
     const sourceUploadBytes = 32 * 1048576;
@@ -87,9 +87,15 @@
             sourceValues[offset++] = packOrigin(entry.origin);
         }
         const from = Math.min(frames.next, Math.max(frames.head, reset ? frames.head : since.next));
-        const formulas = [...frames.columns.keys()].map(channel => ({
-            channel, first: from, values: frames.copyChannel(channel, from - frames.head)
-        }));
+        const formulas = [...frames.columns.keys()].map(channel => {
+            const start = from - frames.head, values = frames.copyChannel(channel, start);
+            let recovered;
+            for (const index of frames._formulaRecoveryOffsets(channel, start, frames.length)) {
+                recovered ??= new Uint8Array(Math.ceil(values.length / 8));
+                recovered[index >>> 3] |= 1 << (index & 7);
+            }
+            return { channel, first: from, values, ...(recovered && { recovered }) };
+        });
         const state = {
             head: frames.head, next: frames.next, length: frames.length, segments: frames.segments,
             running: Boolean(frames.active), earliestTrace: frames.earliestTrace, latestTrace: frames.latestTrace,
@@ -179,10 +185,13 @@
             frames.sourceHistories.set(id, next);
             next.trim();
         }
-        for (const { channel, first, values } of delta.formulas)
-            for (let index = 0; index < values.length; index++) frames._write(frames.columns, channel, first + index, values[index]);
-        for (const column of frames.columns.values()) for (const key of column.keys())
-            if ((key + 1) * frames.chunkSize <= state.head) column.delete(key);
+        for (const { channel, first, values, recovered } of delta.formulas) {
+            for (let index = 0; index < values.length; index++) {
+                frames._write(frames.columns, channel, first + index, values[index]);
+                if (recovered?.[index >>> 3] & (1 << (index & 7))) frames._markFormulaRecovery(frames.formulaRecovery, channel, first + index);
+            }
+        }
+        frames._discardFormulaColumns(state.head);
         const { running, ...shape } = state;
         Object.assign(frames, shape);
         frames.active = running ? frames.segments.at(-1) : null;
@@ -201,9 +210,9 @@
 
     function sourceInput(workspace, connections, firsts, limit, boundaries, legacyMarkers, useCaptureReads) {
         const result = [], lanes = [], inputs = new Map(), mapped = new Map(), next = new Map();
-        for (const { sourceId, number } of workspace.mappings) {
-            if (!mapped.has(sourceId)) mapped.set(sourceId, new Set());
-            mapped.get(sourceId).add(number - 1);
+        for (const [channel, { sourceId, number }] of workspace.mappings.entries()) {
+            if (!mapped.has(sourceId)) mapped.set(sourceId, new Map());
+            mapped.get(sourceId).set(number - 1, channel);
         }
         for (const { settings, capture, workspaceColumns } of connections) {
             const { id } = settings, local = mapped.get(id), engine = capture.dataEngine, mode = engine.mode;
@@ -214,7 +223,7 @@
             inputs.set(id, source);
             const { frames, generation } = source, { epoch } = capture;
             const boundary = boundaries?.get(id);
-            const selected = workspaceColumns ? [...workspaceColumns] : [...local];
+            const selected = [...(workspaceColumns ?? local.keys())];
             const columns = protocol ? [] : selected, channelRecords = engine.globals.channelRecords ?? [];
             const timing = workspace.timebases[id];
             const clockCuts = workspace.clockCuts.get(id);
@@ -230,7 +239,9 @@
             const previous = firsts.get(id);
             const keepFrom = Math.max(0, available, end - workspace.capacity);
             const sameSource = previous?.source === source && previous.generation === generation && previous.epoch === epoch;
-            const start = sameSource ? Math.max(keepFrom, previous.next) : keepFrom;
+            const from = workspace.liveSourceStart(selected.map(channel => local.get(channel)));
+            const firstLive = available + workspace.firstLiveRow(frames, from);
+            const start = Math.max(keepFrom, firstLive, sameSource ? previous.next : 0);
             const stride = sourceFields.length + columns.length + markers.length;
             const rate = source.sampleRate?.rate;
             // Catch up with high-rate PCM even when an analysis round trip spans several audio blocks.
@@ -310,7 +321,8 @@
                     maxFields: engine.recordsSource.parser?.maxDecodedFields }),
                 channelRecords: activeRecords,
                 packetGroups: protocol ? engine.syncSource?.frames.channelPacketGroups : null,
-                offset: settings.timeOffsetMs ?? 0, audio: Boolean(engine.audioInput), rate });
+                offset: settings.timeOffsetMs ?? 0, audio: Boolean(engine.audioInput), rate,
+                ...(engine.numericInputKind === 'probe' && { numericInputKind: 'probe' }) });
             next.set(id, { source, generation, epoch, next: start + count });
         }
         return { sources: result, inputs, next, pending };
@@ -319,6 +331,7 @@
     class WorkspaceSyncClient {
         constructor(backend) {
             this.backend = backend;
+            this.owner = root.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
             this.workspaces = new WeakMap();
             this.replayClockSources = new WeakMap();
             this.sequence = 0;
@@ -352,7 +365,9 @@
             return this.queue(state, () => this.exchange(workspace, state, connections, cutoff, options));
         }
         // Allow several input blocks to be aligned in one round trip when the sources include multichannel PCM.
-        async exchange(workspace, state, connections, cutoff, { limit = workspace.sourceBacked ? 16384 : 1024, boundaries = null } = {}) {
+        async exchange(workspace, state, connections, cutoff, {
+            limit = workspace.sourceBacked ? 16384 : 1024, boundaries = null, replay = false
+        } = {}) {
             const { backend } = this, { session } = state;
             if (backend.session !== session || workspace.disposed || this.workspaces.get(workspace) !== state) return Infinity;
             if (workspace.epoch !== state.epoch) {
@@ -361,12 +376,23 @@
             }
             const settings = workspace.settings;
             const clockSource = this.replayClockSources.get(workspace);
+            let deliveredThrough = cutoff;
+            // Replay uses a common cutoff from the already applied sample prefixes.
+            if (!replay && Number.isFinite(cutoff) && backend.captureDeliveryThrough) {
+                const formulaInputs = workspace.requiredColumns([]);
+                for (const { settings: { id }, adapter } of connections ?? []) {
+                    if (formulaInputs.get(id)?.size && adapter?.connected && adapter.visible && adapter.stream)
+                        deliveredThrough = Math.min(deliveredThrough, backend.captureDeliveryThrough.get(adapter.stream) ?? -Number.MAX_VALUE);
+                }
+            }
             const inputBatch = useCaptureReads => connections && sourceInput(workspace, connections, state.firsts,
                 Math.max(4096, limit), boundaries, state.legacyMarkers, useCaptureReads);
             let data = inputBatch(backend.workspaceCaptureReads === true), result;
             const run = () => backend.runAnalysis({ kind: 'workspace-sync', operation: 'collect', key: state.key, revision: state.revision,
+                owner: this.owner,
                 capacity: workspace.capacity, memoryLimit: workspace.memoryLimit(), settings, sources: data?.sources, cutoff, limit,
-                sourceBacked: workspace.sourceBacked,
+                deliveredThrough,
+                sourceBacked: workspace.sourceBacked, liveStarts: [...workspace.numericSource.frames.liveStarts],
                 clockSource: !state.cursor && clockSource && clockSource.session === session
                     ? { key: clockSource.key, token: clockSource.token } : undefined,
                 inputPending: data?.pending, pauses: workspace.pauses, pauseStarted: workspace.pauseStarted,
@@ -393,7 +419,10 @@
             if (backend.session !== session || workspace.disposed || workspace.epoch !== state.epoch ||
                 this.workspaces.get(workspace) !== state)
                 return -Number.MAX_VALUE;
-            if (data) Object.assign(state, { firsts: data.next, inputs: data.inputs });
+            if (data) {
+                for (const [id, first] of data.next) state.firsts.set(id, first);
+                for (const [id, source] of data.inputs) state.inputs.set(id, source);
+            }
             workspace.numericSource.frames.backendWorkspaceKey = state.key;
             applyWorkspaceDelta(workspace, result.delta, state.inputs);
             state.cursor = result.delta.cursor;
@@ -440,7 +469,8 @@
             if (!state) return;
             this.workspaces.delete(workspace);
             if (state.session !== this.backend.session || this.backend.state !== 'bound') return;
-            await this.queue(state, () => this.backend.runAnalysis({ kind: 'workspace-sync', operation: 'dispose', key: state.key }));
+            await this.queue(state, () => this.backend.runAnalysis({ kind: 'workspace-sync', operation: 'dispose',
+                key: state.key, owner: this.owner }));
         }
     }
 

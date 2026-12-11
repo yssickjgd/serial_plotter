@@ -137,7 +137,7 @@
         }
 
         update(frames, end, clock, settings, zoom, followFrom, presentationPoints, presentationSeconds, paused,
-            live = end === frames.length) {
+            live = end === frames.length, currentOnly = false) {
             const channel = settings.channel;
             this.message = channel == null ? '请选择一个输入通道' : '等待足够的连续采样点';
             if (!end || channel == null || channel >= frames.channelCount || frames.isSignal?.(channel) === false) {
@@ -220,9 +220,21 @@
                 for (const view of state.views) if (view.following) view.rebaseLive = false;
                 this.runRequest(state, frames, range, clock, { first: latestFirst, inputEnd: viewEnd, live: true, ticket: viewEnd });
             }
+            const present = first => state.columns.has(first) || state.liveRequest?.first === first;
+            if (currentOnly) {
+                const sample = displayEnd - hop;
+                if (follow || sample < displayFirst || present(sample) || state.historyFailed === sample) return;
+                if (history && (sample < history.first || sample >= history.end) && state.views.size === 1 &&
+                    (!backend || state.subscriptionId)) {
+                    history.abort.abort();
+                    state.historyRequest = null;
+                }
+                if (!state.historyRequest) this.runRequest(state, frames, range, clock,
+                    { first: sample, end: sample + hop, inputEnd: sample + windowPoints, live: false, ticket: sample });
+                return;
+            }
             // Use the completed live edge to backfill history without blocking a newer live request.
             if (history || follow && !latest || backend && !state.subscriptionId && state.liveRequest) return;
-            const present = first => state.columns.has(first) || state.liveRequest?.first === first;
             let begin = displayFirst;
             while (begin < displayEnd && present(begin)) begin += hop;
             if (begin >= displayEnd) return;
@@ -300,7 +312,7 @@
                     if (live) state.liveEnd = null;
                 } else { state[failed] = ticket; state.error = error.message; }
             }).finally(() => {
-                state[field] = null;
+                if (state[field] === request) state[field] = null;
                 for (const view of state.views) view.redraw();
             });
         }

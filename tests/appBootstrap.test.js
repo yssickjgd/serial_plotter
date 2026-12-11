@@ -863,15 +863,13 @@ test('the top progress reports byte replay and opted-in sync history rebuilds, t
     await f.tick();
     assert.equal(panel.hidden, true);
 
-    f.click('workspace-channel-auto-map');
+    f.applyCommunicationSettings();
     f.app.service.receive(new Uint8Array(1024).fill(66));
     await f.tick();
     f.change('sidebar-timebase-mode', 'fixed');
-    f.get('sidebar-time-alignment-group').dispatchEvent({ type: 'pointerleave' });
     assert.equal(panel.hidden, true);
     f.change('workspace-rebuild-sync-history', true);
     f.change('workspace-hold-ms', '100');
-    f.get('workspace-grid-settings').dispatchEvent({ type: 'pointerleave' });
     assert.equal(panel.hidden, false);
     assert.match(panel.textContent, /重新对齐保留历史/);
     assert.doesNotMatch(f.get('sidebar-timebase-state').textContent, /重新对齐保留历史/);
@@ -1069,6 +1067,38 @@ test('workspace zoom saves and imports before placing widgets without explicit r
     assert.equal(JSON.stringify(f.app.getConfig()), before);
     f.click('workspace-zoom-reset');
     assert.equal(f.app.workspace.zoom, 1);
+});
+
+test('workspace toolbar animates exact percentages and restores 100 percent about the viewport center', async t => {
+    const initial = config([wave('w1')]);
+    initial.workspace.rects.w1 = { x: 0, y: 0, width: 1800, height: 1200 };
+    const f = boot(t, initial);
+    Object.assign(f.window, { requestAnimationFrame: f.context.requestAnimationFrame,
+        cancelAnimationFrame: f.context.cancelAnimationFrame, performance: f.context.performance });
+    const viewport = f.get('workspace-viewport'), surface = f.get('workspace-surface');
+    viewport.clientWidth = 800; viewport.clientHeight = 600;
+    f.app.workspace.refresh();
+    viewport.scrollLeft = 200; viewport.scrollTop = 100;
+
+    f.change('workspace-zoom-percent', '153');
+    await f.tick(50);
+    assert.ok(surface.parentNode.style.transform);
+    assert.equal(f.app.workspace.zoom, 1);
+    await f.tick(150);
+    assert.equal(f.app.workspace.zoom, 1.53);
+    assert.equal(f.get('workspace-zoom-percent').value, '153');
+    assert.ok(Math.abs(viewport.scrollLeft - 518) < 1e-9);
+    assert.ok(Math.abs(viewport.scrollTop - 312) < 1e-9);
+
+    f.click('workspace-zoom-reset');
+    await f.tick(50);
+    assert.ok(surface.parentNode.style.transform);
+    assert.equal(f.app.workspace.zoom, 1.53);
+    await f.tick(150);
+    assert.equal(f.app.workspace.zoom, 1);
+    assert.equal(f.get('workspace-zoom-percent').value, '100');
+    assert.ok(Math.abs(viewport.scrollLeft - 200) < 1e-9);
+    assert.ok(Math.abs(viewport.scrollTop - 100) < 1e-9);
 });
 
 test('zooming a paused workspace redraws its waveform at the new pixel density', t => {

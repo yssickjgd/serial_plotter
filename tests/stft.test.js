@@ -214,6 +214,68 @@ test('pending live STFT updates leave the fixed history grid available for backf
     assert.deepEqual(plot.snapshot.samples.map(column => column.first), [0, 8, 11]);
 });
 
+test('a focused STFT paints the ready live edge and submits the latest request before backfilling', async t => {
+    const { StftStreamView } = require('../spectrogramPlot');
+    const { FrameBuffer } = require('../frameBuffer');
+    const frames = new FrameBuffer(1, 128);
+    const requests = [];
+    const view = new StftStreamView({ runTask(task) {
+        requests.push(task);
+        const processor = createStftProcessor(task);
+        processor.step(Infinity);
+        return Promise.resolve(processor.result());
+    } }, () => {});
+    t.after(() => view.clear());
+    const settings = { channel: 0, viewMode: 'spectrogram', stftWindowPoints: 8, stftStepEnabled: false,
+        stftWindow: 'rectangular', stftFrequencyScale: 'linear' };
+    const draw = (end, currentOnly) => {
+        for (let i = frames.length; i < end; i++) frames.append([Math.cos(i)], undefined, '', i + 1, i);
+        view.update(frames, end, i => ({ rate: 8, time: i / 8 }), settings, null, null, 32, 4, false, true, currentOnly);
+    };
+    draw(19);
+    await new Promise(resolve => setImmediate(resolve));
+    draw(30, true);
+    assert.equal(view.snapshot.lastColumnEnd, 19);
+    assert.deepEqual(requests.map(task => task.latestFirst), [11, 22]);
+    draw(30);
+    assert.equal(requests.at(-1).requestFirst, 0);
+});
+
+test('a focused historical STFT requests its selected right edge before obsolete backfill', async t => {
+    const { StftStreamView } = require('../spectrogramPlot');
+    const { FrameBuffer } = require('../frameBuffer');
+    const frames = new FrameBuffer(1, 128);
+    for (let i = 0; i < 64; i++) frames.append([Math.cos(i)], undefined, '', i + 1, i);
+    const jobs = [];
+    const view = new StftStreamView({ runTask(task, { signal }) {
+        return new Promise(resolve => jobs.push({ task, signal, finish() {
+            const processor = createStftProcessor(task);
+            processor.step(Infinity);
+            resolve(processor.result());
+        } }));
+    } }, () => {});
+    t.after(() => view.clear());
+    const settings = { channel: 0, viewMode: 'spectrogram', stftWindowPoints: 8, stftStepEnabled: false,
+        stftWindow: 'rectangular', stftFrequencyScale: 'linear' };
+    const draw = (end, currentOnly) =>
+        view.update(frames, end, i => ({ rate: 8, time: i / 8 }), settings, null, null, 32, 4, true, false, currentOnly);
+    draw(24);
+    assert.equal(jobs[0].task.requestFirst, 0);
+    draw(48, true);
+    assert.equal(jobs[0].signal.aborted, true);
+    assert.equal(jobs[1].task.requestFirst, 40);
+    assert.equal(jobs[1].task.requestEnd, 48);
+    jobs[0].finish();
+    await new Promise(resolve => setImmediate(resolve));
+    draw(48, true);
+    assert.equal(jobs.length, 2, 'completion of the obsolete read leaves the current read pending');
+    jobs[1].finish();
+    await new Promise(resolve => setImmediate(resolve));
+    draw(48);
+    assert.ok(view.snapshot.samples.some(column => column.first === 40));
+    assert.ok(jobs[2].task.requestFirst < 40, 'remaining history can fill after the selected edge');
+});
+
 test('two STFT views share finished and pending columns and export the visible coefficient grid', async t => {
     const { StftStreamView, spectrogramCsv } = require('../spectrogramPlot');
     const { FrameBuffer } = require('../frameBuffer');

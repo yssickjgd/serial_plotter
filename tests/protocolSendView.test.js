@@ -7,7 +7,7 @@ function documentFixture() {
     class Element {
         constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.listeners = new Map();
             this.attributes = {}; this.dataset = {}; this.value = ''; this.textContent = ''; this.checked = false;
-            this.hidden = false; this.disabled = false; this.className = '';
+            this.hidden = false; this.disabled = false; this.className = ''; this.style = {};
             this.classList = { contains: name => this.className.split(' ').includes(name),
                 add: (...names) => { this.className += ' ' + names.join(' '); },
                 remove: (...names) => { this.className = this.className.split(' ').filter(name => !names.includes(name)).join(' '); },
@@ -16,6 +16,7 @@ function documentFixture() {
         get ownerDocument() { return document; }
         get parentElement() { return this.parentNode; }
         get options() { return this.children.filter(node => node.tagName === 'OPTION'); }
+        getBoundingClientRect() { return { left: 0, top: 0, bottom: 20, width: 140, height: 20 }; }
         append(...children) { for (const child of children) { child.parentNode = this; this.children.push(child); } }
         appendChild(child) { this.append(child); return child; }
         replaceChildren(...children) { this.children = []; this.append(...children); }
@@ -24,7 +25,11 @@ function documentFixture() {
         getAttribute(name) { return this.attributes[name] ?? null; }
         addEventListener(name, fn) { if (!this.listeners.has(name)) this.listeners.set(name, new Set()); this.listeners.get(name).add(fn); }
         removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
-        dispatchEvent(event) { event.target ??= this; for (const fn of this.listeners.get(event.type) || []) fn(event); }
+        dispatchEvent(event) {
+            if (!event.target) Object.defineProperty(event, 'target', { value: this });
+            event.preventDefault ??= () => {};
+            for (const fn of this.listeners.get(event.type) || []) fn(event);
+        }
         click() { if (!this.disabled) this.dispatchEvent({ type: 'click' }); }
         focus() { document.activeElement = this; }
         contains(node) { return this === node || this.children.some(child => child.contains(node)); }
@@ -191,6 +196,52 @@ test('protocol editor provides message, typed fields and an exact encoded Hex pr
     f.change('field:value', '8');
     assert.equal(f.view.getCommand().fields.value, 8);
     assert.ok(f.values.length >= 4);
+});
+
+test('sending browses dispatch messages one level at a time and sends by the selected message ID', async () => {
+    const sent = [], f = fixture({ onSend: value => sent.push(value) });
+    f.current.messages = [{ id: 'top-id', name: '外层消息', command: 1, fields: [{ name: 'kind', type: 'uint8' }],
+        dispatch: { field: 'kind', offset: 1, name: 'content', messages: [
+            { id: 'middle-id', name: '中间消息', command: 2, fields: [{ name: 'kind', type: 'uint8' }],
+                dispatch: { field: 'kind', offset: 1, name: 'content', messages: [
+                    { id: 'leaf-id', name: '末层消息', command: 3, fields: [{ name: 'value', type: 'uint8' }] }
+                ] } }
+        ] } }];
+    f.view.setValue({ protocolId: 'view.demo', messageId: 'top-id', fields: { kind: 99 } });
+    const wrapper = f.control('message').parentNode;
+    const trigger = wrapper.querySelector('.channel-binding-toggle');
+    assert.ok(trigger);
+    trigger.click();
+    const popup = wrapper.querySelector('.binding-channel-options');
+    assert.equal(popup.hidden, false);
+    const choice = id => popup.querySelectorAll('input').find(input => input.type === 'radio' && input.value === id);
+    assert.equal(choice('leaf-id'), undefined);
+    popup.querySelector('[data-choice-folder="外层消息"]').click();
+    assert.ok(choice('top-id'));
+    assert.equal(popup.querySelector('[data-choice-directory]').hidden, false);
+    popup.querySelector('[data-choice-folder="中间消息"]').click();
+    choice('leaf-id').dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(f.control('message').value, 'leaf-id');
+    const nextTrigger = f.control('message').parentNode.querySelector('.channel-binding-toggle');
+    assert.equal(f.document.activeElement, nextTrigger);
+    assert.equal(popup.hidden, true);
+    f.change('field:content.content.value', '42');
+    const bytes = f.view.preview();
+    assert.equal(Protocol.decode(bytes, f.current).values['content.content.value'], 42);
+    f.root.querySelector('[data-action="send-protocol"]').click();
+    await Promise.resolve();
+    assert.deepEqual(sent, [{ protocolId: 'view.demo', messageId: 'leaf-id', fields: { kind: 2, content: { kind: 3, content: { value: 42 } } } }]);
+    nextTrigger.click();
+    const nextPopup = nextTrigger.parentNode.querySelector('.binding-channel-options');
+    f.view.setBusy(true);
+    assert.equal(nextPopup.hidden, true);
+    assert.equal(nextTrigger.disabled, true);
+    f.view.setBusy(false);
+    nextTrigger.click();
+    f.view.dispose();
+    assert.equal(nextPopup.hidden, true);
+    nextTrigger.click();
+    assert.equal(nextPopup.hidden, true);
 });
 
 test('invalid field JSON stays editable, blocks send and recovers after correction', async () => {

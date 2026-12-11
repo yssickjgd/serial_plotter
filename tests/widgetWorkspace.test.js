@@ -12,24 +12,67 @@ function element() {
         getBoundingClientRect() { return { left: 100, top: 50, right: 900, bottom: 650 }; },
         appendChild(child) { child.parentNode = this; this.children.push(child); },
         remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this); },
-        addEventListener(name, fn) { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(fn); },
+        addEventListener(name, fn, options) {
+            if (!listeners.has(name)) listeners.set(name, new Map());
+            listeners.get(name).set(fn, Boolean(options?.capture));
+        },
         removeEventListener(name, fn) { listeners.get(name)?.delete(fn); },
         setPointerCapture() {}, releasePointerCapture() {},
+        notify(name, event, capture) {
+            for (const [fn, listenerCapture] of [...(listeners.get(name) ?? [])]) {
+                if (listenerCapture === capture) fn(event);
+            }
+        },
         fire(name, props = {}) {
-            const event = { button: 0, pointerId: 1, clientX: 100, clientY: 50,
-                target: this, preventDefault() {}, ...props };
-            for (const fn of [...(listeners.get(name) ?? [])]) fn(event);
+            let stopped = false;
+            const event = { button: 0, pointerId: 1, clientX: 100, clientY: 50, target: this,
+                preventDefault() { this.defaultPrevented = true; },
+                stopPropagation() { stopped = true; }, ...props };
+            const ancestors = [];
+            if (event.bubbles) for (let el = this.parentNode; el; el = el.parentNode) ancestors.push(el);
+            for (const el of ancestors.toReversed()) {
+                el.notify(name, event, true);
+                if (stopped) return;
+            }
+            this.notify(name, event, true);
+            this.notify(name, event, false);
+            for (const el of ancestors) {
+                if (stopped) return;
+                el.notify(name, event, false);
+            }
         }
     };
 }
-function fixture(options = {}) {
+function fixture({ windowOptions, ...options } = {}) {
     const viewport = element(), surface = element(), document = element(), window = element();
     document.body = element(); document.createElement = element;
+    Object.assign(window, windowOptions);
     const workspace = new WidgetWorkspace({ viewport, surface, document, window, ...options });
     const add = (id, options = {}) => workspace.add({ id, type: 'waveform', title: id,
         element: element(), handle: element(), ...options });
     return { workspace, viewport, surface, document, window, add };
 }
+function animatedFixture(options = {}, reducedMotion = false) {
+    let time = 0, nextFrame = 0;
+    const frames = new Map();
+    const windowOptions = {
+        performance: { now: () => time },
+        requestAnimationFrame(callback) { frames.set(++nextFrame, callback); return nextFrame; },
+        cancelAnimationFrame(id) { frames.delete(id); },
+        matchMedia(query) { return { matches: reducedMotion && query === '(prefers-reduced-motion: reduce)' }; }
+    };
+    return { ...fixture({ ...options, windowOptions }), advance(ms) {
+        time += ms;
+        const ready = [...frames.values()];
+        frames.clear();
+        for (const callback of ready) callback(time);
+    } };
+}
+
+const ctrlWheel = (viewport, deltaY = -1, props = {}) => viewport.fire('wheel', {
+    ctrlKey: true, deltaY, clientX: 200, clientY: 150, ...props
+});
+
 function assertSeparate(workspace) {
     const rects = Object.values(workspace.serialize().rects);
     for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
@@ -414,6 +457,31 @@ test('Shift wheel and horizontal trackpad gestures pan the workspace with correc
     assert.equal(f.viewport.scrollLeft, 0);
 });
 
+test('workspace gives a plot first chance at Shift wheel while retaining Ctrl zoom and other horizontal scroll', () => {
+    const f = fixture(); f.add('a', { rect: { x: 800, y: 0, width: 640, height: 300 } });
+    const plot = element();
+    f.surface.appendChild(plot);
+    let received = 0;
+    plot.addEventListener('wheel', event => {
+        received++;
+        event.preventDefault();
+        event.stopPropagation();
+    });
+
+    plot.fire('wheel', { bubbles: true, shiftKey: true, deltaY: 100 });
+    assert.equal(received, 1);
+    assert.equal(f.viewport.scrollLeft, 0);
+
+    f.surface.fire('wheel', { bubbles: true, shiftKey: true, deltaY: 100 });
+    assert.equal(f.viewport.scrollLeft, 100);
+    plot.fire('wheel', { bubbles: true, deltaX: -60, deltaY: 2 });
+    assert.equal(received, 1);
+    assert.equal(f.viewport.scrollLeft, 40);
+    plot.fire('wheel', { bubbles: true, ctrlKey: true, shiftKey: true, deltaY: -100 });
+    assert.equal(received, 1);
+    assert.equal(f.workspace.zoom, 1.1);
+});
+
 test('ordinary vertical wheels, meta zoom, and input controls keep their original wheel behavior', () => {
     const f = fixture();
     f.add('a', { rect: { x: 800, y: 0, width: 640, height: 300 } });
@@ -453,6 +521,143 @@ test('zooming in around a small panel preserves the pointer anchor without round
     f.workspace.setZoom(1);
     assert.equal(parseFloat(f.workspace.scaleLayer.style.width), 800);
     assert.equal(parseFloat(f.workspace.scaleLayer.style.height), 600);
+});
+
+test('Ctrl wheel eases about the pointer with one layout and resize notification at the end', () => {
+    const zooms = [], layouts = [];
+    const f = animatedFixture({ onZoomChange: zoom => zooms.push(zoom), onLayoutChange: layout => layouts.push(layout) });
+    f.add('a', { rect: { x: 800, y: 800, width: 640, height: 300 } });
+    f.viewport.scrollLeft = 200; f.viewport.scrollTop = 100;
+    zooms.length = 0; layouts.length = 0;
+    ctrlWheel(f.viewport);
+    f.advance(100);
+    assert.equal(f.surface.style.zoom, '1');
+    assert.equal(f.workspace.scaleLayer.style.width, '1440px');
+    assert.equal(f.viewport.scrollLeft, 200);
+    assert.deepEqual(zooms, []);
+    assert.deepEqual(layouts, []);
+    const [left, top, scale] = f.surface.parentNode.style.transform.match(/-?\d+(?:\.\d+)?/g).map(Number);
+    assert.ok(scale > 1.05 && scale < 1.1, 'the first half covers most of the zoom distance');
+    assert.ok(Math.abs(left + 300 * scale - 200 - 100) < 1e-9);
+    assert.ok(Math.abs(top + 200 * scale - 100 - 100) < 1e-9);
+    f.advance(100);
+    assert.equal(f.surface.parentNode.style.transform, '');
+    assert.equal(f.surface.style.zoom, '1.1');
+    assert.ok(Math.abs(f.viewport.scrollLeft - 230) < 1e-9);
+    assert.ok(Math.abs(f.viewport.scrollTop - 120) < 1e-9);
+    assert.deepEqual(zooms, [1.1]);
+    assert.equal(layouts.length, 1);
+    assert.equal(layouts[0].zoom, 1.1);
+});
+
+test('rapid Ctrl wheel reversals accumulate against the pending zoom', () => {
+    const zooms = [];
+    const f = animatedFixture({ onZoomChange: zoom => zooms.push(zoom) });
+    f.add('wide', { rect: { x: 800, y: 800, width: 640, height: 300 } });
+    ctrlWheel(f.viewport);
+    ctrlWheel(f.viewport);
+    f.advance(50);
+    ctrlWheel(f.viewport, 1);
+    f.advance(50);
+    assert.deepEqual(zooms, [1]);
+    f.advance(150);
+    assert.deepEqual(zooms, [1, 1.1]);
+});
+
+test('moving the pointer before a new wheel tick anchors the content currently under it', () => {
+    const f = animatedFixture();
+    f.add('wide', { rect: { x: 800, y: 800, width: 640, height: 300 } });
+    f.viewport.scrollLeft = 200; f.viewport.scrollTop = 100;
+    ctrlWheel(f.viewport);
+    f.advance(50);
+    const [left, top, scale] = f.surface.parentNode.style.transform.match(/-?\d+(?:\.\d+)?/g).map(Number);
+    const x = (300 + 200 - left) / scale, y = (200 + 100 - top) / scale;
+    ctrlWheel(f.viewport, -1, { clientX: 400, clientY: 250 });
+    f.advance(200);
+    assert.ok(Math.abs(x * 1.2 - f.viewport.scrollLeft - 300) < 1e-9);
+    assert.ok(Math.abs(y * 1.2 - f.viewport.scrollTop - 200) < 1e-9);
+});
+
+test('animated Ctrl wheel retains fit snap, bleed, and a single committed view', () => {
+    const zooms = [], layouts = [];
+    const f = animatedFixture({ zoom: 0.9, onZoomChange: zoom => zooms.push(zoom), onLayoutChange: layout => layouts.push(layout) });
+    f.add('a', { rect: { x: 0, y: 0, width: 960, height: 300 } });
+    layouts.length = 0;
+    ctrlWheel(f.viewport, 1);
+    f.advance(100);
+    assert.equal(f.surface.style.zoom, '0.9');
+    f.advance(100);
+    assert.deepEqual(zooms, [0.9, 0.81]);
+    assert.equal(layouts.length, 1);
+    assert.ok(layouts[0].view.fitted);
+    const left = layouts[0].view.origin.x - f.viewport.scrollLeft;
+    assert.ok(left >= 8.1);
+    assert.ok(left + 970 * 0.81 <= f.viewport.clientWidth);
+});
+
+test('passing the fit snap in a wheel burst exits title focus', () => {
+    const f = animatedFixture();
+    f.add('a', { rect: { x: 0, y: 0, width: 640, height: 300 } });
+    f.add('b', { rect: { x: 660, y: 0, width: 300, height: 300 } });
+    f.workspace.fitWidget('a');
+    f.workspace.setZoom(0.9);
+    assert.equal(f.workspace.focusState.id, 'a');
+    ctrlWheel(f.viewport, 1);
+    ctrlWheel(f.viewport, 1);
+    f.advance(200);
+    assert.equal(f.workspace.zoom, 0.71);
+    assert.equal(f.workspace.focusState, null);
+});
+
+test('animated Ctrl wheel clamps the anchor at the actual scroll boundary', () => {
+    const f = animatedFixture();
+    f.add('a', { rect: { x: 800, y: 800, width: 640, height: 300 } });
+    f.viewport.scrollLeft = 640; f.viewport.scrollTop = 500;
+    ctrlWheel(f.viewport, 1);
+    f.advance(200);
+    assert.equal(f.workspace.zoom, 0.9);
+    assert.equal(f.viewport.scrollLeft, 496);
+    assert.equal(f.viewport.scrollTop, 390);
+});
+
+test('pointer gestures start against committed workspace coordinates during a wheel zoom', () => {
+    const f = animatedFixture();
+    f.add('a', { rect: { x: 800, y: 800, width: 640, height: 300 } });
+    f.viewport.scrollLeft = 200; f.viewport.scrollTop = 100;
+    ctrlWheel(f.viewport);
+    f.advance(25);
+    f.surface.fire('pointerdown', { bubbles: true, clientX: 200, clientY: 150 });
+    assert.equal(f.surface.parentNode.style.transform, '');
+    assert.equal(f.workspace.zoom, 1.1);
+    assert.deepEqual(f.workspace.gesture.start, { x: 300, y: 200 });
+    f.advance(100);
+    assert.equal(f.workspace.zoom, 1.1);
+});
+
+test('reset, explicit zoom, and disposal clear any pending wheel preview', () => {
+    for (const [cancel, expectedZoom] of [
+        [f => f.workspace.reset(), 1],
+        [f => f.workspace.setZoom(1.25), 1.25],
+        [f => f.workspace.restore(f.workspace.serialize()), 1],
+        [f => f.workspace.dispose(), 1]
+    ]) {
+        const f = animatedFixture();
+        f.add('wide', { rect: { x: 800, y: 800, width: 640, height: 300 } });
+        ctrlWheel(f.viewport);
+        f.advance(50);
+        assert.ok(f.surface.parentNode.style.transform);
+        cancel(f);
+        f.advance(100);
+        assert.equal(f.surface.parentNode.style.transform, '');
+        assert.equal(f.workspace.zoom, expectedZoom);
+    }
+});
+
+test('reduced-motion Ctrl wheel zoom applies synchronously', () => {
+    const f = animatedFixture({}, true);
+    ctrlWheel(f.viewport);
+    assert.equal(f.workspace.zoom, 1.1);
+    assert.ok(!f.surface.parentNode.style.transform);
 });
 
 test('Ctrl plus and minus override browser shortcuts only while the pointer is in the workspace', () => {
@@ -631,6 +836,45 @@ test('blank context menu centers the click at 100 percent then fits all widgets,
     assert.equal(f.workspace.zoom, 0.25);
 });
 
+test('blank-workspace right-click eases to the clicked point, then to fit-all', () => {
+    const zooms = [], f = animatedFixture({ zoom: 2, onZoomChange: zoom => zooms.push(zoom) });
+    f.add('a', { rect: { x: 1000, y: 0, width: 960, height: 300 } });
+    f.viewport.scrollLeft = 1800;
+    f.viewport.fire('contextmenu', { clientX: 300, clientY: 200 });
+    f.advance(50);
+    assert.ok(f.surface.parentNode.style.transform);
+    assert.deepEqual(zooms, [2]);
+    assert.equal(f.viewport.scrollLeft, 1800);
+    f.advance(150);
+    assert.deepEqual(zooms, [2, 1]);
+    assert.equal(f.viewport.scrollLeft, 600);
+
+    f.viewport.fire('contextmenu', { clientX: 300, clientY: 200 });
+    f.advance(50);
+    assert.ok(f.surface.parentNode.style.transform);
+    assert.equal(f.workspace.fitted, false);
+    f.advance(150);
+    assert.deepEqual(zooms, [2, 1, 0.81]);
+    assert.equal(f.workspace.fitted, true);
+});
+
+test('an inner chart right-click keeps its own reset and does not advance the workspace fit sequence', () => {
+    const f = animatedFixture({ zoom: 2 });
+    const entry = f.add('a', { rect: { x: 1000, y: 0, width: 960, height: 300 } });
+    const chart = element();
+    entry.element.appendChild(chart);
+    let chartResets = 0;
+    chart.addEventListener('contextmenu', event => { event.preventDefault(); chartResets++; });
+    chart.fire('contextmenu', { bubbles: true, composedPath: () => [chart, entry.element, f.surface, f.viewport] });
+    f.advance(100);
+    assert.equal(chartResets, 1);
+    assert.equal(f.workspace.zoom, 2);
+    assert.ok(!f.surface.parentNode.style.transform);
+    f.viewport.fire('contextmenu', { clientX: 300, clientY: 200 });
+    f.advance(200);
+    assert.equal(f.workspace.zoom, 1);
+});
+
 test('right click recenters at the same zoom, clamps the origin and keeps the positive edge scrollable', () => {
     const f = fixture();
     f.add('a', { rect: { x: 2400, y: 1600, width: 300, height: 200 } });
@@ -706,6 +950,33 @@ test('double clicking the focused title restores its prior zoom and scroll witho
     assert.equal(f.viewport.scrollTop, 700);
     assert.deepEqual(f.workspace.origin, { x: 0, y: 0 });
     assert.equal(f.workspace.fitted, false);
+    f.workspace.dispose();
+});
+
+test('double clicking the title animates focus and restores the prior view after 200 ms each way', () => {
+    const f = animatedFixture(), a = f.add('a', { rect: { x: 800, y: 600, width: 300, height: 200 } });
+    f.viewport.scrollLeft = 275; f.viewport.scrollTop = 170;
+    const before = f.workspace.serialize();
+
+    a.handle.fire('dblclick');
+    f.advance(100);
+    assert.equal(a.element.classList.contains('workspace-panel-focused'), true);
+    assert.equal(f.surface.style.zoom, '1');
+    assert.match(f.surface.parentNode.style.transform, /^translate\(-.* scale\(2\.3125\)$/);
+    f.advance(100);
+    assert.equal(f.surface.parentNode.style.transform, '');
+    assert.equal(f.workspace.zoom, 2.5);
+    assert.equal(f.viewport.scrollLeft, 1975);
+    assert.equal(f.viewport.scrollTop, 1450);
+
+    a.handle.fire('dblclick');
+    f.advance(100);
+    assert.equal(a.element.classList.contains('workspace-panel-focused'), false);
+    assert.equal(f.surface.style.zoom, '2.5');
+    assert.match(f.surface.parentNode.style.transform, /scale\(0\.475\)$/);
+    f.advance(100);
+    assert.equal(f.surface.parentNode.style.transform, '');
+    assert.deepEqual(f.workspace.serialize(), before);
     f.workspace.dispose();
 });
 

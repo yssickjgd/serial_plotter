@@ -87,6 +87,95 @@ test('dense live waveform paints worker extrema with their own time window and p
     assert.equal(plotter._drawState, null, 'completed work does not restore a channel hidden in the meantime');
 });
 
+test('waveform markers use the committed formula recovery flags in the selected time window', async () => {
+    const { plotter, frames } = fftFixture({ synchronized: true });
+    await frames.updateDefinitions([{ number: 2, type: 'formula', expression: 'CH1*2' }]);
+    plotter.setChannelCount(2);
+    plotter.setChannelVisible(0, false);
+    plotter.setChannelVisible(1, true);
+    plotter.setDisplayOptions({ displayMode: 'time', traceMode: 'line-points' });
+    frames.ingest(100, [[0, 1]], { order: 1 });
+    frames.ingest(102, [[0, 2]], { order: 2 });
+    plotter.invalidateData();
+    const series = plotter._collectWindowSeries(1, 3, null, { first: 101, last: 102 });
+    plotter._prepareTracePoints(series, 1, 3, 300, 'linear', 300, { first: 101, last: 102 });
+    assert.deepEqual(Array.from(series[0].points, ({ x, value, recovered }) => [x, value, Boolean(recovered)]),
+        [[0, 2, true], [300, 4, false]]);
+});
+
+function formulaTraceFixture(holdMs = 10) {
+    const { WorkspaceChannelCapture } = require('../workspaceChannels');
+    const capture = new WorkspaceChannelCapture({ sampleRate: 1000, holdMs, methods: { primary: 'linear' },
+        mappings: [{ sourceId: 'primary', channelId: 'raw:1', number: 1, name: 'primary1', color: '#123456' }],
+        channelDefinitions: [{ id: 'scaled', number: 2, type: 'formula', expression: 'CH1 * 2' }] }, 64);
+    const { plotter } = fftFixture();
+    const frames = capture.numericSource.frames;
+    plotter.setFrames(frames);
+    plotter.setChannelVisible(0, false);
+    plotter.setChannelVisible(1, true);
+    plotter.setDisplayOptions({ displayMode: 'time', traceMode: 'both' });
+    plotter.vp.time.autoFollow = false;
+    const ingest = samples => {
+        capture.ingest(samples.map(([time, value]) => ({ time, values: [[0, value]], origin: {} })));
+        plotter.invalidateData();
+    };
+    const draw = (first, last) => {
+        plotter._setTimeZoomBounds({ first, last }, frames.lastTimestamp);
+        plotter.draw();
+        const view = plotter._drawState;
+        return Array.from(view?.traces[0]?.points ?? [], point => ({
+            position: point.x / view.plotW, value: point.value, gap: Boolean(point.break),
+            synthetic: Boolean(point.synthetic), recovered: Boolean(point.recovered)
+        }));
+    };
+    return { frames, ingest, draw };
+}
+
+test('narrow synchronized formula traces join both viewport edges while keeping the recovered sample markers', () => {
+    const { ingest, draw } = formulaTraceFixture();
+    ingest([[100, 0], [106, 6]]);
+    const points = draw(101.5, 104.5);
+    assert.deepEqual(points.map(point => point.value), [3, 4, 6, 8, 9]);
+    assert.deepEqual(points.map(point => point.synthetic), [true, false, false, false, true]);
+    assert.deepEqual(points.map(point => point.recovered), [false, true, true, true, false]);
+    assert.equal(points[0].position, 0);
+    assert.equal(points.at(-1).position, 1);
+    assert.ok(points.every(point => !point.gap));
+
+    // A fractional viewport may lie entirely between two synchronized rows.
+    assert.deepEqual(draw(102.25, 102.75), [
+        { position: 0, value: 4.5, gap: false, synthetic: true, recovered: false },
+        { position: 1, value: 5.5, gap: false, synthetic: true, recovered: false }
+    ]);
+    assert.deepEqual(draw(102, 105).map(point => point.synthetic), [false, false, false, false]);
+});
+
+test('a synchronized formula edge only extends across adjacent finite samples', () => {
+    const { ingest, draw } = formulaTraceFixture(2);
+    ingest([[100, 0], [102, 2], [106, 6], [108, 8]]);
+    const left = draw(101.5, 104.5);
+    assert.deepEqual(left.map(point => [point.value, point.synthetic]), [[3, true], [4, false]]);
+    const right = draw(103.5, 106.5);
+    assert.deepEqual(right.map(point => [point.value, point.synthetic]), [[12, false], [13, true]]);
+    assert.equal(right.at(-1).position, 1);
+    assert.deepEqual(draw(104.25, 104.75), []);
+    const both = draw(100.5, 107.5);
+    assert.deepEqual(both.filter(point => point.gap).map(point => point.value), [12]);
+    assert.equal(both[0].position, 0);
+    assert.equal(both.at(-1).position, 1);
+});
+
+test('a fractional viewport never connects formula samples across grid segments', () => {
+    const { frames, ingest, draw } = formulaTraceFixture();
+    ingest([[100, 0], [101, 1]]);
+    frames.stop();
+    ingest([[102, 2], [103, 3]]);
+    assert.equal(frames.getValue(1, 1), 2);
+    assert.equal(frames.getValue(1, 2), 4);
+    assert.equal(frames.segments.length, 2);
+    assert.deepEqual(draw(101.25, 101.75), []);
+});
+
 test('a late point Worker cannot delay a live waveform or redraw its synchronous fallback', () => {
     let now = 0, worker, reads = 0, requests = 0;
     class Worker {
@@ -414,8 +503,17 @@ test('plotter uses the full sample window for CSV and bounds draw work to pixels
     plotter._drawRecoveredMarkers([trace], 100, 80);
     const recoveredMarker = markerCalls.at(-1);
     assert.deepEqual(recoveredMarker.slice(0, 3), ['arc', 25, 20]);
-    assert.equal(2 * recoveredMarker[3] + recoveredMarker.at(-1), markerCalls[0][3],
-        'the outline including its stroke fits the same width as a measured sample marker');
+    assert.equal(2 * recoveredMarker[3] + recoveredMarker.at(-1), 6);
+    assert.equal(markerCalls.length, 3, 'the recovered sample is stroked without a filled center');
+
+    const density = plotter._traceDensity;
+    plotter._traceDensity = .39;
+    plotter._drawRecoveredMarkers([trace], 100, 80);
+    const smallMarker = markerCalls.at(-1);
+    assert.deepEqual(smallMarker.slice(0, 3), ['arc', 25, 20]);
+    assert.ok((2 * smallMarker[3] + smallMarker.at(-1)) * .39 >= 4);
+    assert.ok(smallMarker.at(-1) * .39 >= .75);
+    plotter._traceDensity = density;
 
     const drawsBefore = plotter.completedDraws;
     plotter.draw();

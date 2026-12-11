@@ -1,10 +1,30 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
+const { mkdtemp, writeFile, unlink, rmdir } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 const { request: httpRequest } = require('node:http');
 const { WebSocket } = require('ws');
 const { encodeAnalysisJob, decodeAnalysisJob, decodeV3Packet, encodeV3Packet, PythonBackendClient, PythonSource } = require('../v3Backend.js');
 const { createBackendServer } = require('../backend/node_service.cjs');
+
+test('new backend instances generate 23-letter access codes with case-sensitive pairing', async t => {
+    const options = {
+        captureFactory: () => ({ clear: async () => {} }),
+        analysisFactory: () => ({ analysisKinds: [], dispose: async () => {} })
+    };
+    const first = createBackendServer(options), second = createBackendServer(options);
+    t.after(() => Promise.all([first.close(), second.close()]));
+    assert.ok(/^[A-Za-z]{23}$/.test(first.accessCode) && /^[A-Za-z]{23}$/.test(second.accessCode),
+        'default access codes contain exactly 23 letters');
+    assert.ok(first.accessCode !== second.accessCode, 'each backend generates a separate code');
+    const head = first.accessCode[0], changed = head === head.toUpperCase() ? head.toLowerCase() : head.toUpperCase();
+    const peer = { open: true };
+    await assert.rejects(first.backend.pair(peer, { code: changed + first.accessCode.slice(1) }), { code: 'access-code' });
+    const result = await first.backend.pair(peer, { code: first.accessCode });
+    assert.ok(/^[A-Za-z0-9_-]{32}$/.test(result.session), 'session tokens keep their existing format');
+});
 
 async function fixture(t, options = {}) {
     const service = createBackendServer({
@@ -49,6 +69,46 @@ async function connection(t, origin) {
     });
     return { ws, request, nextPacket };
 }
+
+test('ELF import reads a path on the paired backend and shares the upload parser', async t => {
+    const folder = await mkdtemp(join(tmpdir(), 'plotter-elf-path-'));
+    const path = join(folder, 'test firmware.elf');
+    t.after(async () => { await unlink(path); await rmdir(folder); });
+    const elf = Buffer.alloc(84);
+    elf.set([0x7f, 0x45, 0x4c, 0x46, 1, 1, 1]);
+    elf.writeUInt16LE(2, 16);
+    elf.writeUInt16LE(40, 18);
+    elf.writeUInt32LE(1, 20);
+    elf.writeUInt32LE(52, 28);
+    elf.writeUInt16LE(52, 40);
+    elf.writeUInt16LE(32, 42);
+    elf.writeUInt16LE(1, 44);
+    elf.writeUInt32LE(1, 52);
+    elf.writeUInt32LE(0x20000000, 60);
+    elf.writeUInt32LE(4, 72);
+    elf.writeUInt32LE(2, 76);
+    await writeFile(path, elf);
+    const { origin } = await fixture(t);
+    const client = await connection(t, origin);
+    assert.equal((await client.request({ cmd: 'probe-inspect', path })).code, 'pair-required');
+    assert.equal((await client.request({ cmd: 'pair', code: 'test-owner-code' })).ok, true);
+    const local = await client.request({ cmd: 'probe-inspect', path });
+    const upload = await client.request({ cmd: 'probe-inspect' }, elf);
+    assert.equal(local.ok, true, local.error);
+    assert.equal(upload.ok, true, upload.error);
+    assert.deepEqual(local.payload, upload.payload);
+    const info = JSON.parse(new TextDecoder().decode(local.payload));
+    assert.deepEqual(info.ramRanges, [{ start: 0x20000000, end: 0x20000004 }]);
+    assert.equal(info.variables, undefined);
+    assert.equal((await client.request({ cmd: 'probe-variables', fingerprint: 'missing' })).code, 'probe-catalog-expired');
+    const page = await client.request({ cmd: 'probe-variables', fingerprint: info.fingerprint });
+    assert.equal(page.ok, true, page.error);
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(page.payload)).entries, []);
+    assert.equal((await client.request({ cmd: 'probe-variables', fingerprint: info.fingerprint, path: [-1] })).ok, false);
+    assert.equal((await client.request({ cmd: 'probe-inspect', path: 'test firmware.elf' })).ok, false);
+    assert.equal((await client.request({ cmd: 'probe-inspect', path: folder })).ok, false);
+    assert.equal((await client.request({ cmd: 'probe-inspect', path }, elf)).ok, false);
+});
 
 test('V3 serves the existing page, negotiates its authenticated protocol and preserves numerical data', async t => {
     const { origin } = await fixture(t);
@@ -517,6 +577,79 @@ test('short bursts of small capture messages can queue while the transport remai
     assert.equal(service.backend.overflows, 1);
     const [code] = await closing;
     assert.equal(code, 1013);
+});
+
+test('probe open and reconnect normalize legacy snapshot settings before dispatch', async t => {
+    const opened = [];
+    const service = createBackendServer({
+        accessCode: 'test-owner-code',
+        openTransport: async settings => { opened.push(settings); return { close: async () => {} }; }
+    });
+    t.after(() => service.close());
+    const backend = service.backend;
+    await backend.pair({ open: true, send: () => true }, { code: 'test-owner-code' });
+    const settings = { mode: 'probe', probeTarget: 'stm32h7x', probeRate: 1000,
+        probeVariables: [{ id: 'tick', name: 'uwTick', address: 0x20000000, type: 'uint32' }] };
+    const legacy = { ...settings, probeMode: 'snapshot', probeSnapshotAddress: 0x20001000, probeLayoutId: 7, probeBatchSize: 8 };
+    const first = await backend.open('primary', legacy);
+    await backend.closeSource('primary', true);
+    const second = await backend.open('primary', settings);
+    assert.equal(first.stream, second.stream, 'dropping obsolete fields preserves the direct acquisition stream');
+    assert.equal(opened.length, 2);
+    assert.deepEqual(opened[0], opened[1]);
+    assert.deepEqual(opened[0].probeVariables, settings.probeVariables);
+    for (const key of ['probeMode', 'probeSnapshotAddress', 'probeLayoutId', 'probeBatchSize'])
+        assert.equal(Object.hasOwn(opened[0], key), false, key);
+});
+
+test('probe stats report driver bytes and accepted frames independently of replay and rendering', async t => {
+    const drivers = new Map();
+    const { origin } = await fixture(t, { captureFactory: undefined,
+        openTransport: async (settings, callbacks) => {
+            const driver = { callbacks, bytes: 0 };
+            drivers.set(settings.mode, driver);
+            return { close: async () => {}, captureDiagnostics: () => ({ receivedBytes: driver.bytes }) };
+        } });
+    const client = await connection(t, origin);
+    assert.equal((await client.request({ cmd: 'probe-stats' })).code, 'pair-required');
+    await client.request({ cmd: 'pair', code: 'test-owner-code' });
+    const openProbe = () => client.request({ cmd: 'open', source: 'imu', settings: { mode: 'probe' } });
+    await openProbe();
+    await client.request({ cmd: 'open', source: 'serial', settings: { mode: 'serial' } });
+    const push = (driver, bytes, first, count) => {
+        driver.bytes += bytes;
+        driver.callbacks.onSamples({ first, count, rate: 1000, channelCount: 1, clock: 'host-observation',
+            timestamps: Float64Array.from({ length: count }, () => Date.now()), values: new Float64Array(count),
+            droppedFrames: 10 });
+    };
+    const read = async () => {
+        const result = await client.request({ cmd: 'probe-stats' });
+        assert.equal(result.ok, true, result.error);
+        assert.ok(Number.isFinite(result.observedAt));
+        assert.deepEqual(Object.keys(result.sources), ['imu']);
+        return result.sources.imu;
+    };
+    push(drivers.get('probe'), 256, 10, 2);
+    const first = await read();
+    assert.deepEqual([first.receivedBytes, first.frames, first.active], [256, 2, true]);
+
+    await client.request({ cmd: 'visibility', source: 'imu', visible: false });
+    assert.deepEqual(await read(), { ...first, active: false });
+    await client.request({ cmd: 'close', source: 'imu' });
+    assert.deepEqual(await read(), { ...first, active: false });
+
+    await openProbe();
+    push(drivers.get('probe'), 128, 0, 1);
+    const resumed = await read();
+    assert.deepEqual([resumed.receivedBytes, resumed.frames, resumed.active], [384, 3, true]);
+    assert.notEqual(resumed.revision, first.revision);
+    await client.request({ cmd: 'capture-clear' });
+    const cleared = await read();
+    assert.deepEqual([cleared.receivedBytes, cleared.frames], [0, 0]);
+    assert.notEqual(cleared.revision, resumed.revision);
+    push(drivers.get('probe'), 96, 1, 1);
+    const afterClear = await read();
+    assert.deepEqual([afterClear.receivedBytes, afterClear.frames], [96, 1]);
 });
 
 test('closing the capture gate omits paused serial and PCM from backend history', async t => {

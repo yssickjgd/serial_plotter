@@ -307,7 +307,7 @@
         field.type = 'uint' + field.byteLength * 8; delete field.checksum;
     }
     const compiled = Protocol.compile(preset), canonicalSchema = compiled.schema;
-    const RoboMasterProtocol = { schema: canonicalSchema, preset: canonicalSchema, compiled, source,
+    const RoboMasterProtocol = { schema: canonicalSchema, preset: canonicalSchema, compiled, source, pathNamespace: 'rm2026',
         // Keep the former representation available for explicit legacy imports
         // and migration checks; new presets always use the independent rules.
         legacySchema: legacyCompiled.schema,

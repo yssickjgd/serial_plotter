@@ -33,6 +33,50 @@ test('a fixed Y range limits calculated wavelet rows and zoom only changes the v
     assert.match(view.wavelet.message, /超出可分析频带/);
 });
 
+test('STFT and paused wavelet wheel previews keep cached coefficients and defer viewport computation', t => {
+    const { bootArrayApplication } = require('./helpers/widgetAppHarness');
+    const { AnalysisPlot } = require('../analysisPlot');
+    const f = bootArrayApplication(); t.after(() => f.app.dispose());
+    let now = 0, id = 0;
+    const queued = new Map();
+    Object.assign(f.window, {
+        performance: { now: () => now },
+        requestAnimationFrame: callback => { queued.set(++id, callback); return id; },
+        cancelAnimationFrame: id => queued.delete(id)
+    });
+    const advance = time => {
+        now = time;
+        const callbacks = [...queued.values()];
+        queued.clear();
+        callbacks.forEach(callback => callback(time));
+    };
+    for (const paused of [false, true]) {
+        const svg = f.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        const view = new AnalysisPlot(svg, 'wavelet', source(512),
+            { ...base, stftWindowPoints: 64, frequencyRows: 4, yAuto: false, yMin: 60, yMax: 220 }, 256, clock);
+        t.after(() => view.dispose());
+        view.setPaused(paused);
+        view.renderNow();
+        assert.equal(view.showingStft, !paused);
+        const cache = view.heatmap.snapshot;
+        const [first, last] = view.range;
+        let calls = 0;
+        const update = view.updateWavelet.bind(view);
+        view.updateWavelet = (...args) => { calls++; return update(...args); };
+        const { left, right, top, bottom } = view.area;
+        svg.dispatchEvent({ type: 'wheel', clientX: (left + right) / 2, clientY: (top + bottom) / 2, deltaY: -1 });
+        advance(now + 32);
+        view.renderNow();
+        assert.ok(view.range[1] - view.range[0] < last - first);
+        assert.equal(view.heatmap.snapshot, cache);
+        assert.equal(calls, 0);
+        advance(now + 168);
+        view.renderNow();
+        assert.equal(calls, 1);
+        view.dispose();
+    }
+});
+
 test('wavelet calculation and time resolution stay bounded within a longer presentation and historical selection', t => {
     const { bootArrayApplication } = require('./helpers/widgetAppHarness');
     const { AnalysisPlot } = require('../analysisPlot');
@@ -463,9 +507,14 @@ test('wavelet zoom paints the cached coefficients without submitting analysis fr
     const update = t.mock.method(view.wavelet, 'update');
     const range = view.range.slice(0, 2);
     view.setZoom([range[0] + .05, range[1] - .02]);
-    const paint = f.rafs.get(view.pending);
-    assert.ok(paint);
-    paint(0);
+    const paint = () => {
+        const frame = f.app.widgets.presentationFrame;
+        const callback = f.rafs.get(frame);
+        assert.ok(callback);
+        f.rafs.delete(frame);
+        callback(f.context.performance.now());
+    };
+    paint();
     assert.equal(update.mock.callCount(), 0);
     assert.equal(view.waveletDrawSnapshot, previous);
     assert.ok(view.range[1] < range[1]);
@@ -475,7 +524,7 @@ test('wavelet zoom paints the cached coefficients without submitting analysis fr
     t.mock.method(view.viewport, 'point', () => end);
     view.down({}, start);
     view.move({});
-    f.rafs.get(view.pending)(0);
+    paint();
     assert.equal(update.mock.callCount(), 0);
     assert.ok(view.overlay.querySelector('rect'), 'selection is painted while coefficients remain pending');
 });

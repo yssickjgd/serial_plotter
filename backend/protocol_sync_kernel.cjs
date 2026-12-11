@@ -41,7 +41,8 @@ async function runProtocolSync(task, context) {
         else if (entry.type === 'stop') {
             if (frames.active) { frames.stop(); frames.version++; }
         }
-        else if (entry.type === 'synchronization') frames.updateSynchronization(entry.settings, { timestamp: entry.timestamp });
+        else if (entry.type === 'synchronization')
+            frames.updateSynchronization(entry.settings, { timestamp: entry.timestamp, resetChannels: entry.resetChannels });
         else if (entry.type === 'definitions') {
             frames.names = entry.names;
             const settings = { ...entry.options, numberMap: entry.options?.numberMap && new Map(entry.options.numberMap) };

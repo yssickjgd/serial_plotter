@@ -1,19 +1,24 @@
 /** Own view instances and bind the one property inspector to the selected widget. */
+const overviewPresentationInterval = 1000 / 12;
+const overviewFrameBudget = 5;
+
 class WidgetController {
-    constructor({ document, service, globals, workspace, onChange = () => {}, onRulesChange = () => {}, onActivate = () => {},
+    constructor({ document, service, globals, workspace, deleteConfirmation, onChange = () => {}, onRulesChange = () => {}, onActivate = () => {},
         onBeforeChannelRenumber = () => {}, onChannelMetadataChange = () => {},
         getConnections = () => [{ id: 'primary', name: '主连接', capture: service }],
-        getWorkspaceCapture = () => null, getSourcePlotTimeline = () => null,
+        getWorkspaceCapture = () => null, getLinkedChannel = () => null, getSourcePlotTimeline = () => null,
         onTextPreparation = null, projectReceiveTime = null }) {
         this.document = document;
         this.service = service;
         this.getConnections = getConnections;
         this.getWorkspaceCapture = getWorkspaceCapture;
+        this.getLinkedChannel = getLinkedChannel;
         this.getSourcePlotTimeline = getSourcePlotTimeline;
         this.projectReceiveTime = projectReceiveTime;
         this.captureHidden = false;
         this.globals = globals;
         this.workspace = workspace;
+        this.deleteConfirmation = deleteConfirmation;
         this.onChange = onChange;
         this.onTextPreparation = onTextPreparation;
         this.onRulesChange = onRulesChange;
@@ -23,6 +28,8 @@ class WidgetController {
         this.onActivate = onActivate;
         this.widgets = new Map();
         this.activeId = null;
+        this.presentationJobs = new Map();
+        this.presentationFrame = this.presentationTimer = null;
         this.nextNumber = 1;
         this.decodeCache = new WeakMap();
         this.registry = new Map();
@@ -75,6 +82,83 @@ class WidgetController {
     }
     register(type, definition) { this.registry.set(type, definition); }
 
+    _foregroundPresentation() {
+        const selected = this.widgets.get(this.presentationFocus) ?? this.active;
+        if (selected?.view && selected.intersecting !== false) return selected;
+        return [...this.widgets.values()].find(widget => widget.view && widget.intersecting !== false);
+    }
+    _queuePresentation(widget, callback) {
+        this.presentationJobs.set(widget, callback);
+        this._schedulePresentation();
+        return () => {
+            if (this.presentationJobs.get(widget) !== callback) return;
+            this.presentationJobs.delete(widget);
+            if (!this.presentationJobs.size) this._cancelPresentation();
+        };
+    }
+    _cancelPresentation() {
+        if (this.presentationFrame !== null) cancelAnimationFrame(this.presentationFrame);
+        clearTimeout(this.presentationTimer);
+        this.presentationFrame = this.presentationTimer = null;
+    }
+    _schedulePresentation() {
+        if (this.disposed || this.presentationFrame !== null || !this.presentationJobs.size) return;
+        const now = performance.now(), foreground = this._foregroundPresentation();
+        let due = Infinity;
+        for (const widget of this.presentationJobs.keys())
+            due = Math.min(due, widget === foreground ? now : widget.presentationDue ?? now);
+        if (this.presentationTimer !== null && this.presentationTimerDue <= due) return;
+        clearTimeout(this.presentationTimer);
+        this.presentationTimer = null;
+        if (due > now) {
+            this.presentationTimerDue = due;
+            this.presentationTimer = setTimeout(() => {
+                this.presentationTimer = null;
+                this._schedulePresentation();
+            }, due - now);
+        } else {
+            this.presentationFrame = requestAnimationFrame(() => this._presentWidgets());
+        }
+    }
+    _presentWidgets() {
+        const foreground = this._foregroundPresentation();
+        const focusPaint = foreground && this.focusPaintPending === foreground.id && this.presentationJobs.has(foreground);
+        const draw = widget => {
+            const callback = this.presentationJobs.get(widget);
+            this.presentationJobs.delete(widget);
+            if (widget.presentationResize) {
+                widget.presentationResize = false;
+                widget.view.resize?.();
+            }
+            callback();
+        };
+        const started = performance.now();
+        const jobs = [...this.presentationJobs.keys()];
+        try {
+            if (focusPaint) this.focusPaintPending = null;
+            if (this.presentationJobs.has(foreground)) draw(foreground);
+            let presentedBackground = false;
+            if (!focusPaint) for (const widget of jobs) {
+                if (widget === foreground || !this.presentationJobs.has(widget) ||
+                    (widget.presentationDue ?? 0) > started) continue;
+                if (presentedBackground && performance.now() - started >= overviewFrameBudget) break;
+                widget.presentationDue = started + overviewPresentationInterval;
+                draw(widget);
+                presentedBackground = true;
+            }
+        } finally {
+            this.presentationFrame = null;
+            this._schedulePresentation();
+        }
+    }
+    setPresentationFocus(id) {
+        this.presentationFocus = this.focusPaintPending = id;
+        const widget = this.widgets.get(id);
+        if (widget?.view?.prioritizePresentation) widget.view.prioritizePresentation();
+        else widget?.view?.invalidateData();
+        this._schedulePresentation();
+    }
+
     _isAnalysis(type) { return type === 'xy' || type === 'histogram' || type === 'wavelet'; }
     _refreshWidgetVisibility(widget) {
         const deferred = this._isAnalysis(widget.type) && widget.settings.connectionSource === 'workspace' &&
@@ -98,16 +182,18 @@ class WidgetController {
     samplingWindow(widget) {
         const { referenceSampleRate, microphoneSampleRate, minPoints, maxPlotWindowPoints } = SerialPlotter.Limits;
         const { capture, source, settings } = widget, engine = capture.dataEngine;
+        const probe = source === engine?.pcmSource && engine.numericInputKind === 'probe';
         const response = widget.type === 'wave' && settings.plotContent === 'response';
         const timing = this.getWorkspaceCapture()?.timebases?.[settings.connectionSource ?? 'primary'];
         // The configured workspace rate may already have changed while the old frame table is still displayed.
         const rate = response ? Number(settings.plotResponseSampleRate) :
             settings.connectionSource === 'workspace' ? source.frames.sampleRate :
-                source === engine?.pcmSource ? source.sampleRate.rate || microphoneSampleRate :
+                source === engine?.pcmSource ? source.sampleRate.rate || (probe ? referenceSampleRate : microphoneSampleRate) :
                     source === engine?.syncSource ? source.sampleRate.rate :
                         timing?.mode === 'fixed' ? timing.sampleRate : source.sampleRate?.rate;
         const label = response ? '系统响应采样率' : settings.connectionSource === 'workspace' || source === engine?.syncSource
-            ? '同步采样率' : source === engine?.pcmSource ? '麦克风采样率' : timing?.mode === 'fixed' ? '设定帧率' : '估算帧率';
+            ? '同步采样率' : probe ? '探针标称采样率' :
+                source === engine?.pcmSource ? '麦克风采样率' : timing?.mode === 'fixed' ? '设定帧率' : '估算帧率';
         const calculationRate = rate > 0 ? rate : referenceSampleRate;
         const requested = Math.max(minPoints, Math.round(Number(this.globals.plotWindowSeconds) * calculationRate));
         const capacity = Number(this.globals.maxPoints);
@@ -200,11 +286,13 @@ class WidgetController {
         if (canvas) this._listen(canvas, 'pointerdown', event => {
             if (event.button === 0 && !event.ctrlKey && !event.metaKey) canvas.focus({ preventScroll: true });
         }, widget.cleanups ??= []);
+        const presentation = { request: callback => this._queuePresentation(widget, callback),
+            isBackground: () => widget !== this._foregroundPresentation() };
         if (type === 'wave') {
             widget.responseFrames = new SerialPlotter.SystemResponseFrames({ backend: this.service.workerPool.backend,
                 onChange: () => widget.view?._markViewDirty() });
             widget.view = new SerialPlotter.Plotter(refs['waveform-canvas'], source.frames, {
-                viewOnly: true, fftWorkerPool: this.service.workerPool.available || this.service.workerPool.backend
+                viewOnly: true, presentation, fftWorkerPool: this.service.workerPool.available || this.service.workerPool.backend
                     ? this.service.workerPool : null,
                 elements: {
                 scrollWrap: refs['plot-scrollbar-wrap'], scrollThumb: refs['plot-scrollbar-thumb'],
@@ -226,7 +314,7 @@ class WidgetController {
                 this.onChange();
             };
         } else if (type === 'pose') widget.view = new SerialPlotter.PoseView(refs['pose-canvas'], source.frames, {
-            settings, statusElement: refs['pose-status'], getRebuilding: () => widget.source.rebuilding || widget.source.frames.rebuilding,
+            settings, presentation, statusElement: refs['pose-status'], getRebuilding: () => widget.source.rebuilding || widget.source.frames.rebuilding,
             getGeneration: () => `${widget.settings.connectionSource}:${widget.capture.epoch}:${widget.source.generation}`,
             onCameraChange: camera => {
                 if (widget.disposed) return;
@@ -243,6 +331,10 @@ class WidgetController {
                 const ordinal = index >= 0 ? frames.frameOrdinalAt?.(index) : null;
                 if (widget.capture.dataEngine?.pcmSource === widget.source) {
                     const rate = widget.source.sampleRate.rate;
+                    if (widget.capture.dataEngine.numericInputKind === 'probe') {
+                        const first = frames.frameOrdinalAt(0), origin = frames.timestampAt(0), timestamp = frames.timestampAt(index);
+                        return { rate, time: first / rate + (timestamp - origin) / 1000, pcm: true };
+                    }
                     return { rate, time: ordinal != null && rate > 0 ? ordinal / rate : NaN, pcm: true };
                 }
                 const sectionIndex = timeline?.valid && ordinal != null ? timeline.sections.findLastIndex(entry => entry.from <= ordinal) : -1;
@@ -265,7 +357,7 @@ class WidgetController {
                 return { rate, time: ordinal != null && rate > 0 && (fixed || type === 'wavelet') ? ordinal / rate : elapsed };
             }, ['wavelet', 'histogram'].includes(type) || type === 'xy' &&
                 (this.service.workerPool.available || this.service.workerPool.backend) ? this.service.workerPool : null,
-            index => this.channelColor(index, this.globalsFor(widget.capture).channelColors), {
+            index => this.channelColor(index, this.globalsFor(widget.capture).channelColors), { presentation,
                 scrollWrap: refs['plot-scrollbar-wrap'], scrollThumb: refs['plot-scrollbar-thumb'],
                 yScrollWrap: refs['plot-y-scrollbar-wrap'], yScrollThumb: refs['plot-y-scrollbar-thumb']
             });
@@ -273,7 +365,7 @@ class WidgetController {
                 if (this.active === widget) SerialPlotter.AnalysisInspector.refreshWaveletResolution(
                     this.element('tab-analysis-display'), widget);
             };
-        } else widget.view = new SerialPlotter.MonitorView(refs['data-log'], source.frames, {
+        } else widget.view = new SerialPlotter.MonitorView(refs['data-log'], source.frames, { presentation,
             decodeCache: this.decodeCache, txFrames: capture.txFrames, getSourceErrors: () => widget.source.errors,
             getPendingFrame: () => widget.source.rebuilding ? null : widget.source.parser.pendingIdleFrame?.(),
             onTextPreparation: this.onTextPreparation && ((fraction, done, total) => this.onTextPreparation(widget, fraction, done, total))
@@ -292,8 +384,11 @@ class WidgetController {
         this._refreshWidgetVisibility(widget);
         if (typeof IntersectionObserver === 'function') {
             widget.visibility = new IntersectionObserver(entries => {
+                const entering = !widget.intersecting && entries.at(-1).isIntersecting;
                 widget.intersecting = entries.at(-1).isIntersecting;
+                if (entering) widget.view.prioritizePresentation?.();
                 this._refreshWidgetVisibility(widget);
+                this._schedulePresentation();
             }, { root: this.element('workspace-viewport') });
             widget.visibility.observe(element);
         }
@@ -337,12 +432,14 @@ class WidgetController {
             alignment.textContent = settings.plotViewMode === 'time' ? capture.alignmentLabel ?? '全局通道 · 近似对齐' : '全局通道 · 同步采样频谱';
             alignment.title = alignment.textContent;
             const timing = this.getWorkspaceCapture()?.timebases?.[settings.connectionSource ?? 'primary'];
-            const audio = capture.dataEngine?.pcmSource === widget.source;
-            const timeline = !combined && !response && !audio ? this.getSourcePlotTimeline(widget.source) : null;
+            const numeric = capture.dataEngine?.pcmSource === widget.source;
+            const probe = numeric && capture.dataEngine.numericInputKind === 'probe';
+            const audio = numeric && !probe;
+            const timeline = !combined && !response && !numeric ? this.getSourcePlotTimeline(widget.source) : null;
             view.timeProjection = timeline?.valid ? timeline : null;
-            view.receiveTimeAxis = !combined && !response && !audio && timing?.mode !== 'fixed';
+            view.receiveTimeAxis = !combined && !response && (probe || !audio && timing?.mode !== 'fixed');
             view.fixedTimeRate = response || combined ? 0 : audio ? widget.source.sampleRate.rate :
-                timing?.mode === 'fixed' && widget.source !== capture.dataEngine?.syncSource ? timing.sampleRate : 0;
+                !probe && timing?.mode === 'fixed' && widget.source !== capture.dataEngine?.syncSource ? timing.sampleRate : 0;
             if (!response && !combined) view.setSampleRateHz(view.fixedTimeRate || widget.source.sampleRate?.rate || 0);
             const { points, rate } = this.samplingWindow(widget);
             if (combined && !response) view.setSampleRateHz(rate);
@@ -374,7 +471,7 @@ class WidgetController {
             view.setComputeWindowPoints(settings.computeWindowPoints);
             const db = this._magnitudeUnit(settings) === 'db';
             // A fixed-rate source defaults to seconds until the user chooses a unit.
-            const useSeconds = !response && (combined || ((audio || view.fixedTimeRate || view.timeProjection) && !settings.plotTimeXUnitExplicit));
+            const useSeconds = !response && (combined || ((numeric || view.fixedTimeRate || view.timeProjection) && !settings.plotTimeXUnitExplicit));
             view.setDisplayOptions({ displayMode: settings.plotViewMode, traceMode: settings.plotTraceMode,
                 timeXUnit: useSeconds ? 's' : settings.plotTimeXUnit,
                 timeFreezeXOnZoom: settings.plotTimeFreezeXOnZoom,
@@ -440,8 +537,12 @@ class WidgetController {
         if (nextId !== this.activeId) this._commitTitle();
         this._saveInspectorScroll();
         this.inspectorTab = null;
+        const changed = this.activeId !== nextId;
         this.activeId = nextId;
         const widget = this.active;
+        if (changed && !this.presentationFocus && widget?.intersecting !== false)
+            widget?.view?.prioritizePresentation?.();
+        this._schedulePresentation();
         if (!this._isAnalysis(widget?.type)) SerialPlotter.AnalysisInspector.clear(this.element('tab-analysis-display'));
         if (widget?.type !== 'pose') this.poseConfigView.clear();
         this.element('widget-selection-prompt').hidden = Boolean(widget);
@@ -464,6 +565,7 @@ class WidgetController {
         typeLabel.hidden = !widget;
         typeLabel.textContent = widget ? this.registry.get(widget.type).title + '控件' : '';
         if (!widget) {
+            this._clearProtocolFields();
             for (const id of ['channel-config-list', 'monitor-channel-list']) this.channelView.clear(this.element(id));
             this.onActivate(null); return;
         }
@@ -508,11 +610,13 @@ class WidgetController {
         return registry;
     }
 
-    channelMeta(widget = this.active, capture = widget?.capture ?? this.service) {
+    channelMeta(widget = this.active, capture = widget?.capture ?? this.service, {
+        rawChannelVisible = index => capture.dataEngine?.isMappedRawChannel?.(index) !== false
+    } = {}) {
         const frames = capture.numericSource.frames, { channelColors } = this.channelGlobals(capture);
         const response = widget?.type === 'wave' && widget.settings.plotContent === 'response';
         return this.getChannelRegistry(capture).getChannels()
-            .filter(entry => entry.type !== 'raw' || capture.dataEngine?.isMappedRawChannel?.(entry.number - 1) !== false)
+            .filter(entry => entry.type !== 'raw' || rawChannelVisible(entry.number - 1))
             .map(entry => ({ index: entry.number - 1, number: entry.number,
                 definition: entry.definition, color: this.channelColor(entry.number - 1, channelColors), name: entry.name,
                 signal: response ? ['constant', 'system'].includes(entry.type) : frames.isSignal(entry.number - 1) }));
@@ -566,6 +670,7 @@ class WidgetController {
         const widget = this.active;
         if (widget?.type !== 'wave' && widget?.type !== 'byte') return;
         if (!widget || !(widget.type === 'wave' ? widget.view.frames : widget.capture.numericSource.frames).isSignal(index)) return;
+        const shownChannels = visible && !this.channelVisible(widget, index) ? [index] : [];
         if (widget.type === 'wave') {
             widget.view.setChannelVisible(index, visible); widget.settings[this._channelSettingsKey(widget)] = widget.view.getChannelMeta();
         } else {
@@ -575,10 +680,19 @@ class WidgetController {
             this.displayView.elements.numericHiddenChannels.value = JSON.stringify([...hidden]);
             widget.view.setDisplayOptions(widget.settings.monitorDisplay);
         }
-        this.onChange();
+        this.onChange({ widget, shownChannels });
     }
 
     setChannelColor(index, color, capture = this.service) {
+        const channel = this.getChannelRegistry(capture).get(index + 1);
+        const linked = channel && this.getLinkedChannel(capture, channel);
+        const counterpart = linked && this.getChannelRegistry(linked.capture).get(linked.key);
+        this.applyChannelColor(index, color, capture);
+        if (counterpart) this.applyChannelColor(counterpart.number - 1, color, linked.capture);
+        this.onChange();
+    }
+
+    applyChannelColor(index, color, capture) {
         const { channelColors } = this.globalsFor(capture);
         channelColors[index] = color;
         // Keep colors at intervening indices valid for imported/saved arrays.
@@ -593,7 +707,6 @@ class WidgetController {
         }
         if (this.active?.capture === capture) this.channelView.setChannelColor(index, color);
         this.onChannelMetadataChange(index, { color }, capture);
-        this.onChange();
     }
 
     validateChannelDefinition(definition, capture = this.service) {
@@ -752,16 +865,73 @@ class WidgetController {
     }
 
     setChannelName(index, name, capture = this.service) {
-        const local = this.channelGlobals(capture), registry = this.getChannelRegistry(capture);
-        name = registry.rename(index + 1, name).name;
-        local.channelDefinitions = registry.getDefinitions();
-        local.channelNames = registry.getNames(); local.channelRecords = registry.toJSON();
-        capture.channelNames = local.channelNames;
-        capture.channelDefinitions = local.channelDefinitions;
-        for (const source of capture.sources) if (source.kind === 'numeric') {
-            source.frames.channelNames = local.channelNames; source.frames.names = local.channelNames;
+        this.setChannelNames(capture, [[index + 1, name]]);
+    }
+
+    _channelNameGroups(capture, edits) {
+        const groups = new Map(), registry = this.getChannelRegistry(capture);
+        const add = (target, targetKey, key, name) => {
+            if (!groups.has(target)) groups.set(target, new Map());
+            groups.get(target).set(targetKey, { key, name });
+        };
+        for (const [key, name] of edits) {
+            const channel = registry.get(key);
+            if (!channel) throw new Error('通道已变更，请重新编辑名称');
+            if (channel.name === name) continue;
+            add(capture, channel.id, key, name);
+            const linked = this.getLinkedChannel(capture, channel);
+            if (linked) add(linked.capture, linked.key, key, name);
         }
-        for (let i = 0; i < local.channelNames.length; i++) local.channelNames[i] ??= SerialPlotter.formatChannelId(i);
+        return groups;
+    }
+
+    checkChannelNames(capture, edits) {
+        const errors = new Map();
+        for (const [target, changes] of this._channelNameGroups(capture, edits)) {
+            const updates = [...changes].map(([key, { name }]) => [key, name]);
+            const result = this.getChannelRegistry(target).checkNameUpdates(updates);
+            const label = target === this.getWorkspaceCapture() ? '全局通道' : '来源通道';
+            for (const [targetKey, message] of result.errors) {
+                const { key } = changes.get(targetKey);
+                if (!errors.has(key)) errors.set(key, label + ' · ' + message);
+            }
+        }
+        return errors;
+    }
+
+    prepareChannelNames(capture, edits) {
+        const groups = this._channelNameGroups(capture, edits);
+        return [...groups].map(([target, updates]) => {
+            const current = this.getChannelRegistry(target);
+            const preview = new SerialPlotter.ChannelRegistry({ rawCount: current.rawCount,
+                definitions: current.getDefinitions(), channels: current.toJSON() });
+            try { return { capture: target, registry: preview, channels: preview.renameMany([...updates].map(([key, { name }]) => [key, name])) }; }
+            catch (error) {
+                const label = target === this.getWorkspaceCapture() ? '全局通道' : '来源通道';
+                throw new Error(label + ' · ' + error.message);
+            }
+        });
+    }
+
+    setChannelNames(capture, edits) {
+        const plans = this.prepareChannelNames(capture, edits);
+        for (const { capture, registry } of plans) {
+            const local = this.channelGlobals(capture);
+            local.channelDefinitions = registry.getDefinitions();
+            local.channelNames = registry.getNames(); local.channelRecords = registry.toJSON();
+            for (let i = 0; i < local.channelNames.length; i++) local.channelNames[i] ??= SerialPlotter.formatChannelId(i);
+            capture.channelNames = local.channelNames;
+            capture.channelDefinitions = local.channelDefinitions;
+            for (const source of capture.sources ?? [capture.numericSource]) if (source.kind === 'numeric') {
+                source.frames.channelNames = local.channelNames; source.frames.names = local.channelNames;
+            }
+        }
+        for (const { capture, channels } of plans)
+            for (const { number, name } of channels) this.refreshChannelName(number - 1, name, capture);
+        if (plans.length) this.onChange();
+    }
+
+    refreshChannelName(index, name, capture) {
         for (const widget of this.widgets.values()) if (widget.capture === capture) {
             if (widget.type === 'wave') {
                 widget.view.setChannelName(index, name);
@@ -774,7 +944,6 @@ class WidgetController {
             if (this.active.type === 'pose' || this._isAnalysis(this.active.type)) this._renderChannels(this.active);
         }
         this.onChannelMetadataChange(index, { name }, capture);
-        this.onChange();
     }
 
     syncGlobals() {
@@ -1021,15 +1190,6 @@ class WidgetController {
         SerialPlotter.bindAutoApply(this.element('widget-title'), () => this._commitTitle(), this._listen.bind(this));
         this._listen(this.element('widget-title-tools'), 'pointerleave', () => this._commitTitle());
         this._listen(this.element('widget-delete'), 'click', () => { if (this.active) this.requestRemove(this.activeId); });
-        const dialog = this.element('widget-delete-dialog');
-        this._listen(this.element('widget-delete-cancel'), 'click', () => this._closeDeleteDialog());
-        this._listen(dialog, 'cancel', event => { event.preventDefault(); this._closeDeleteDialog(); });
-        this._listen(dialog, 'close', () => { if (!dialog.open) this.pendingDeleteId = null; });
-        this._listen(this.element('widget-delete-confirm'), 'click', () => {
-            const id = this.pendingDeleteId;
-            this._closeDeleteDialog();
-            if (id !== null && id !== undefined) this.remove(id);
-        });
         for (const [key, id] of Object.entries(this.fieldIds)) bindSetting(id, () => {
             const widget = this.active;
             if (!widget || !['byte', 'wave'].includes(widget.type) || this.binding) return;
@@ -1098,24 +1258,30 @@ class WidgetController {
         });
         for (const [id, visible] of [['btn-channels-all-on', true], ['btn-channels-all-off', false]])
             this._listen(this.element(id), 'click', () => {
-                if (this.active?.type !== 'wave') return;
-                this.active.view.setChannelSettings(this.active.view.getChannelMeta().map((channel, index) =>
-                    ({ ...channel, visible: visible && this.active.view.frames.isSignal(index) })));
-                this.active.settings[this._channelSettingsKey(this.active)] = this.active.view.getChannelMeta();
-                this._renderChannels(this.active); this.onChange();
+                const widget = this.active;
+                if (widget?.type !== 'wave') return;
+                const shownChannels = [];
+                widget.view.setChannelSettings(widget.view.getChannelMeta().map((channel, index) => {
+                    const show = visible && widget.view.frames.isSignal(index);
+                    if (show && !channel.visible) shownChannels.push(index);
+                    return { ...channel, visible: show };
+                }));
+                widget.settings[this._channelSettingsKey(widget)] = widget.view.getChannelMeta();
+                this._renderChannels(widget); this.onChange({ widget, shownChannels });
             });
     }
 
     _renderChannels(widget) {
+        this._clearProtocolFields();
         if (this._isAnalysis(widget.type)) {
             const channels = this.channelMeta(widget).filter(entry => entry.signal);
             const { points, text } = this.samplingWindow(widget);
             SerialPlotter.AnalysisInspector.render(this.document, widget, this.element('tab-analysis-display'),
-                this.element('tab-analysis-channels'), channels, next => {
+                this.element('tab-analysis-channels'), channels, (next, shownChannels) => {
                     if (this.active !== widget) return;
                     widget.settings = { ...widget.settings, ...next };
                     this.applySettings(widget);
-                    this.onChange();
+                    this.onChange({ widget, shownChannels });
                 }, { windowPoints: points, windowSeconds: this.globals.plotWindowSeconds, windowStatus: text,
                     setWindowSeconds: value => this.setPlotWindowSeconds(value),
                     preserveScroll: draw => this._preserveInspectorScroll(draw) });
@@ -1134,38 +1300,48 @@ class WidgetController {
 
     _renderProtocolFields(widget) {
         const host = this.element('monitor-channel-list'); this.channelView.clear(host);
+        const { ChannelPages, parseProtocolFieldPaths, appendProtocolFieldPath, bindProtocolFieldPathPicker } = SerialPlotter;
+        const source = widget.source, cleanups = [];
         const label = this.document.createElement('label'); label.className = 'input-group';
         label.textContent = '显示字段路径（每行一个，空白表示全部；结构路径包含全部子字段，Shift+Enter 换行）';
+        const row = this.document.createElement('div'); row.className = 'row';
+        const entry = this.document.createElement('div'); entry.className = 'input-group';
         const input = this.document.createElement('textarea'); input.rows = 4; input.value = (widget.settings.protocolFieldPaths ?? []).join('\n');
-        input.setAttribute('aria-label', '显示结构化字段'); label.append(input);
+        input.id = 'monitor-display-protocol-path'; label.setAttribute('for', input.id);
+        input.setAttribute('aria-label', '显示结构化字段'); entry.append(input);
+        const pickerHost = this.document.createElement('div'); pickerHost.style.alignSelf = 'flex-start';
+        const choice = this.document.createElement('input'); choice.type = 'hidden'; choice.id = 'monitor-display-protocol-picker';
+        pickerHost.append(choice);
+        row.append(entry, pickerHost);
+        const picker = new ChannelPages.PathChoice(this.document, choice, { filterId: 'monitor-display-protocol-picker-filter',
+            filterLabel: '筛选显示字段路径', placeholder: '字段路径', empty: '最近记录暂无匹配字段',
+            pathFor: ([path]) => ChannelPages.fieldPathParts(path) });
+        picker.trigger.setAttribute('aria-label', '添加显示字段路径');
+        picker.popup.setAttribute('aria-label', '选择显示字段路径');
         const hint = this.document.createElement('p'); hint.className = 'hint-text';
-        const source = widget.source, samples = [];
-        for (let index = source.frames.length - 1; index >= Math.max(0, source.frames.length - 16); index--)
-            samples.push((source.requestDecodeRecord ?? source.decodeRecord).call(source, index));
-        const describe = records => {
-            const paths = new Set();
-            for (const record of records) for (const field of record?.record?.flatFields ?? []) {
-                if (paths.size >= 80) break;
-                paths.add(field.path);
-            }
-            hint.textContent = paths.size ? `最近记录的字段：${[...paths].join('、')}` :
-                '收到消息后可查看字段路径。未选择数值映射的字段仍可显示和导出。';
-        };
-        if (samples.some(sample => typeof sample?.then === 'function')) {
-            hint.textContent = '正在读取最近记录的字段…';
-            void Promise.allSettled(samples).then(results => {
-                if (this.active === widget && widget.source === source)
-                    describe(results.filter(result => result.status === 'fulfilled').map(result => result.value));
-            });
-        } else describe(samples);
-        SerialPlotter.bindAutoApply(label, () => {
-            const paths = input.value.split(/[\n,]/).map(value => value.trim()).filter(Boolean);
+        hint.textContent = '收到消息后可从最近记录选择字段路径。未选择数值映射的字段仍可显示和导出。';
+        const currentSource = () => this.active === widget && widget.source === source && !widget.disposed && !source.rebuilding ? source : null;
+        const apply = () => {
+            if (this.active !== widget || widget.source !== source) return;
+            const paths = parseProtocolFieldPaths(input.value);
             const next = paths.length ? [...new Set(paths)] : null;
             if (JSON.stringify(next) === JSON.stringify(widget.settings.protocolFieldPaths ?? null)) return;
             widget.settings.protocolFieldPaths = next;
             widget.view.setProtocolOptions({ fieldPaths: widget.settings.protocolFieldPaths }); this.onChange();
+        };
+        SerialPlotter.bindAutoApply(entry, apply, (element, event, callback) => this._listen(element, event, callback, cleanups));
+        const binding = bindProtocolFieldPathPicker(picker, currentSource, path => {
+            input.value = appendProtocolFieldPath(input.value, path, '\n'); apply();
         });
-        host.append(label, hint);
+        cleanups.push(binding.dispose);
+        host.append(label, row, hint);
+        cleanups.push(() => { label.remove(); row.remove(); hint.remove(); });
+        this.protocolFieldCleanups = cleanups;
+    }
+
+    _clearProtocolFields() {
+        for (const cleanup of this.protocolFieldCleanups ?? []) cleanup();
+        this.protocolFieldCleanups = null;
     }
 
     _channelSettingsKey(widget) { return widget.settings.plotContent === 'response' ? 'responseChannels' : 'channels'; }
@@ -1277,6 +1453,18 @@ class WidgetController {
             else if (this._isAnalysis(widget.type)) this._refreshWidgetVisibility(widget);
         }
     }
+    clearCaptureViews() {
+        for (const widget of this.widgets.values()) {
+            if (widget.type === 'wave') {
+                delete widget.settings.viewport;
+                if (widget.settings.plotContent !== 'response') {
+                    widget.pendingViewport = null;
+                    this._cancelViewportRestore(widget);
+                }
+            }
+            widget.view.clear();
+        }
+    }
     setPaused(paused) {
         for (const widget of this.widgets.values()) {
             if (widget.type === 'wave' && widget.view.isPaused !== paused) widget.view.togglePause();
@@ -1318,22 +1506,15 @@ class WidgetController {
         }
         this.activate(this.activeId);
     }
-    _closeDeleteDialog() {
-        this.pendingDeleteId = null;
-        this.element('widget-delete-dialog').close();
-    }
     requestRemove(id) {
-        const widget = this.widgets.get(id), dialog = this.element('widget-delete-dialog');
-        if (this.disposed || !widget || this.pendingDeleteId != null || dialog.open) return false;
-        this.pendingDeleteId = id;
-        this.element('widget-delete-message').textContent = `确定删除控件“${widget.title}”吗？`;
-        dialog.showModal();
-        return true;
+        const widget = this.widgets.get(id);
+        if (this.disposed || !widget) return false;
+        return this.deleteConfirmation.request(widget, '删除控件', `确定删除控件“${widget.title}”吗？`, () => this.remove(id));
     }
     remove(id) {
         const widget = this.widgets.get(id);
         if (!widget) return;
-        if (this.pendingDeleteId === id) this._closeDeleteDialog();
+        this.deleteConfirmation.cancel(widget);
         this._cancelViewportRestore(widget);
         for (const cleanup of widget.cleanups ?? []) cleanup();
         widget.disposed = true; widget.visibility?.disconnect(); widget.chromeObserver?.disconnect(); widget.view.dispose(); widget.responseFrames?.dispose();
@@ -1355,7 +1536,8 @@ class WidgetController {
     }
     dispose() {
         this.disposed = true;
-        this._closeDeleteDialog();
+        this._cancelPresentation();
+        this._clearProtocolFields();
         this.channelView.dispose();
         this.poseConfigView.dispose();
         for (const cleanup of this.cleanups.splice(0)) cleanup();
@@ -1367,6 +1549,7 @@ class WidgetController {
             widget.disposed = true; widget.visibility?.disconnect(); widget.chromeObserver?.disconnect(); widget.view.dispose(); widget.responseFrames?.dispose(); widget.capture.releaseSource(widget.source);
         }
         this.widgets.clear();
+        this.presentationJobs.clear();
     }
 }
 globalThis.SerialPlotter ??= {};

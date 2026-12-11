@@ -102,7 +102,8 @@ class InputFrames {
         let numeric;
         if (captureRead || captureSlices) {
             const slice = captureSlices?.[0];
-            const width = batch.mode === 'PCM_Audio' ? 4 : batch.mode === 'Data_Array' ? 8 : 0;
+            const width = batch.mode === 'PCM_Audio' && [4, 8].includes(slice?.width) ? slice.width :
+                batch.mode === 'Data_Array' ? 8 : 0;
             if (!captureRead || captureSlices?.length !== 1 || rawPackets || !width || captureRead.end - captureRead.first !== rows ||
                 slice?.first !== 0 || slice.end !== rows || slice.channels !== columns.length || slice.width !== width ||
                 !(slice.bytes instanceof Uint8Array) || slice.bytes.byteLength !== rows * columns.length * width)
@@ -134,10 +135,10 @@ class InputFrames {
 }
 
 function setupLane(batch, previous, capacity) {
-    const { id, epoch, generation, mode, offset, audio, rate, channelRecords, packetGroups } = batch;
+    const { id, epoch, generation, mode, offset, audio, rate, channelRecords, packetGroups, numericInputKind } = batch;
     const workspaceColumns = batch.workspaceColumns == null ? undefined : new Set(batch.workspaceColumns);
     const protocol = mode === 'Self_Defined_Frame';
-    const identity = [id, epoch, generation, mode].join(':');
+    const identity = [id, epoch, generation, mode, numericInputKind].join(':');
     if (previous?.identity === identity) {
         previous.workspaceColumns = workspaceColumns;
         previous.settings.timeOffsetMs = offset;
@@ -151,7 +152,7 @@ function setupLane(batch, previous, capacity) {
     frames.append(batch, capacity);
     const source = { frames, generation, sampleRate: { rate } };
     const engine = {
-        mode, audioInput: audio, globals: { channelRecords },
+        mode, audioInput: audio, numericInputKind, globals: { channelRecords },
         arraySource: protocol ? null : source,
         recordsSource: protocol ? source : null,
         syncSource: { frames: { channelPacketGroups: packetGroups } },
@@ -288,7 +289,7 @@ function queryWorkspace(task, state) {
 }
 
 async function runWorkspace(task, context) {
-    const { key, capacity, memoryLimit, settings, revision, operation } = task;
+    const { key, capacity, memoryLimit, settings, revision, operation, owner } = task;
     if (typeof key !== 'string' || key.length > 64) throw new RangeError('同步工作区编号无效');
     if (['computed', 'computed-definitions', 'computed-read', 'computed-dispose', 'computed-wavelet-samples'].includes(operation))
         return runComputed(task, context);
@@ -296,14 +297,24 @@ async function runWorkspace(task, context) {
     context.set('workspaces', states);
     if (operation === 'workspace-csv' || operation === 'fft-snapshots' || operation === 'wavelet-samples')
         return queryWorkspace(task, states.get(key));
+    const currentOwner = context.get('workspace-owner');
     if (operation === 'dispose') {
+        if (owner !== currentOwner) return null;
         states.get(key)?.workspace.dispose();
         states.delete(key);
         return null;
     }
     if (operation !== 'collect') throw new RangeError('同步工作区操作无效');
+    if (owner !== undefined && (typeof owner !== 'string' || owner.length < 1 || owner.length > 64))
+        throw new RangeError('同步工作区页面编号无效');
+    if (owner !== currentOwner && !task.since) {
+        // A fresh browser replays retained captures with new local frame ordinals.
+        for (const { workspace } of states.values()) workspace.dispose();
+        states.clear();
+        context.set('workspace-owner', owner);
+    }
     let state = states.get(key);
-    if (!state && task.since)
+    if ((!state || owner !== currentOwner) && task.since)
         throw Object.assign(new Error('后端同步表需要从保留数据重建'), { code: 'backend-kernel-reset' });
     if (state?.revision !== revision || !state) {
         state?.workspace.dispose();
@@ -330,7 +341,6 @@ async function runWorkspace(task, context) {
         lanes.set(batch.id, source);
         return source;
     });
-    if (inputs) for (const key of lanes.keys()) if (!inputs.some(input => input.settings.id === key)) lanes.delete(key);
     const globals = workspace.dataEngine.globals;
     globals.channelNames = settings.channelNames ?? globals.channelNames;
     globals.channelColors = settings.channelColors ?? globals.channelColors;
@@ -338,6 +348,16 @@ async function runWorkspace(task, context) {
     workspace.methods = settings.methods ?? {};
     const frames = workspace.numericSource.frames;
     frames.sampleMethods = workspace.mappings.map(entry => workspace.methods[entry.sourceId] ?? 'hold');
+    for (const [channel, start] of task.liveStarts ?? []) {
+        if (!Number.isSafeInteger(channel) || channel < 0 || channel >= frames.rawChannelCount ||
+            !Number.isFinite(start?.receivedAt) || !Number.isFinite(start?.time))
+            throw new RangeError('新增同步通道的起始时间无效');
+        const previous = frames.liveStarts.get(channel);
+        if (previous?.time !== start.time || previous?.receivedAt !== start.receivedAt) {
+            frames.liveStarts.set(channel, start);
+            frames.version++;
+        }
+    }
     for (const { sequence, ...control } of task.controls ?? []) {
         if (sequence <= state.lastControl) continue;
         if (control.type === 'definitions') {
@@ -369,7 +389,7 @@ async function runWorkspace(task, context) {
             ? [[id, { ...boundary, source: lane.source }]] : [];
     }));
     const due = task.inputPending ? -Number.MAX_VALUE : !inputs ? Infinity
-        : workspace.collect(inputs, task.cutoff, task.limit, boundaries);
+        : workspace.collect(inputs, task.cutoff, task.limit, boundaries, task.deliveredThrough);
     const delta = packWorkspaceDelta(workspace, state.id, task.since);
     return { due, delta, lastControl: state.lastControl };
 }

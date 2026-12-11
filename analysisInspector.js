@@ -152,10 +152,10 @@
                 }
             }
         }
-        update(patch) {
+        update(patch, shownChannels) {
             const settings = settingsApi.normalize(this.widget.type, { ...this.settings, ...patch });
             const version = this.version;
-            this.onUpdate(settings);
+            this.onUpdate(settings, shownChannels);
             if (this.version === version) { this.settings = settings; this.draw(); }
         }
         property(parent, key, title, type) {
@@ -268,13 +268,16 @@
             const start = this.page(controls, 'xy-pairs', pairs.length, size, () => this.draw());
             for (let i = start; i < Math.min(start + size, pairs.length); i++) {
                 const pair = pairs[i], id = 'xy-' + i + '-', group = this.group(this.bindings, '轨迹 ' + (i + 1));
-                const edit = (key, value) => this.update({ pairs: pairs.map((p, j) => j === i ? { ...p, [key]: value } : p) });
+                const edit = (key, value, shownChannels) => this.update({
+                    pairs: pairs.map((p, j) => j === i ? { ...p, [key]: value } : p)
+                }, shownChannels);
                 this.channel(group, id + 'x', 'X 通道', pair.x, value => edit('x', value));
                 this.channel(group, id + 'y', 'Y 通道', pair.y, value => edit('y', value));
                 const actions = this.element('div', 'xy-trace-actions');
                 group.append(actions);
                 this.field(actions, id + 'color', '颜色', 'color', pair.color, value => edit('color', value));
-                this.field(actions, id + 'visible', '显示轨迹', 'checkbox', pair.visible, value => edit('visible', value));
+                this.field(actions, id + 'visible', '显示轨迹', 'checkbox', pair.visible,
+                    value => edit('visible', value, value && !pair.visible ? [pair.x, pair.y] : undefined));
                 this.button(actions, '删除此组', () => {
                     this.resetPickers(); this.update({ pairs: pairs.filter((_, j) => i !== j) });
                 }, id + 'remove').disabled = pairs.length === 1;

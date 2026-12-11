@@ -29,6 +29,36 @@ test('empty protocol libraries remain empty after configuration restore; presets
     finally { restored.app.dispose(); }
 });
 
+test('the field mapping picker browses branches and bitfields and searches across directories', t => {
+    const f = fixture(t), view = f.app.engineView;
+    const preset = require('../robomasterProtocol').RoboMasterProtocol.createSchema();
+    f.change('engine-mode', 'Self_Defined_Frame');
+    view.updateProtocolLibrary([preset], preset.id);
+    f.click('engine-mapping-path-toggle');
+    const popup = f.get('engine-mapping-path-options');
+    const folder = name => popup.querySelector('[data-choice-folder="' + name + '"]');
+    assert.ok(folder('payload'));
+    folder('payload').click();
+    folder('比赛状态数据').click();
+    folder('game_type_progress').click();
+    const radios = popup.querySelectorAll('input').filter(input => input.type === 'radio');
+    const own = radios.find(input => input.parentNode.textContent === 'game_type_progress');
+    assert.ok(own);
+    assert.ok(radios.some(input => input.parentNode.textContent === 'game_progress'));
+    own.click();
+    assert.equal(f.get('engine-mapping-path-toggle').textContent, 'payload.比赛状态数据.game_type_progress');
+    f.click('engine-mapping-path-toggle');
+    const search = f.get('engine-mapping-path-search');
+    search.value = 'winner'; search.dispatchEvent({ type: 'input' });
+    const winner = popup.querySelectorAll('input').find(input => input.parentNode.textContent.includes('比赛结果数据.winner'));
+    assert.ok(winner);
+    const directory = popup.querySelector('[data-choice-directory]');
+    assert.equal(directory.hidden, true);
+    search.value = ''; search.dispatchEvent({ type: 'input' });
+    directory.querySelector('button').click();
+    assert.ok(folder('game_type_progress'));
+});
+
 test('protocol entry opens an existing library when no protocol is selected without adding a default', t => {
     const f = fixture(t), view = f.app.engineView;
     view.updateProtocolLibrary([schema()], null);

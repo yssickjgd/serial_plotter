@@ -611,6 +611,41 @@ test('a frozen wavelet drag keeps the axis seen on pointer down while capture co
     }
 });
 
+for (const viewMode of ['magnitude', 'spectrogram']) {
+    test(viewMode + ' Shift wheel pans retained time or frequency without changing the other axis', async t => {
+        const f = bootArrayApplication(); t.after(() => f.app.dispose());
+        const { source, view } = f.app.widgets.create({ type: 'wavelet', settings: { viewMode } });
+        source.sampleRate.rate = 1000;
+        for (let i = 0; i < 1024; i++) source.frames.append([Math.cos(Math.PI * i / 8)], undefined, '', i + 1, 2000 + i);
+        f.click('btn-pause');
+        for (let i = 0; i < 5; i++) await f.tick();
+        assert.equal(view.showingStft, viewMode === 'spectrogram');
+        const { left, right, top, bottom } = view.area;
+        const [first, last, low, high] = view.range;
+        assert.equal(high, 500);
+        const wheel = (clientX, clientY, deltaY, shiftKey) =>
+            view.svg.dispatchEvent({ type: 'wheel', clientX, clientY, deltaY, shiftKey });
+        wheel((left + right) / 2, (top + bottom) / 2, -120, false);
+        for (let i = 0; i < 5; i++) await f.tick();
+        const zoomed = [...view.range];
+        assert.ok(zoomed[0] > first && zoomed[1] < last);
+        wheel((left + right) / 2, (top + bottom) / 2, -120, true);
+        for (let i = 0; i < 5; i++) await f.tick();
+        assert.ok(view.range[0] < zoomed[0]);
+        assert.ok(Math.abs(view.range[1] - view.range[0] - (zoomed[1] - zoomed[0])) < 1e-8);
+        assert.deepEqual([...view.range.slice(2)], [low, high]);
+        assert.equal(view.historyOrdinal, null);
+        const pannedTime = [...view.range.slice(0, 2)];
+        wheel(right + 5, (top + bottom) / 2, -120, false);
+        for (let i = 0; i < 5; i++) await f.tick();
+        const zoomedFrequency = [...view.range.slice(2)];
+        wheel(right + 5, (top + bottom) / 2, 120, true);
+        for (let i = 0; i < 5; i++) await f.tick();
+        assert.ok(view.range[2] < zoomedFrequency[0] && view.range[3] < zoomedFrequency[1]);
+        assert.deepEqual([...view.range.slice(0, 2)], pannedTime);
+    });
+}
+
 test('eviction slides an unavailable historical selection to the earliest retained samples', () => {
     const { FrameBuffer } = require('../frameBuffer');
     const { WaveletWindow } = require('../waveletPlot');

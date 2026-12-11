@@ -5,7 +5,13 @@
     const { moveWorkspaceRect, resizeWorkspaceRect } = typeof module !== 'undefined' && module.exports
         ? require('./monitorWorkspace') : root.SerialPlotter;
     const STEPS = [10, 20, 40];
+    const ZOOM_DURATION = 200;
     const validZoom = zoom => Number.isFinite(zoom) && zoom >= 0.25 && zoom <= 5;
+    const normalizeZoom = value => {
+        if (!Number.isFinite(value)) throw new RangeError('Workspace zoom must be finite');
+        return Math.max(0.25, Math.min(5, Math.round((value + Number.EPSILON) * 100) / 100));
+    };
+    const clampScroll = (offset, extent, visible) => Math.max(0, Math.min(offset, extent - visible));
     const round = (value, step) => Math.round(value / step) * step;
     const ceil = (value, step) => Math.ceil(value / step) * step;
     const overlaps = (a, b) => a.x < b.x + b.width && a.x + a.width > b.x &&
@@ -23,12 +29,12 @@
 
     class WidgetWorkspace {
         constructor({ viewport, surface, step = 10, zoom = 1, onActivate = () => {}, onResize = () => {}, onZoomChange = () => {},
-            onLayoutChange = () => {}, onScrollChange = () => {}, onDelete = () => {}, onDrop = () => {},
+            onLayoutChange = () => {}, onScrollChange = () => {}, onFocusChange = () => {}, onDelete = () => {}, onDrop = () => {},
             document = root.document, window = root.window }) {
             if (!STEPS.includes(step)) throw new RangeError('Workspace step must be 10, 20 or 40');
             if (!validZoom(zoom)) throw new RangeError('Workspace zoom must be between 0.25 and 5');
             Object.assign(this, { viewport, surface, step, zoom, onActivate, onResize, onZoomChange, onLayoutChange,
-                onDelete, onDrop, document, window });
+                onDelete, onDrop, onFocusChange, document, window });
             this.entries = new Map();
             this.activeId = null;
             this.selectedIds = new Set();
@@ -39,14 +45,18 @@
             this.contextFitNext = false;
             this.activationSequence = 0;
             this.gesture = null;
+            this.zoomAnimation = null;
             this.cleanups = [];
             this.disposed = false;
             viewport.style.overflow = 'auto';
             this.scaleLayer = document.createElement('div');
             this.scaleLayer.className = 'workspace-scale-layer';
             Object.assign(this.scaleLayer.style, { position: 'relative', overflow: 'clip' });
+            this.zoomLayer = document.createElement('div');
+            Object.assign(this.zoomLayer.style, { position: 'absolute', inset: '0', transformOrigin: '0 0' });
             viewport.appendChild(this.scaleLayer);
-            this.scaleLayer.appendChild(surface);
+            this.scaleLayer.appendChild(this.zoomLayer);
+            this.zoomLayer.appendChild(surface);
             Object.assign(surface.style, { position: 'absolute', left: '0', top: '0' });
             const clearSelection = event => {
                 // Activation can replace a log row before this event finishes bubbling.
@@ -58,25 +68,45 @@
                 this.surface.appendChild(preview);
                 this._start({ marquee: true, preview, handle: surface, start: this._point(event) }, event);
             };
+            this._listen(viewport, 'pointerdown', () => this._finishZoomAnimation(), this.cleanups, { capture: true });
             this._listen(surface, 'pointerdown', clearSelection);
             this._listen(viewport, 'pointerdown', clearSelection);
             this._listen(viewport, 'pointerenter', () => { this.pointerInside = true; });
             this._listen(viewport, 'pointerleave', () => { this.pointerInside = false; });
-            this._listen(viewport, 'scroll', onScrollChange, this.cleanups, { passive: true });
-            this._listen(viewport, 'wheel', event => this._horizontalWheel(event), this.cleanups, { capture: true, passive: false });
+            this._listen(viewport, 'scroll', event => {
+                if (this.zoomAnimation && (this.zoomAnimation.scrollLeft !== viewport.scrollLeft ||
+                    this.zoomAnimation.scrollTop !== viewport.scrollTop)) this._cancelZoomAnimation();
+                onScrollChange.call(viewport, event);
+            }, this.cleanups, { passive: true });
+            this._listen(viewport, 'wheel', event => {
+                if (!event.ctrlKey && !event.metaKey) this._finishZoomAnimation();
+                if (!event.shiftKey || event.ctrlKey) this._horizontalWheel(event);
+            }, this.cleanups, { capture: true, passive: false });
+            // Give coordinate plots first chance to pan the hovered axis.
+            this._listen(viewport, 'wheel', event => {
+                if (event.shiftKey && !event.ctrlKey && !event.defaultPrevented) this._horizontalWheel(event);
+            }, this.cleanups, { passive: false });
             this._listen(viewport, 'contextmenu', event => {
                 if (this._fromWidget(event) || interactive(event)) return;
                 event.preventDefault();
-                this._setFocusState(null);
-                if (this.contextFitNext) {
-                    const area = viewport.getBoundingClientRect();
-                    this.fitAll({ x: event.clientX - area.left, y: event.clientY - area.top });
+                const area = viewport.getBoundingClientRect();
+                const anchor = { x: event.clientX - area.left, y: event.clientY - area.top };
+                const fit = this.contextFitNext;
+                this.contextFitNext = !fit;
+                if (this._canAnimateZoom()) {
+                    const bounds = fit ? this._contentBounds() : null;
+                    this._animateZoom(fit ? this.fitZoom(bounds) : 1, anchor,
+                        { bounds, centerOnAnchor: !fit, clearFocus: true });
                 } else {
-                    const point = this._point(event);
-                    this.setZoom(1);
-                    this._centerAt(point);
+                    this._finishZoomAnimation();
+                    this._setFocusState(null);
+                    if (fit) this._fitBounds(this._contentBounds(), anchor);
+                    else {
+                        const point = this._point(event);
+                        this.setZoom(1);
+                        this._centerAt(point);
+                    }
                 }
-                this.contextFitNext = !this.contextFitNext;
             });
             this._listen(document, 'pointermove', event => this._pointerMove(event));
             this._listen(document, 'pointerup', event => this._pointerUp(event));
@@ -107,13 +137,17 @@
                         : event.key === '-' || event.code === 'NumpadSubtract' ? -1 : 0;
                     if (direction) {
                         event.preventDefault(); event.stopPropagation?.();
-                        this._stepZoom(direction);
+                        this._stepZoom(direction, this._centerAnchor(), this._canAnimateZoom());
                         return;
                     }
                 }
                 if (event.key === 'Escape' && this.gesture) { event.preventDefault(); this._finish(true); }
             }, this.cleanups, { capture: true });
-            this._listen(window, 'blur', () => { this.pointerInside = false; this._finish(true); });
+            this._listen(window, 'blur', () => {
+                this.pointerInside = false;
+                this._finishZoomAnimation();
+                this._finish(true);
+            });
             this._listen(window, 'resize', () => this.refresh());
             const Observer = window?.ResizeObserver ?? root.ResizeObserver;
             if (Observer) {
@@ -148,6 +182,7 @@
             if (this.focusState?.id) this.entries.get(this.focusState.id)?.element.classList.remove('workspace-panel-focused');
             this.focusState = state;
             if (state?.id) this.entries.get(state.id)?.element.classList.add('workspace-panel-focused');
+            this.onFocusChange(state?.id ?? null);
         }
         _contentBounds() {
             const rects = this._obstacles();
@@ -161,6 +196,7 @@
                 this.viewport.clientWidth / (bounds.width + 20), this.viewport.clientHeight / (bounds.height + 20)) + 1e-9) / 100)) : 1;
         }
         fitAll(fallbackAnchor) {
+            this._cancelZoomAnimation();
             this._setFocusState(null);
             this._fitBounds(this._contentBounds(), fallbackAnchor);
         }
@@ -173,33 +209,42 @@
                 zoom = corrected;
                 this.setZoom(zoom, fallbackAnchor);
             }
-            const fits = bounds && (bounds.width + 20) * zoom <= this.viewport.clientWidth &&
-                (bounds.height + 20) * zoom <= this.viewport.clientHeight;
-            if (!fits) return false;
-            this.fitted = true;
-            // Only the requested bleed may extend beyond logical zero. Centering a
-            // short row of widgets must not expose a large negative workspace.
-            this.origin = { x: Math.max(0, (10 - bounds.x) * zoom),
-                y: Math.max(0, (10 - bounds.y) * zoom) };
-            this._centerAt({ x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 });
+            const view = this._fitPlacement(bounds, zoom);
+            if (!view) return false;
+            this._setViewGeometry(view);
+            this._centerAt(view.centerPoint);
             return true;
         }
-        fitWidget(id) {
+        _fitPlacement(bounds, zoom) {
+            if (!bounds || (bounds.width + 20) * zoom > this.viewport.clientWidth ||
+                (bounds.height + 20) * zoom > this.viewport.clientHeight) return null;
+            // Only the requested bleed may extend beyond logical zero.
+            return { fitted: true, origin: { x: Math.max(0, (10 - bounds.x) * zoom),
+                y: Math.max(0, (10 - bounds.y) * zoom) },
+            centerPoint: { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 } };
+        }
+        fitWidget(id, animate = false) {
             const entry = this.entries.get(id);
             if (!entry || this.disposed) return false;
+            this._finishZoomAnimation();
             this._finish(true);
-            this._select([id]); this.activate(id);
+            this._select([id]);
             if (this.focusState?.id === id) {
+                this.activate(id);
                 const view = this.focusState.view;
                 this._setFocusState(null);
-                this._restoreView(view);
+                if (animate) this._animateZoom(view.zoom, this._centerAnchor(), { restoreView: view });
+                else this._restoreView(view);
                 return true;
             }
             const view = { zoom: this.zoom, ...this._viewPlacement(), contextFitNext: this.contextFitNext };
-            const bounds = entry.rect;
-            if (!this._fitBounds(bounds))
-                this._centerAt({ x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 });
             this._setFocusState({ id, view });
+            this.activate(id);
+            const bounds = entry.rect;
+            const center = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+            if (animate) this._animateZoom(this.fitZoom(bounds), this._centerAnchor(),
+                { bounds, fallbackCenter: center, clearFocus: false });
+            else if (!this._fitBounds(bounds)) this._centerAt(center);
             return true;
         }
         _viewPlacement() {
@@ -214,10 +259,10 @@
         }
         _restoreScroll(view) {
             // The window or widget list may have changed since focus began.
-            this.viewport.scrollLeft = Math.max(0, Math.min(view?.scrollLeft ?? 0,
-                parseFloat(this.scaleLayer.style.width) - this.viewport.clientWidth));
-            this.viewport.scrollTop = Math.max(0, Math.min(view?.scrollTop ?? 0,
-                parseFloat(this.scaleLayer.style.height) - this.viewport.clientHeight));
+            this.viewport.scrollLeft = clampScroll(view?.scrollLeft ?? 0,
+                parseFloat(this.scaleLayer.style.width), this.viewport.clientWidth);
+            this.viewport.scrollTop = clampScroll(view?.scrollTop ?? 0,
+                parseFloat(this.scaleLayer.style.height), this.viewport.clientHeight);
         }
         _restoreView(view) {
             this.zoom = view.zoom;
@@ -236,12 +281,115 @@
             this.viewport.scrollTop = Math.max(0, this.origin.y + this.centerPoint.y * this.zoom - this.viewport.clientHeight / 2);
             this.onLayoutChange(this.serialize());
         }
-        _stepZoom(direction, anchor) {
-            const target = Math.max(0.25, Math.min(5, Math.round((this.zoom + direction * 0.1) * 100) / 100));
-            const fit = this.fitZoom();
-            if (this.entries.size && fit !== this.zoom && (fit - this.zoom) * direction > 0 && (target - fit) * direction >= 0)
-                this.fitAll(anchor);
+        _centerAnchor() {
+            return { x: this.viewport.clientWidth / 2, y: this.viewport.clientHeight / 2 };
+        }
+        _canAnimateZoom() {
+            return typeof this.window?.requestAnimationFrame === 'function' &&
+                !this.window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+        }
+        _stepZoom(direction, anchor, animate = false) {
+            if (!animate) this._finishZoomAnimation();
+            const zoom = this.zoomAnimation?.to.zoom ?? this.zoom;
+            const target = Math.max(0.25, Math.min(5, Math.round((zoom + direction * 0.1) * 100) / 100));
+            const bounds = this._contentBounds();
+            const fit = this.fitZoom(bounds);
+            const snap = bounds && (fit - zoom) * direction > 0 && (target - fit) * direction >= 0;
+            if (animate) this._animateZoom(snap ? fit : target, anchor, { bounds: snap ? bounds : null });
+            else if (snap) this.fitAll(anchor);
             else this.setZoom(target, anchor);
+        }
+        _animateZoom(zoom, anchor, { bounds, centerOnAnchor, fallbackCenter = null, restoreView, clearFocus = Boolean(bounds) } = {}) {
+            const pending = this.zoomAnimation;
+            if (!restoreView && !bounds && !clearFocus && !centerOnAnchor &&
+                zoom === (pending?.to.zoom ?? this.zoom) && !(pending?.fitted ?? this.fitted) &&
+                (pending || (!this.origin.x && !this.origin.y))) return;
+            this._finish(true);
+            const { scrollLeft, scrollTop, clientWidth, clientHeight } = this.viewport;
+            const from = pending?.current ?? { zoom: this.zoom,
+                left: this.origin.x - scrollLeft, top: this.origin.y - scrollTop };
+            const point = { x: (anchor.x - from.left) / from.zoom, y: (anchor.y - from.top) / from.zoom };
+            const centerPoint = centerOnAnchor ? { x: Math.max(0, point.x), y: Math.max(0, point.y) } : fallbackCenter;
+            const view = restoreView ?? { zoom, ...this._zoomPlacement(zoom, bounds, centerPoint) };
+            const { width, height } = this._surfaceLayout(view);
+            const scroll = restoreView ?? this._zoomScroll(view, anchor, point);
+            const to = { zoom,
+                left: view.origin.x - clampScroll(scroll.scrollLeft, width, clientWidth),
+                top: view.origin.y - clampScroll(scroll.scrollTop, height, clientHeight) };
+            const start = this.window.performance?.now?.();
+            const target = { from, to, start, anchor, point, bounds, centerPoint, restoreView, fitted: view.fitted,
+                clearFocus: clearFocus || pending?.clearFocus };
+            if (pending) {
+                Object.assign(pending, target);
+                return;
+            }
+            this.zoomLayer.style.willChange = 'transform';
+            const animation = this.zoomAnimation = { ...target, current: from, scrollLeft, scrollTop };
+            animation.frame = this.window.requestAnimationFrame(time => this._zoomFrame(animation, time));
+        }
+        _zoomFrame(animation, time) {
+            if (animation !== this.zoomAnimation) return;
+            animation.start ??= time;
+            const fraction = Math.max(0, (time - animation.start) / ZOOM_DURATION);
+            if (fraction >= 1) {
+                this._finishZoomAnimation();
+                return;
+            }
+            const ease = 1 - (1 - fraction) ** 3;
+            const { from, to, scrollLeft, scrollTop } = animation;
+            const current = animation.current = {
+                zoom: from.zoom + (to.zoom - from.zoom) * ease,
+                left: from.left + (to.left - from.left) * ease,
+                top: from.top + (to.top - from.top) * ease
+            };
+            // The wrapper transforms in screen pixels independently of the surface's CSS zoom.
+            const scale = current.zoom / this.zoom;
+            const left = current.left + scrollLeft - this.origin.x * scale;
+            const top = current.top + scrollTop - this.origin.y * scale;
+            this.zoomLayer.style.transform = `translate(${left}px, ${top}px) scale(${scale})`;
+            animation.frame = this.window.requestAnimationFrame(next => this._zoomFrame(animation, next));
+        }
+        _zoomScroll({ zoom, origin, centerPoint }, anchor, point) {
+            if (centerPoint) return { scrollLeft: origin.x + centerPoint.x * zoom - this.viewport.clientWidth / 2,
+                scrollTop: origin.y + centerPoint.y * zoom - this.viewport.clientHeight / 2 };
+            return { scrollLeft: origin.x + point.x * zoom - anchor.x,
+                scrollTop: origin.y + point.y * zoom - anchor.y };
+        }
+        _cancelZoomAnimation() {
+            if (!this.zoomAnimation) return;
+            this.window.cancelAnimationFrame?.(this.zoomAnimation.frame);
+            this.zoomAnimation = null;
+            this.zoomLayer.style.transform = '';
+            this.zoomLayer.style.willChange = '';
+        }
+        _finishZoomAnimation() {
+            const animation = this.zoomAnimation;
+            if (!animation) return;
+            this._cancelZoomAnimation();
+            const { to, anchor, point, bounds, centerPoint, restoreView, scrollLeft, scrollTop } = animation;
+            if (animation.clearFocus) this._setFocusState(null);
+            if (restoreView) { this._restoreView(restoreView); return; }
+            if (to.zoom === this.zoom && !bounds && !centerPoint && !this.fitted && !this.origin.x && !this.origin.y &&
+                Math.abs(to.left + scrollLeft) < 1e-9 && Math.abs(to.top + scrollTop) < 1e-9) return;
+            this._applyZoom(to.zoom, anchor, point, bounds, centerPoint);
+        }
+        _zoomPlacement(zoom, bounds, centerPoint = null) {
+            return this._fitPlacement(bounds, zoom) ?? { fitted: false, origin: { x: 0, y: 0 }, centerPoint };
+        }
+        _applyZoom(zoom, anchor, point, bounds, centerPoint) {
+            this.zoom = zoom;
+            this._setViewGeometry(this._zoomPlacement(zoom, bounds, centerPoint));
+            this._surfaceSize();
+            // Scrollbars can reduce the real fit area after native layout.
+            const corrected = bounds ? this.fitZoom(bounds) : zoom;
+            if (corrected < zoom) {
+                this.zoom = corrected;
+                this._setViewGeometry(this._zoomPlacement(corrected, bounds, centerPoint));
+                this._surfaceSize();
+            }
+            this._restoreScroll(this._zoomScroll(this, anchor, point));
+            this.onZoomChange(this.zoom);
+            this.onLayoutChange(this.serialize());
         }
         _width() { return Math.max(this._viewportWidth(), ceil(Math.max(0,
             ...this._obstacles().map(rect => rect.x + rect.width)), this.step)); }
@@ -252,7 +400,7 @@
                 if (delta) {
                     const area = this.viewport.getBoundingClientRect();
                     this._stepZoom(-Math.sign(delta),
-                        { x: event.clientX - area.left, y: event.clientY - area.top });
+                        { x: event.clientX - area.left, y: event.clientY - area.top }, this._canAnimateZoom());
                 }
                 return;
             }
@@ -266,25 +414,21 @@
             event.preventDefault();
             event.stopPropagation?.();
         }
-        setZoom(value, anchor = { x: this.viewport.clientWidth / 2, y: this.viewport.clientHeight / 2 }) {
+        animateZoom(value, anchor = this._centerAnchor()) {
             if (this.disposed) return;
-            if (!Number.isFinite(value)) throw new RangeError('Workspace zoom must be finite');
-            const zoom = Math.max(0.25, Math.min(5, Math.round((value + Number.EPSILON) * 100) / 100));
+            if (this._canAnimateZoom()) this._animateZoom(normalizeZoom(value), anchor);
+            else this.setZoom(value, anchor);
+        }
+        setZoom(value, anchor = this._centerAnchor()) {
+            if (this.disposed) return;
+            const zoom = normalizeZoom(value);
+            this._cancelZoomAnimation();
             if (zoom === this.zoom && !this.fitted && this.origin.x === 0 && this.origin.y === 0) return;
             this._finish(true);
-            const x = (this.viewport.scrollLeft + anchor.x - this.origin.x) / this.zoom;
-            const y = (this.viewport.scrollTop + anchor.y - this.origin.y) / this.zoom;
-            this.origin = { x: 0, y: 0 };
-            this.centerPoint = null;
-            this.fitted = false;
-            this.zoom = zoom;
-            this._surfaceSize();
-            this.viewport.scrollLeft = Math.max(0, Math.min(parseFloat(this.scaleLayer.style.width) - this.viewport.clientWidth,
-                x * zoom - anchor.x));
-            this.viewport.scrollTop = Math.max(0, Math.min(parseFloat(this.scaleLayer.style.height) - this.viewport.clientHeight,
-                y * zoom - anchor.y));
-            this.onZoomChange(zoom);
-            this.onLayoutChange(this.serialize());
+            this._applyZoom(zoom, anchor, {
+                x: (this.viewport.scrollLeft + anchor.x - this.origin.x) / this.zoom,
+                y: (this.viewport.scrollTop + anchor.y - this.origin.y) / this.zoom
+            });
         }
         _obstacles(exclude) { return [...this.entries.values()].filter(entry => entry.id !== exclude).map(entry => entry.rect); }
         _sizeReference(type) {
@@ -321,17 +465,25 @@
                 height: size.height ?? 300 }, { width: size.minWidth ?? 280, height: size.minHeight ?? 180 }, true), this._obstacles());
         }
 
-        _surfaceSize(extraBottom = 0, extraRight = 0) {
-            const centeredRight = this.centerPoint ? this.centerPoint.x + (this.viewport.clientWidth / 2 - this.origin.x) / this.zoom : 0;
-            const centeredBottom = this.centerPoint ? this.centerPoint.y + (this.viewport.clientHeight / 2 - this.origin.y) / this.zoom : 0;
-            const right = Math.max(0, extraRight, centeredRight, ...this._obstacles().map(rect => rect.x + rect.width));
-            const bottom = Math.max(0, extraBottom, centeredBottom, ...this._obstacles().map(rect => rect.y + rect.height));
+        _surfaceLayout({ zoom, origin, centerPoint, fitted }, extraBottom = 0, extraRight = 0) {
+            const { clientWidth, clientHeight } = this.viewport;
+            const centeredRight = centerPoint ? centerPoint.x + (clientWidth / 2 - origin.x) / zoom : 0;
+            const centeredBottom = centerPoint ? centerPoint.y + (clientHeight / 2 - origin.y) / zoom : 0;
+            const obstacles = this._obstacles();
+            const right = Math.max(0, extraRight, centeredRight, ...obstacles.map(rect => rect.x + rect.width));
+            const bottom = Math.max(0, extraBottom, centeredBottom, ...obstacles.map(rect => rect.y + rect.height));
             // Keep room to pan around the anchor when zooming in; do not round the empty viewport into scrollbars.
-            const minimumScale = Math.min(1, this.zoom);
-            this.surface.style.width = Math.max(this.viewport.clientWidth / minimumScale,
-                ceil(Math.max(this._width(), right), this.step)) + 'px';
-            this.surface.style.height = Math.max((this.viewport.clientHeight || 0) / minimumScale,
-                ceil(bottom, this.step)) + 'px';
+            const minimumScale = Math.min(1, zoom);
+            const surfaceWidth = Math.max(clientWidth / minimumScale, ceil(Math.max(this.step, right), this.step));
+            const surfaceHeight = Math.max((clientHeight || 0) / minimumScale, ceil(bottom, this.step));
+            return { surfaceWidth, surfaceHeight,
+                width: fitted ? Math.max(clientWidth, origin.x + (right + 10) * zoom) : origin.x + surfaceWidth * zoom,
+                height: fitted ? Math.max(clientHeight, origin.y + (bottom + 10) * zoom) : origin.y + surfaceHeight * zoom };
+        }
+        _surfaceSize(extraBottom = 0, extraRight = 0) {
+            const { surfaceWidth, surfaceHeight, width, height } = this._surfaceLayout(this, extraBottom, extraRight);
+            this.surface.style.width = surfaceWidth + 'px';
+            this.surface.style.height = surfaceHeight + 'px';
             this.surface.style.setProperty?.('--workspace-step', this.step + 'px');
             this.surface.dataset.workspaceZoom = String(this.zoom);
             // Native layout zoom rerasterizes text instead of stretching a composited layer.
@@ -339,13 +491,8 @@
             // CSS zoom also scales positioning; origin is measured in screen pixels.
             this.surface.style.left = this.origin.x / this.zoom + 'px';
             this.surface.style.top = this.origin.y / this.zoom + 'px';
-            const extent = this.fitted ? { width: Math.max(this.viewport.clientWidth,
-                this.origin.x + (right + 10) * this.zoom),
-                height: Math.max(this.viewport.clientHeight, this.origin.y + (bottom + 10) * this.zoom) }
-                : { width: this.origin.x + parseFloat(this.surface.style.width) * this.zoom,
-                    height: this.origin.y + parseFloat(this.surface.style.height) * this.zoom };
-            this.scaleLayer.style.width = extent.width + 'px';
-            this.scaleLayer.style.height = extent.height + 'px';
+            this.scaleLayer.style.width = width + 'px';
+            this.scaleLayer.style.height = height + 'px';
         }
 
         _apply(entry, rect) {
@@ -361,6 +508,7 @@
             if (typeof id !== 'string' || !id || this.entries.has(id)) throw new Error('Widget ID must be unique');
             if (!element || !handle || typeof type !== 'string' || !type) throw new TypeError('Widget view and type are required');
             if (![minWidth, minHeight].every(value => Number.isFinite(value) && value > 0)) throw new RangeError('Invalid widget minimum');
+            this._finishZoomAnimation();
             const entry = { id, type, title, element, handle, minWidth, minHeight, cleanups: [], resizeHandles: [], lastActivated: 0 };
             const reference = this._sizeReference(type);
             const initial = validRect(rect) ? rect : { x: 0, y: 0,
@@ -420,7 +568,7 @@
             this._listen(handle, 'dblclick', event => {
                 if (interactive(event)) return;
                 event.preventDefault(); event.stopPropagation?.();
-                this.fitWidget(entry.id);
+                this.fitWidget(entry.id, this._canAnimateZoom());
             }, cleanups);
             for (const direction of ['n', 'e', 's', 'w', 'ne', 'se', 'sw', 'nw']) {
                 const edge = this.document.createElement('div');
@@ -441,6 +589,7 @@
                 const offset = { ArrowLeft: [-this.step, 0], ArrowRight: [this.step, 0],
                     ArrowUp: [0, -this.step], ArrowDown: [0, this.step] }[event.key];
                 if (!offset) return;
+                this._finishZoomAnimation();
                 focus();
                 this._change(entry, entry.rect, event.shiftKey ? 'se' : 'move', ...offset);
                 this.onLayoutChange(this.serialize());
@@ -546,6 +695,7 @@
 
         beginLibraryDrag(type, event, size = {}) {
             if (this.disposed || this.gesture || event.button !== 0) return false;
+            this._finishZoomAnimation();
             const reference = this._sizeReference(type);
             size = { width: reference?.rect.width ?? 640, height: reference?.rect.height ?? 300, ...size };
             const preview = this.document.createElement('div');
@@ -591,6 +741,7 @@
         remove(id) {
             const entry = this.entries.get(id);
             if (!entry) return false;
+            this._finishZoomAnimation();
             if (this.focusState?.id === id) this._setFocusState(null);
             if (this.gesture?.entry === entry || this.gesture?.group?.some(item => item.entry === entry) || this.gesture?.library || this.gesture?.marquee) this._finish(true);
             for (const cleanup of entry.cleanups) cleanup();
@@ -621,6 +772,7 @@
             for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
                 if (overlaps(rects[i], rects[j])) return false;
             }
+            this._cancelZoomAnimation();
             this._finish(true);
             this.step = layout.step;
             this.zoom = Math.round(zoom * 100) / 100;
@@ -635,6 +787,7 @@
 
         refresh({ notifyResize = false, restoredView } = {}) {
             if (this.disposed) return;
+            this._finishZoomAnimation();
             const g = this.gesture;
             if (g) {
                 // Wrapped widget chrome can change its minimum size mid-drag.
@@ -658,12 +811,14 @@
 
         setStep(step) {
             if (!STEPS.includes(step)) throw new RangeError('Workspace step must be 10, 20 or 40');
+            this._finishZoomAnimation();
             this._finish(true);
             this.step = step;
             this.refresh();
         }
 
         reset() {
+            this._cancelZoomAnimation();
             this._finish(true);
             this._setFocusState(null);
             const obstacles = [];
@@ -679,6 +834,7 @@
 
         dispose() {
             if (this.disposed) return;
+            this._cancelZoomAnimation();
             this._finish(true);
             this.disposed = true;
             this.observer?.disconnect();

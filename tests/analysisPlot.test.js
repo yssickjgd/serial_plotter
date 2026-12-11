@@ -92,6 +92,100 @@ test('XY spectrum modes plot paired gain, phase and coherence at a shared freque
     assert.doesNotMatch(view.exportSvg(), axisTitles);
 });
 
+test('wheel zoom eases in logarithmic space and reuses the spectrum until the target is reached', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const frames = framesWith(Array.from({ length: 64 }, (_, i) => [Math.cos(i), Math.sin(i)]));
+    const view = new AnalysisPlot(svg, 'xy', frames,
+        { viewMode: 'gain', gainUnit: 'ratio-log', gainYAuto: false, gainYMin: .01, gainYMax: 100 }, 64, () => ({ rate: 800 }));
+    t.after(() => view.dispose()); view.renderNow();
+    let now = 0, id = 0, updates = 0;
+    const queued = new Map();
+    Object.assign(env.window, {
+        performance: { now: () => now },
+        requestAnimationFrame: callback => { queued.set(++id, callback); return id; },
+        cancelAnimationFrame: id => queued.delete(id)
+    });
+    const advance = time => {
+        now = time;
+        const callbacks = [...queued.values()];
+        queued.clear();
+        callbacks.forEach(callback => callback(time));
+        view.renderNow();
+    };
+    const update = view.updateSpectra.bind(view);
+    view.updateSpectra = (...args) => { updates++; return update(...args); };
+    const { right, top, bottom } = view.area;
+    svg.dispatchEvent({ type: 'wheel', clientX: right + 5, clientY: (top + bottom) / 2, deltaY: -100 });
+    assert.equal(view.zoom, undefined);
+    advance(30);
+    const [low, high] = view.range.slice(2);
+    assert.ok(low > .01 && high < 100 && high > Math.pow(100, .8));
+    assert.ok(Math.abs(low * high - 1) < 1e-12);
+    assert.equal(updates, 0);
+    advance(112);
+    assert.equal(updates, 0);
+    advance(200);
+    assert.ok(Math.abs(view.range[3] - Math.pow(100, .8)) < 1e-9);
+    assert.equal(updates, 1);
+});
+
+test('analysis view resets through intermediate bounds on right click, double click, and Home or Escape', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const frames = framesWith(Array.from({ length: 64 }, (_, i) => [Math.cos(i), Math.sin(i)]));
+    const view = new AnalysisPlot(svg, 'xy', frames,
+        { viewMode: 'gain', gainUnit: 'ratio-log', gainYAuto: false, gainYMin: .01, gainYMax: 100 }, 64, () => ({ rate: 800 }));
+    t.after(() => view.dispose()); view.renderNow();
+    let now = 0, next = 0, updates = 0;
+    const callbacks = new Map();
+    Object.assign(env.window, { performance: { now: () => now },
+        requestAnimationFrame(fn) { callbacks.set(++next, fn); return next; },
+        cancelAnimationFrame(id) { callbacks.delete(id); } });
+    const advance = ms => {
+        now += ms;
+        const pending = [...callbacks.values()];
+        callbacks.clear();
+        for (const fn of pending) fn(now);
+        view.renderNow();
+    };
+    const update = view.updateSpectra.bind(view);
+    view.updateSpectra = (...args) => { updates++; return update(...args); };
+    const full = [...view.range];
+    for (const trigger of [{ type: 'contextmenu' }, { type: 'dblclick' }, { type: 'keydown', key: 'Home' },
+        { type: 'keydown', key: 'Escape' }]) {
+        view.setZoom([full[1] / 4, full[1] / 2], [.1, 10]); view.renderNow();
+        updates = 0;
+        svg.dispatchEvent(trigger);
+        advance(70);
+        assert.ok(view.range[1] > full[1] / 2 && view.range[1] < full[1]);
+        assert.ok(view.range[3] > 10 && view.range[3] < 100);
+        assert.equal(updates, 0);
+        advance(130);
+        assert.equal(view.zoom, null);
+        assert.deepEqual(view.range, full);
+        assert.equal(updates, 1);
+    }
+});
+
+test('Shift wheel in a logarithmic spectral Y axis preserves the ratio between its bounds', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const frames = framesWith(Array.from({ length: 64 }, (_, i) => [Math.cos(i), Math.sin(i)]));
+    const settings = { viewMode: 'gain', gainUnit: 'ratio-log', gainYAuto: false, gainYMin: .01, gainYMax: 100 };
+    const view = new AnalysisPlot(svg, 'xy', frames, settings, 64, () => ({ rate: 800 }));
+    t.after(() => view.dispose());
+    view.renderNow();
+    view.applyZoom([...view.range.slice(0, 2), .1, 10]); view.renderNow();
+    const originalX = view.range.slice(0, 2), { right, top, bottom } = view.area;
+    svg.dispatchEvent({ type: 'wheel', clientX: right + 5, clientY: (top + bottom) / 2,
+        shiftKey: true, deltaY: -1, deltaMode: 2 });
+    view.renderNow();
+    assert.deepEqual(view.range.slice(0, 2), originalX);
+    assert.equal(view.range[3], 100);
+    assert.ok(Math.abs(view.range[3] / view.range[2] - 100) < 1e-9);
+});
+
 test('gain and phase mark the X and Y channel peaks at measured curve points', t => {
     const env = bootArrayApplication(); t.after(() => env.app.dispose());
     const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -763,6 +857,32 @@ test('histogram draws right-side Y and shares independent X and Y wheel zoom', t
     assert.ok(view.range[3] > 1 && view.range[3] < 2, 'auto Y only considers visible bars');
     assert.equal(view.histogram.matched, 6, 'the shared zoom does not change the data window');
 });
+
+for (const type of ['histogram', 'xy']) {
+    test(type + ' Shift wheel translates the selected paused axis without stepping history', t => {
+        const env = bootArrayApplication(); t.after(() => env.app.dispose());
+        const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        const frames = framesWith(Array.from({ length: 48 }, (_, i) => [i % 10, i % 10]));
+        const settings = type === 'xy' ? { xAuto: false, xMin: 0, xMax: 10, yAuto: false, yMin: 0, yMax: 100 }
+            : { mode: 'equal', min: 0, max: 10, count: 10, yRange: 'fixed', scale: 'percent' };
+        const view = new AnalysisPlot(svg, type, frames, settings, 20);
+        t.after(() => view.dispose());
+        view.setPaused(true); view.renderNow();
+        view.applyZoom([2, 6, 20, 60]); view.renderNow();
+        const { left, right, top, bottom } = view.area;
+        const wheel = (clientX, clientY, deltaY) => {
+            svg.dispatchEvent({ type: 'wheel', shiftKey: true, clientX, clientY, deltaY, deltaMode: 2 });
+            view.renderNow();
+        };
+
+        wheel((left + right) / 2, bottom + 5, -1);
+        assert.deepEqual(view.range, [0, 4, 20, 60]);
+        assert.equal(view.historyOrdinal, null);
+        wheel(right + 5, (top + bottom) / 2, -1);
+        assert.deepEqual(view.range, [0, 4, 60, 100]);
+        assert.equal(view.historyOrdinal, null);
+    });
+}
 
 test('sliding counts remove evicted samples and read only newly appended values, including after a ring wrap', () => {
     const frames = framesWith([[1], [2], [1], [NaN], [0]], 5), h = histogram({ values: [0, 1] });

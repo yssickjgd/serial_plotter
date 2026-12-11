@@ -344,6 +344,29 @@ test('wave trace styles select the same geometry on Canvas and SVG across domain
     }
 });
 
+test('recovered waveform samples use an enlarged hollow ring on Canvas and in SVG', () => {
+    const { plotter, markers, dots } = createPlotter();
+    plotter.clear();
+    for (const value of [0, 1, 2]) plotter.addFrame([value], undefined, '', value, value);
+    plotter.frames.timeBounds = () => ({ first: 0, last: 2 });
+    plotter.frames.rawTraceAt = () => ({ values: Float64Array.of(0, 1, 2), times: Float64Array.of(0, 1, 2),
+        recoveredIndices: new Set([1]) });
+    plotter.setDisplayOptions({ displayMode: 'time', traceMode: 'points' });
+    markers.length = dots.length = 0;
+    plotter.draw();
+    assert.equal(markers.length, 1);
+    assert.equal(dots.length, 2);
+    const svg = plotter.exportSvg('插值样点');
+    assert.match(svg, /<circle[^>]*r="2[.]5" fill="none"[^>]*stroke-width="1"/);
+    assert.equal((svg.match(/width="3" height="3"/g) ?? []).length, 2);
+
+    plotter.setDisplayOptions({ traceMode: 'line' });
+    markers.length = dots.length = 0;
+    plotter.draw();
+    assert.equal(markers.length + dots.length, 0);
+    assert.doesNotMatch(plotter.exportSvg('连线'), /<circle|width="3" height="3"/);
+});
+
 test('system response SVG uses the same visible ticks as the waveform', () => {
     const { plotter } = createResponsePlotter('[0]=1,[1]=0.001');
     for (const [options, tick] of [
