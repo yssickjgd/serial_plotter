@@ -151,6 +151,7 @@ class Plotter {
 
         this.channels = []; // display metadata; samples live in FrameBuffer
         this.frames = frames;
+        this.latencyTimePaint = this.latencyFrequencyPaint = this.latencyFrequencyTime = undefined;
         this._fftCache = new Map();
         this._fftStatistics = null;
         this._spectrumDisplayCache = new WeakMap();
@@ -360,6 +361,7 @@ class Plotter {
         if (this._disposed || this.frames === frames) return;
         this.viewport?.cancelWheelZoom(false);
         this.frames = frames;
+        this.latencyTimePaint = this.latencyFrequencyPaint = this.latencyFrequencyTime = undefined;
         this._timeTickScale = null;
         this._sourceFirstOrder = frames.orderAt(0);
         this._timeWindowStartOrder = null;
@@ -720,6 +722,7 @@ class Plotter {
 
     /** 清空所有通道数据，重置时域/频域视口到跟随模式 */
     clear() {
+        this.latencyTimePaint = this.latencyFrequencyPaint = this.latencyFrequencyTime = undefined;
         this.viewport?.cancelWheelZoom(false);
         this._clearTimeZoomAnchor();
         this._selection = null;
@@ -1352,7 +1355,7 @@ class Plotter {
                 const times = direct?.times ?? (aligned
                     ? Float64Array.from({ length: rawValues.length }, (_, i) => plotTimeAt(this, start + i)) : null);
                 const recoveredIndices = direct?.recoveredIndices ?? this.frames.formulaRecoveryIndices?.(idx, start, end);
-                series.push({ channelIndex: idx, ch, rawValues, mags: rawValues, times,
+                series.push({ channelIndex: idx, ch, rawValues, mags: rawValues, times, sampleStart: start,
                     direct, recoveredIndices, edges, dominantBin: 0, fftSize: rawValues.length });
             }
         }
@@ -1960,6 +1963,13 @@ class Plotter {
             if (this._waveformPending) this._waveformPending.invalidated = true;
         }
         this._renderFrame(false, prepared);
+        if (this._drawState?.traces.length) {
+            if (this.displayMode === 'time') this.latencyTimePaint = this._drawState.latencyTails;
+            else if (this._fftInput && this._fftCache.size) {
+                this.latencyFrequencyPaint = this._fftInput.last - 1;
+                this.latencyFrequencyTime = this.frames.timestampAt?.(this._fftInputRange?.end - 1);
+            }
+        }
         this._updateYScrollbar();
         this.completedDraws++;
         if (this.displayMode !== 'time' && this._fftCache.size > 0 &&
@@ -2168,7 +2178,7 @@ class Plotter {
             yScale = globalThis.SerialPlotter.adaptiveLogScale(peak, max);
         }
         this._drawState = { width: W, height: H, plotW, plotH, startIdx, visibleCnt, min, max, xScale, yScale, aligned,
-            labels: [], navigation: [], traces: [],
+            labels: [], navigation: [], traces: [], latencyTails: [],
             xFirst: frequency?.first ?? startIdx, xLast: frequency?.last ?? actualEnd - 1 };
 
         // —— Y 轴标签（刻度线向绘图区内绘制，避免与负号混淆）——
@@ -2205,6 +2215,16 @@ class Plotter {
         const traces = this._drawState.traces, recoveredTraces = [], peaks = [];
         const { axisFraction } = globalThis.SerialPlotter;
         for (const item of series) {
+            if (time && !exportOnly) {
+                const point = item.points.findLast(point => !point.synthetic && Number.isFinite(point.value) &&
+                    point.x >= 0 && point.x <= plotW);
+                if (point) {
+                    const index = item.sampleStart + point.index;
+                    const wall = item.direct ? item.times[point.index] : this.frames.timestampAt?.(index);
+                    const position = item.direct ? wall : this.frames.orderAt?.(index);
+                    this._drawState.latencyTails.push({ id: item.channelIndex, position, wall });
+                }
+            }
             for (const point of item.points) {
                 const yRatio = axisFraction(
                     logY ? Math.max(point.value, min) : point.value, min, max, yScale);
@@ -2246,6 +2266,39 @@ class Plotter {
         } else if (this.mousePos) {
             this._drawCrosshair(plotW, plotH, min, max, startIdx, total, series);
         }
+    }
+
+    latencyProgress() {
+        const frames = this.frames;
+        const live = this.isVisible && this._inViewport && !this.isPaused && !this._presentationDeferred &&
+            !this._selection && !this.viewport.wheelZoom && !frames.responseMode && this.vp.time.autoFollow;
+        const mode = this.displayMode;
+        const last = frames.length - 1;
+        if (!live) return { mode, live, tracks: [] };
+        if (mode !== 'time') {
+            const ready = this._fftCache.size && this._fftInput ? this._fftInput.last - 1 : undefined;
+            return { mode, live, status: this._fftPending ? 'analysis' : last < 0 ? 'no-input' : 'current',
+                tracks: [{ id: 'fft', ready, readyAt: this._fftAt, painted: this.latencyFrequencyPaint,
+                    paintedAt: this.latencyFrequencyTime }] };
+        }
+        const painted = new Map((this.latencyTimePaint ?? []).map(point => [point.id, point]));
+        const tracks = [];
+        for (let channel = 0; channel < this.channels.length; channel++) {
+            if (!this.channels[channel].visible) continue;
+            const point = painted.get(channel);
+            const isRawTrack = frames.rawChannelCount != null && channel < frames.rawChannelCount;
+            let ready = isRawTrack ? frames.latestRawTraceTime?.(channel) : undefined;
+            if (!isRawTrack) for (let index = last; index > Math.max(-1, last - 4); index--) {
+                if (!Number.isFinite(frames.getValue(channel, index))) continue;
+                ready = frames.orderAt(index);
+                break;
+            }
+            tracks.push({ id: channel, eligible: ready, ready: this._waveformPending && !this._waveformReady
+                ? undefined : ready, painted: point?.position, paintedAt: point?.wall });
+        }
+        return { mode, live, status: this._waveformPending ? 'analysis' :
+            !frames.length && !tracks.some(track => Number.isFinite(track.ready)) ? 'no-input' :
+                tracks.some(track => Number.isFinite(track.ready)) ? 'current' : 'no-result', tracks };
     }
 
     _drawGrid2D(plotW, plotH) {

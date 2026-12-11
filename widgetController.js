@@ -1,13 +1,14 @@
 /** Own view instances and bind the one property inspector to the selected widget. */
 const overviewPresentationInterval = 1000 / 12;
 const overviewFrameBudget = 5;
+const prioritizedPresentationInterval = 1000 / 24;
 
 class WidgetController {
     constructor({ document, service, globals, workspace, deleteConfirmation, onChange = () => {}, onRulesChange = () => {}, onActivate = () => {},
         onBeforeChannelRenumber = () => {}, onChannelMetadataChange = () => {},
         getConnections = () => [{ id: 'primary', name: '主连接', capture: service }],
         getWorkspaceCapture = () => null, getLinkedChannel = () => null, getSourcePlotTimeline = () => null,
-        onTextPreparation = null, projectReceiveTime = null }) {
+        onTextPreparation = null, projectReceiveTime = null, latencySource = null, onLatencySample = null }) {
         this.document = document;
         this.service = service;
         this.getConnections = getConnections;
@@ -30,6 +31,11 @@ class WidgetController {
         this.activeId = null;
         this.presentationJobs = new Map();
         this.presentationFrame = this.presentationTimer = null;
+        this.presentationLatency = new SerialPlotter.PresentationLatency();
+        this.presentationFrameIntervals = [];
+        this.latencySource = latencySource;
+        this.onLatencySample = onLatencySample;
+        this._startLatencySampling();
         this.nextNumber = 1;
         this.decodeCache = new WeakMap();
         this.registry = new Map();
@@ -88,13 +94,81 @@ class WidgetController {
         return [...this.widgets.values()].find(widget => widget.view && widget.intersecting !== false);
     }
     _queuePresentation(widget, callback) {
-        this.presentationJobs.set(widget, callback);
+        const previous = this.presentationJobs.get(widget);
+        const job = { callback, since: previous?.since ?? performance.now() };
+        this.presentationJobs.set(widget, job);
         this._schedulePresentation();
         return () => {
-            if (this.presentationJobs.get(widget) !== callback) return;
+            if (this.presentationJobs.get(widget) !== job) return;
             this.presentationJobs.delete(widget);
             if (!this.presentationJobs.size) this._cancelPresentation();
         };
+    }
+    _startLatencySampling() {
+        if (this.latencyTimer != null) return;
+        this.latencyTimer = setInterval(() => this.samplePresentationLatency(), SerialPlotter.latencyInterval);
+    }
+    setLatencyMode(mode) {
+        this.presentationLatency.setMode(mode);
+        if (this.presentationLatency.mode === 'off') {
+            clearInterval(this.latencyTimer);
+            this.latencyTimer = null;
+            return;
+        }
+        this._startLatencySampling();
+        this.samplePresentationLatency();
+    }
+    _latencySample(widget, job, now) {
+        const view = widget.view;
+        const hidden = this.captureHidden || this.document.hidden || widget.intersecting === false;
+        const paused = widget.capture?.paused || view?.isPaused;
+        const source = view?.frames;
+        const transport = this.latencySource?.(widget);
+        const offline = transport?.connected === false;
+        const progress = hidden || paused || offline ? null : view?.latencyProgress?.();
+        return { source, epoch: [widget.capture?.epoch, widget.source?.generation, source?.generation].join('|'),
+            binding: widget.settings, mode: progress?.mode ?? widget.settings?.viewMode ?? view?.displayMode ?? widget.type,
+            active: Boolean(progress?.live), status: hidden ? 'hidden' : paused ? 'paused' : offline ? 'source-idle'
+                : !progress?.live ? 'history' : progress.status,
+            queued: Boolean(job), queuedAt: job?.since, tracks: progress?.tracks ?? [],
+            sourceReadyAt: transport?.sourceReadyAt, deliveredThrough: transport?.deliveredThrough,
+            wallNow: transport?.clockAligned === false ? undefined : (performance.timeOrigin ?? Date.now() - now) + now };
+    }
+    samplePresentationLatency() {
+        if (this.disposed || this.presentationLatency.mode === 'off') return;
+        const now = performance.now();
+        for (const widget of this.widgets.values()) {
+            this.presentationLatency.observe(widget, this._latencySample(widget, this.presentationJobs.get(widget), now), now);
+        }
+        this.latencySampleMs = performance.now() - now;
+        this.onLatencySample?.();
+        if (this.presentationLatency.mode === 'auto') this._schedulePresentation();
+    }
+    _presentationDue(widget) {
+        const normal = widget.presentationDue ?? 0;
+        return this._hasPresentationPriority(widget)
+            ? Math.min(normal, (widget.presentationLast ?? -Infinity) + prioritizedPresentationInterval)
+            : normal;
+    }
+    _hasPresentationPriority(widget) {
+        return !this.captureHidden && !this.document.hidden && widget.intersecting !== false &&
+            !widget.capture?.paused && !widget.view?.isPaused &&
+            this.presentationLatency.isPromoted(widget);
+    }
+    _recordPresentation(widget, started, queuedAt) {
+        if (this.presentationLatency.mode === 'off') return;
+        const now = performance.now();
+        const sample = this._latencySample(widget, this.presentationJobs.get(widget), now);
+        this.presentationLatency.painted(widget, sample, now, now - started, queuedAt);
+    }
+    _borrowPresentationBudget(now, widget) {
+        const intervals = this.presentationFrameIntervals;
+        if (now - (this.lastPresentationFrame ?? -Infinity) > 500 || !this.presentationLatency.canBorrow(widget) ||
+            intervals.length < 8) return 0;
+        const periods = intervals.slice().sort((a, b) => a - b);
+        const typical = periods[Math.floor(periods.length / 2)];
+        if (typical > 34 || intervals.slice(-8).some(period => period > typical * 1.5)) return 0;
+        return Math.min(2, Math.max(0, typical / 2 - overviewFrameBudget));
     }
     _cancelPresentation() {
         if (this.presentationFrame !== null) cancelAnimationFrame(this.presentationFrame);
@@ -106,7 +180,7 @@ class WidgetController {
         const now = performance.now(), foreground = this._foregroundPresentation();
         let due = Infinity;
         for (const widget of this.presentationJobs.keys())
-            due = Math.min(due, widget === foreground ? now : widget.presentationDue ?? now);
+            due = Math.min(due, widget === foreground ? now : this._presentationDue(widget));
         if (this.presentationTimer !== null && this.presentationTimerDue <= due) return;
         clearTimeout(this.presentationTimer);
         this.presentationTimer = null;
@@ -124,28 +198,58 @@ class WidgetController {
         const foreground = this._foregroundPresentation();
         const focusPaint = foreground && this.focusPaintPending === foreground.id && this.presentationJobs.has(foreground);
         const draw = widget => {
-            const callback = this.presentationJobs.get(widget);
+            const job = this.presentationJobs.get(widget);
             this.presentationJobs.delete(widget);
+            const started = performance.now();
             if (widget.presentationResize) {
                 widget.presentationResize = false;
                 widget.view.resize?.();
             }
-            callback();
+            job.callback();
+            widget.presentationLast = started;
+            this._recordPresentation(widget, started, job.since);
         };
         const started = performance.now();
+        if (this.presentationLatency.mode === 'auto') {
+            if (this.lastPresentationFrame != null) {
+                this.presentationFrameIntervals.push(started - this.lastPresentationFrame);
+                if (this.presentationFrameIntervals.length > 32) this.presentationFrameIntervals.shift();
+            }
+            this.lastPresentationFrame = started;
+        }
         const jobs = [...this.presentationJobs.keys()];
         try {
             if (focusPaint) this.focusPaintPending = null;
             if (this.presentationJobs.has(foreground)) draw(foreground);
             let presentedBackground = false;
-            if (!focusPaint) for (const widget of jobs) {
+            if (focusPaint) return;
+            const ordinary = jobs.filter(widget => widget !== foreground && this.presentationJobs.has(widget) &&
+                (widget.presentationDue ?? 0) <= started);
+            const oldest = ordinary.find(widget => !this._hasPresentationPriority(widget) &&
+                started - this.presentationJobs.get(widget).since >= 250);
+            let priority = null, budget = overviewFrameBudget;
+            if (!oldest && !(ordinary.length && this.boostedWithoutOrdinary) && this.presentationLatency.mode === 'auto') {
+                priority = jobs.filter(widget => widget !== foreground && this.presentationJobs.has(widget) &&
+                    this._hasPresentationPriority(widget) && this._presentationDue(widget) <= started)
+                    .sort((a, b) => this.presentationLatency.waitFor(b, started) - this.presentationLatency.waitFor(a, started))[0];
+                if (priority) {
+                    budget += this._borrowPresentationBudget(started, priority);
+                    priority.presentationDue = started + overviewPresentationInterval;
+                    draw(priority);
+                    presentedBackground = true;
+                }
+            }
+            let servedOrdinary = false;
+            for (const widget of oldest ? [oldest, ...ordinary.filter(item => item !== oldest)] : ordinary) {
                 if (widget === foreground || !this.presentationJobs.has(widget) ||
-                    (widget.presentationDue ?? 0) > started) continue;
-                if (presentedBackground && performance.now() - started >= overviewFrameBudget) break;
+                    widget === priority || (widget.presentationDue ?? 0) > started) continue;
+                if (presentedBackground && performance.now() - started >= budget) break;
                 widget.presentationDue = started + overviewPresentationInterval;
                 draw(widget);
                 presentedBackground = true;
+                servedOrdinary = true;
             }
+            this.boostedWithoutOrdinary = Boolean(priority && !servedOrdinary);
         } finally {
             this.presentationFrame = null;
             this._schedulePresentation();
@@ -287,6 +391,7 @@ class WidgetController {
             if (event.button === 0 && !event.ctrlKey && !event.metaKey) canvas.focus({ preventScroll: true });
         }, widget.cleanups ??= []);
         const presentation = { request: callback => this._queuePresentation(widget, callback),
+            commit: started => this._recordPresentation(widget, started),
             isBackground: () => widget !== this._foregroundPresentation() };
         if (type === 'wave') {
             widget.responseFrames = new SerialPlotter.SystemResponseFrames({ backend: this.service.workerPool.backend,
@@ -1521,6 +1626,7 @@ class WidgetController {
         widget.capture.releaseSource(widget.source);
         delete widget.inspectorScroll;
         this.widgets.delete(id); this.workspace.remove(id);
+        this.presentationLatency.remove(widget);
         if (this.activeId === id) this.activate(null);
         this.element('workspace-empty').hidden = this.widgets.size > 0;
         this.onRulesChange(widget); this.onChange();
@@ -1536,6 +1642,8 @@ class WidgetController {
     }
     dispose() {
         this.disposed = true;
+        clearInterval(this.latencyTimer);
+        this.presentationLatency.setMode('off');
         this._cancelPresentation();
         this._clearProtocolFields();
         this.channelView.dispose();

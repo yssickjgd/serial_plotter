@@ -1723,6 +1723,16 @@ async function startSerialPlotterApplication() {
     widgets = new S.WidgetController({ document, service, globals, workspace, deleteConfirmation, getConnections: connectionChoices,
         getLinkedChannel: linkedRawChannel,
         getWorkspaceCapture: () => workspaceChannels, projectReceiveTime: projectVisibleReceiveTime, getSourcePlotTimeline: source => sourcePlotTimelines.get(source),
+        latencySource(widget) {
+            const id = widget.settings.connectionSource;
+            if (id === 'workspace') return { clockAligned: !workspaceChannels.pauses.length && !visibilityPauses.length };
+            const slot = !id || id === 'primary' ? primarySource : connectionSources.get(id);
+            const frames = widget.source?.frames;
+            return slot && { connected: slot.connected, clockAligned: !visibilityPauses.length,
+                sourceReadyAt: frames?.timestampAt?.(frames.length - 1),
+                deliveredThrough: python.captureDeliveryThrough?.get(slot.adapter?.stream) };
+        },
+        onLatencySample: () => renderLatencyPanel(),
         onTextPreparation: (widget, fraction, done, total) => setTaskProgress(widget,
             fraction === null || !total ? null : '正在准备字节流文本 · ' + widget.title, fraction,
             total ? bytesLabel(done) + ' / ' + bytesLabel(total) : ''),
@@ -3114,6 +3124,43 @@ async function startSerialPlotterApplication() {
     });
     for (const side of ['left', 'right']) listen(el(`sidebar-close-${side}`), 'click', () => setSidebarOpen(side, false));
     const help = el('workspace-help'), helpToggle = el('workspace-help-toggle');
+    const latencyPanel = el('workspace-latency'), latencyToggle = el('workspace-latency-toggle');
+    const latencyStatuses = { 'paint-queued': '等待绘制', current: '实时', analysis: '等待计算', window: '等待完整窗口',
+        'no-input': '等待输入', 'no-result': '暂无有效结果', 'log-prep': '等待字节流整理', 'source-idle': '来源未连接',
+        paused: '暂停捕获', hidden: '不可见', history: '回看或交互中' };
+    function renderLatencyPanel() {
+        if (!widgets || el('workspace-latency')?.hidden !== false) return;
+        const diagnostic = widgets.presentationLatency;
+        const rows = diagnostic.summary(performance.now()).map(row => {
+            const tr = document.createElement('tr');
+            const ms = value => Number.isFinite(value) ? Math.round(value) + ' ms' : '—';
+            for (const value of [row.title, latencyStatuses[row.status] ?? '暂无计量', ms(row.waitingMs),
+                ms(row.drawDelayMs), ms(row.endToEndMs), row.effectiveRate.toFixed(1), ms(row.maxWaitMs),
+                row.promoted ? '已提权' : '常规']) {
+                const td = document.createElement('td');
+                td.textContent = value;
+                tr.appendChild(td);
+            }
+            return tr;
+        });
+        el('workspace-latency-rows').replaceChildren(...rows);
+    }
+    listen(latencyToggle, 'click', () => {
+        latencyPanel.hidden = !latencyPanel.hidden;
+        latencyToggle.setAttribute('aria-expanded', String(!latencyPanel.hidden));
+        renderLatencyPanel();
+        resizeViews();
+    });
+    listen(el('workspace-latency-mode'), 'change', event => {
+        widgets.setLatencyMode(event.target.value);
+        renderLatencyPanel();
+    });
+    listen(el('workspace-latency-export'), 'click', () => {
+        const { presentationLatency: diagnostic, latencySampleMs } = widgets;
+        const now = performance.now();
+        const report = { mode: diagnostic.mode, latencySampleMs, widgets: diagnostic.summary(now), events: diagnostic.events() };
+        download([JSON.stringify(report, null, 2)], 'serialplot-latency.json', 'application/json');
+    });
     function setWorkspaceHelp(open) { help.hidden = !open; helpToggle.setAttribute('aria-expanded', String(open)); resizeViews(); }
     listen(helpToggle, 'click', () => setWorkspaceHelp(help.hidden));
     listen(el('workspace-help-dismiss'), 'click', () => setWorkspaceHelp(false));

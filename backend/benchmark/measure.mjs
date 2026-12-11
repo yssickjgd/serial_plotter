@@ -3,7 +3,7 @@ export async function runInBrowser(options) {
     const { workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
         webTrial, stftWindow, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource, verifyHistory, profileOriginUs,
-        liveCapture, stftTransport } = options;
+        liveCapture, stftTransport, latencyMode, latencyStallWidget } = options;
     const paired = webTrial ? null : await app.python.bind(location.origin, accessCode);
     if (!webTrial && paired.engine !== engine) throw new Error('Paired backend selected ' + paired.engine);
     if (stftTransport === 'http') app.python.stftReadSocket = false;
@@ -46,7 +46,20 @@ export async function runInBrowser(options) {
         app.widgets.applySettings(widget);
     }
     app.workspace.fitAll();
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const controller = app.widgets, latency = controller.presentationLatency;
+    const visible = () => [...controller.widgets.values()]
+        .filter(widget => widget.intersecting && widget.element.getBoundingClientRect().width > 0).length;
+    const layoutDeadline = performance.now() + 3000;
+    while (visible() !== controller.widgets.size && performance.now() < layoutDeadline)
+        await new Promise(resolve => requestAnimationFrame(resolve));
+    if (visible() !== controller.widgets.size)
+        throw new Error('Expected all ' + controller.widgets.size + ' controls in the viewport, found ' + visible());
+    const target = controller.widgets.get(latencyStallWidget);
+    if (latencyStallWidget && (!target?.intersecting || target === controller._foregroundPresentation()))
+        throw new Error('Expected a visible background widget for latency fault injection: ' + latencyStallWidget);
+    if (latencyMode) controller.setLatencyMode(latencyMode);
+    const { painted, observe } = latency;
+    const samplePresentation = controller.onLatencySample;
 
     const watch = app.widgets.widgets.get(waveletId).view;
     const fftView = app.widgets.widgets.get('wave-26').view;
@@ -63,10 +76,6 @@ export async function runInBrowser(options) {
         publishToDrawMs: [], replyToDrawMs: [], stalePreparedDraws: 0,
         lastSample: NaN, updates: 0 }));
     const widgetNames = [...app.widgets.widgets.keys()];
-    const visible = () => [...app.widgets.widgets.values()]
-        .filter(widget => widget.intersecting && widget.element.getBoundingClientRect().width > 0).length;
-    if (visible() !== widgetNames.length)
-        throw new Error('Expected all ' + widgetNames.length + ' controls in the viewport, found ' + visible());
 
     const sources = [
         ['JustFloat A', app.service, app.service.dataEngine.arraySource],
@@ -122,6 +131,36 @@ export async function runInBrowser(options) {
         const measureEnds = measureStarts + seconds * 1000;
         const inputEpoch = performance.timeOrigin + inputStarts;
         const active = time => time >= measureStarts && time < measureEnds;
+        const presentationSamples = new Map(), sampleCosts = [], injections = [];
+        if (latencyMode && latencyMode !== 'off') {
+            latency.painted = function(widget, sample, now, ...args) {
+                const previous = this.records.get(widget);
+                const count = previous?.updates;
+                painted.call(this, widget, sample, now, ...args);
+                const row = this.records.get(widget);
+                if (!active(now) || (previous === row ? count === row.updates : !row.updates)) return;
+                if (!presentationSamples.has(widget.id)) presentationSamples.set(widget.id, []);
+                presentationSamples.get(widget.id).push({ queue: row.queueDelayMs, paint: row.drawDelayMs,
+                    lag: row.endToEndMs, draw: row.lastDrawMs });
+                const injection = widget === target && injections.at(-1);
+                if (injection && injection.recovered == null) injection.recovered = now;
+            };
+            controller.onLatencySample = function() {
+                samplePresentation?.();
+                if (active(performance.now())) sampleCosts.push(this.latencySampleMs);
+            };
+            // The fault only delays the regular due time. Input, result generation
+            // and the priority path are identical to an uninjected run.
+            if (target) latency.observe = function(widget, sample, now) {
+                if (widget === target && active(now) && sample.active && sample.queued &&
+                    now >= measureStarts + (4 + injections.length * 6) * 1000 && now + 1600 < measureEnds &&
+                    sample.tracks.some(track => Number.isFinite(track.ready) && track.ready > track.painted)) {
+                    target.presentationDue = now + 1250;
+                    injections.push({ started: now });
+                }
+                observe.call(this, widget, sample, now);
+            };
+        }
         const analysisJobs = new Map();
         const workspaceExchanges = [], currentExchanges = new Map(), serialReadyLagMs = [[], []];
         const browserWorkerEntries = [], workspaceSourceCounts = new Map();
@@ -496,6 +535,23 @@ export async function runInBrowser(options) {
             const quantile = q => sorted[Math.ceil(q * sorted.length) - 1] ?? null;
             return { samples: sorted.length, p50: quantile(.5), p95: quantile(.95), max: sorted.at(-1) ?? null };
         };
+        if (target && !injections.length) throw new Error('Latency injection never found a newer ready result');
+        const currentPresentation = latency.summary(performance.now());
+        const presentationEvents = latency.events().filter(event => active(event.at));
+        const presentation = latencyMode && { mode: latencyMode, target: latencyStallWidget, injections: injections.length,
+            recoveryMs: summary(injections.map(event => event.recovered - event.started)),
+            monitorMs: summary(sampleCosts),
+            widgets: widgetNames.map(id => {
+                const samples = presentationSamples.get(id) ?? [];
+                const row = currentPresentation.find(widget => widget.id === id);
+                const events = presentationEvents.filter(event => event.widgetId === id);
+                return { id, title: row?.title, effectiveRate: samples.length / seconds,
+                    queueMs: summary(samples.map(point => point.queue)), readyToPaintMs: summary(samples.map(point => point.paint)),
+                    endToEndMs: summary(samples.map(point => point.lag)), drawMs: summary(samples.map(point => point.draw)),
+                    maxWaitMs: row?.maxWaitMs, status: row?.status, tracks: row?.tracks,
+                    longStalls: events.filter(event => event.kind === 'long-stall').length,
+                    promotions: events.filter(event => event.kind === 'priority-up').length };
+            }), events: presentationEvents };
         const profileStart = performance.timeOrigin + measureStarts;
         const profileEnd = performance.timeOrigin + measureEnds;
         const browserMetrics = jobs => {
@@ -722,6 +778,7 @@ export async function runInBrowser(options) {
             analysisJobs: Object.fromEntries([...analysisJobs].map(([kind, entries]) => [kind,
                 Object.fromEntries(['encodeMs', 'totalMs', 'computeMs', 'inputBytes', 'outputBytes']
                     .map(field => [field, summary(entries.map(entry => entry[field]))]))])),
+            ...(presentation && { presentation }),
             visibleWidgets: visible(), widgetNames, workspaceZoom: app.workspace.zoom,
             synchronizedRows: app.workspaceChannels.numericSource.frames.length,
             sources: finalCounters.map((value, index) => ({
@@ -735,6 +792,9 @@ export async function runInBrowser(options) {
                 backendCapture && { backendCapture: await benchmarkRequest('diagnostics') })
         };
     } finally {
+        latency.painted = painted;
+        latency.observe = observe;
+        controller.onLatencySample = samplePresentation;
         worker?.terminate();
         if (frameHandle !== undefined) cancelAnimationFrame(frameHandle);
         observer?.disconnect();

@@ -165,6 +165,49 @@ test('the newly focused widget paints before background work scheduled for the s
     assert.ok(paints.includes('other'), 'an intersecting background widget still catches up');
 });
 
+test('automatic latency scheduling advances one ready background widget and serves ordinary work next', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const { widgets, workspace } = f.app;
+    const first = widgets.create({ type: 'wave' }), second = widgets.create({ type: 'wave' });
+    const ordinary = widgets.create({ type: 'wave' }), foreground = widgets.create({ type: 'wave' });
+    workspace.fitAll();
+    await f.tick(100);
+    widgets.latencySource = () => ({ connected: true });
+    for (const target of [first, second, ordinary, foreground]) target.view.cancelRender?.();
+    widgets.presentationJobs.clear();
+    f.click('workspace-latency-toggle');
+    f.change('workspace-latency-mode', 'auto');
+    assert.equal(widgets.presentationLatency.mode, 'auto');
+
+    const draws = [];
+    for (const target of [first, second]) {
+        let painted = 1;
+        target.intersecting = true;
+        target.view.isPaused = false;
+        target.view.latencyProgress = () => ({ live: true, status: 'current', tracks: [{ id: 0, ready: 2, painted }] });
+        target.presentationDue = f.context.performance.now() + 1250;
+        widgets._queuePresentation(target, () => { throw Error('superseded paint'); });
+        widgets._queuePresentation(target, () => { painted = 2; draws.push(target.id); });
+    }
+    for (let i = 0; i < 2; i++) {
+        f.advanceClockWithoutTasks(250);
+        widgets.samplePresentationLatency();
+    }
+    assert.ok(widgets.presentationLatency.isPromoted(first), JSON.stringify(widgets.presentationLatency.summary(f.context.performance.now())));
+    assert.ok(widgets.presentationLatency.isPromoted(second));
+    ordinary.presentationDue = 0;
+    widgets._queuePresentation(ordinary, () => { f.advanceClockWithoutTasks(6); draws.push(ordinary.id); });
+    widgets._queuePresentation(foreground, () => draws.push(foreground.id));
+    widgets.focusPaintPending = foreground.id;
+    widgets._presentWidgets();
+    assert.deepEqual(draws, [foreground.id]);
+    widgets._presentWidgets();
+    assert.deepEqual(draws, [foreground.id, first.id, ordinary.id]);
+    assert.ok(widgets.presentationJobs.has(second), 'only one background widget is advanced per frame');
+    widgets._presentWidgets();
+    assert.equal(draws.at(-1), second.id);
+});
+
 test('byte logs keep following across the native scroll events from entering and leaving title focus', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const { workspace, widgets, service } = f.app;

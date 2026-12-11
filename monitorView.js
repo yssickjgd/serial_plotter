@@ -1752,6 +1752,7 @@ class MonitorView {
     }
 
     clear({ deferRender = false } = {}) {
+        this.latencyPaint = this.latencyReady = this.latencyReadyFramesVersion = undefined;
         this._resetScrollSession();
         this._scrollGeometry = null;
         this._selectionHold = false;
@@ -1814,6 +1815,8 @@ class MonitorView {
         this.protocolVisibleSpans = [];
         if (this.followTail) this.centerPadding = 0;
         let records = this._records();
+        this.latencyReady = records.length ? records.orderAt(records.length - 1) : undefined;
+        this.latencyReadyFramesVersion = this.frames.version;
         let geometry = this._scrollSession?.geometry;
         if (geometry) {
             const retained = records.between(geometry.firstOrder, geometry.lastOrder);
@@ -1883,6 +1886,8 @@ class MonitorView {
             const fragment = this.document.createDocumentFragment();
             for (const { row, layout, top } of visible) fragment.appendChild(this._makeRow(row, layout, top));
             this.spacer.replaceChildren(fragment);
+            const last = visible.at(-1)?.row;
+            this.latencyPaint = last && { order: last.order, wall: last.timestamp };
             return;
         }
         const mounted = Array.from(this.spacer.children);
@@ -1938,6 +1943,14 @@ class MonitorView {
             index++;
         }
         this._extendSelectionToPointer({ scrolled: true });
+    }
+
+    latencyProgress() {
+        const live = this.isVisible && this._inViewport && !this._disposed && this.followTail &&
+            !this._selectionHold && !this._selectingText && !this._scrollSession;
+        const ready = this.latencyReadyFramesVersion === this.frames.version ? this.latencyReady : undefined;
+        return { mode: this.mode, live, status: ready == null ? 'log-prep' : 'current',
+            tracks: [{ id: 'log', ready, painted: this.latencyPaint?.order, paintedAt: this.latencyPaint?.wall }] };
     }
 
     _placeSelectionSlice(node, rowTop) {

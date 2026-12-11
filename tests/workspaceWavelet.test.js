@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { WorkspaceWaveletBackend } = require('../workspaceWavelet');
 const { WaveletWindow } = require('../waveletPlot');
 const { AnalysisPlot } = require('../analysisPlot');
+const { StftStreamView } = require('../spectrogramPlot');
 const { waveletResolutionGrid } = require('../wavelet');
 const { FrameBuffer } = require('../frameBuffer');
 
@@ -189,6 +190,25 @@ test('visible STFT can start new columns while a paint is pending', () => {
     view.visible = false;
     invalidate();
     assert.equal(scheduled, 1);
+});
+
+test('latency monitoring identifies a received STFT column before its first paint', () => {
+    const spectrogram = new StftStreamView();
+    spectrogram.following = true;
+    spectrogram.requestedWindow = { eligibleColumnEnd: 256 };
+    spectrogram.stream = { windowPoints: 64, liveRequest: {} };
+    const view = { type: 'wavelet', visible: true, viewport: {}, wavelet: {}, spectrogram, showingStft: true,
+        settings: { viewMode: 'spectrogram' }, frames: { length: 256 },
+        latencyReady: AnalysisPlot.prototype.latencyReady, latencyPaint: [{ id: 'stft', position: 224, at: 80 }] };
+    const progress = () => AnalysisPlot.prototype.latencyProgress.call(view);
+    assert.equal(progress().status, 'analysis');
+    assert.equal(progress().tracks[0].ready, undefined);
+    spectrogram.stream.liveRequest = null;
+    spectrogram.stream.liveColumn = { first: 192, readyAt: 100, magnitude: Float32Array.of(1) };
+    assert.deepEqual(progress().tracks[0], { id: 'stft', eligible: 256, ready: 256, readyAt: 100,
+        painted: 224, paintedAt: undefined, paintedReadyAt: 80 });
+    spectrogram.stream.liveColumn.magnitude[0] = NaN;
+    assert.equal(progress().tracks[0].ready, undefined);
 });
 
 test('live STFT submits once before the next painting turn and can cancel a queued submission', async () => {

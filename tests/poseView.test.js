@@ -197,6 +197,9 @@ test('pose worker animates wheel zoom, drops superseded camera frames and falls 
     const f = fixture();
     t.after(() => { f.view.dispose(); globalThis.Worker = previousWorker; });
     f.view.poseWorkerUrl = 'poseWorker.mjs';
+    const committed = [];
+    // Attach only the completion hook so request scheduling stays on the test RAF.
+    f.view.presentation = { request: callback => f.view.raf(callback), commit: started => committed.push(started) };
     f.append();
     f.tick(34);
     const [worker] = workers;
@@ -210,12 +213,14 @@ test('pose worker animates wheel zoom, drops superseded camera frames and falls 
     worker.onmessage({ data: { close() { closed++; } } });
     assert.equal(closed, 1);
     assert.equal(f.view.completedDraws, 0);
+    assert.equal(committed.length, 0);
     f.tick(34);
     assert.equal(worker.jobs.length, 2);
     assert.equal(worker.jobs[1].settings.cubeVisible, false);
     worker.onmessage({ data: { close() { closed++; } } });
     assert.equal(closed, 2);
     assert.equal(f.view.completedDraws, 1);
+    assert.equal(committed.length, 1);
     assert.match(f.statusElement.textContent, /01\.002/);
     f.wheel(-1);
     f.tick(34);

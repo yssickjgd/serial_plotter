@@ -95,6 +95,11 @@
             return this.stream?.backend?.state === 'offline' ? '后端连接中断，等待恢复' : this.stream?.error;
         }
         get resolutionKey() { return this.stream?.key; }
+        get liveProgress() {
+            const state = this.stream, live = state?.liveColumn;
+            return this.following && live && finite(live.magnitude[0])
+                ? { position: live.first + state.windowPoints, at: live.readyAt } : null;
+        }
         releaseStream() {
             const state = this.stream;
             this.stream = null;
@@ -204,7 +209,8 @@
             const log = settings.stftFrequencyScale !== 'linear';
             const frequencyRange = [log ? rate / Math.max(4, fftSize) : 0, rate / 2];
             this.requestedWindow = { rate, t0: presentation[0], lastTime: presentation[1], retained: axisRetained, liveTime: axisTime,
-                presentation, selection, presentationSelection: selection, zoom, followFrom, frequencyRange };
+                presentation, selection, presentationSelection: selection, zoom, followFrom, frequencyRange,
+                eligibleColumnEnd: latestFirst == null ? null : wantLive ? latestFirst + windowPoints : state.liveEnd };
             const shownEnd = selection ? Math.min(until, Math.floor(indexAt(selection[1]) + 1e-7) + 1) :
                 latest ? latest.first + windowPoints : viewEnd;
             this.present(state, settings, log, range, displayFirst, displayEnd, shownEnd, showLatest ? latest : null);
@@ -297,7 +303,9 @@
             execute().then(result => {
                 if (!current()) return;
                 const columns = live ? (result.columns ?? []).filter(column => column.first === begin) : result.columns ?? [];
+                const readyAt = performance.now();
                 for (const column of columns) {
+                    column.readyAt = readyAt;
                     if (live) state.liveColumn = column;
                     if (column.first >= state.retainedFirst && column.first % hop === 0) state.columns.set(column.first, column);
                 }
@@ -349,14 +357,14 @@
             const magnitude = new Float32Array(size * rows).fill(NaN);
             const phase = phaseView ? new Float32Array(magnitude.length).fill(NaN) : null;
             const samples = [];
-            let minMagnitude = Infinity, peak = -Infinity, hasSamples = false;
+            let minMagnitude = Infinity, peak = -Infinity, hasSamples = false, lastValid = null;
             for (let col = 0; col < size; col++) {
                 const data = latest && col === size - 1 ? latest : columns.get(start + col * hop);
                 samples.push(data);
                 if (!data) continue;
                 const display = displayColumn(data, binStart, phaseView ? reference : '', fftSize, windowPoints);
                 minMagnitude = Math.min(minMagnitude, display.min); peak = Math.max(peak, display.max);
-                hasSamples ||= finite(data.magnitude[0]);
+                if (finite(data.magnitude[0])) { hasSamples = true; lastValid = data; }
                 for (let row = 0; row < rows; row++) {
                     const index = row * size + col;
                     magnitude[index] = display.magnitude[row];
@@ -371,6 +379,9 @@
                 retained, liveTime, presentation, selection, presentationSelection: selection, zoom, followFrom,
                 resolutionKey: state.key, frequencyRange,
                 lastColumnEnd: tail + windowPoints, lastColumnCenter: tail + center,
+                validColumnEnd: lastValid == null ? undefined : lastValid.first + windowPoints,
+                validColumnTime: lastValid == null ? undefined : native?.timestampAt(lastValid.first + windowPoints - 1),
+                readyAt: lastValid?.readyAt,
                 viewNativeTime: native?.timestampAt(viewEnd - 1), viewOrdinal: viewEnd - 1 };
         }
     }

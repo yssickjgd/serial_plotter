@@ -23,6 +23,7 @@ const cli = parseArgs({ options: {
     'stft-transport': { type: 'string', default: 'auto' },
     'expect-compute-engine': { type: 'string' }, 'workspace-relay': { type: 'boolean' },
     'worker-profile': { type: 'boolean' }, 'workspace-omit-source': { type: 'string' }, 'verify-history': { type: 'boolean' },
+    'latency-mode': { type: 'string' }, 'latency-stall-widget': { type: 'string' },
     'check-fixture': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
 } }).values;
 if (cli.help) {
@@ -37,6 +38,7 @@ if (cli.help) {
         'Use --worker-profile with Node back-end capture to measure worker timing and workspace stages.\n' +
         'Use --workspace-omit-source SOURCE with --worker-profile to isolate its alignment cost without stopping device replay.\n' +
         'Use --verify-history to check paused waveform, search and CSV after a bound replay.\n' +
+        'Use --latency-mode off|observe|auto to collect presentation timing. Add --latency-stall-widget ID to defer its normal draws.\n' +
         'Use --check-fixture to validate the shared replay fixture without starting Python or Chrome.');
     process.exit(0);
 }
@@ -50,6 +52,10 @@ const webTrial = cli['web-trial'] === true;
 const workspaceRelay = cli['workspace-relay'] === true;
 const workerProfile = cli['worker-profile'] === true;
 const workspaceOmitSource = cli['workspace-omit-source'];
+const latencyMode = cli['latency-mode'], latencyStallWidget = cli['latency-stall-widget'];
+if (latencyMode && !['off', 'observe', 'auto'].includes(latencyMode)) throw new Error('Invalid latency diagnostic mode');
+if (latencyStallWidget && !['observe', 'auto'].includes(latencyMode))
+    throw new Error('--latency-stall-widget requires --latency-mode observe|auto');
 if (liveCapture && (!nodeBackend || !cli.config || cli.recording || cli['backend-capture']))
     throw new Error('--live-capture requires Node and a device configuration, without a replay recording');
 if (workspaceRelay && (!nodeBackend || !backendCapture)) throw new Error('--workspace-relay requires Node back-end capture');
@@ -111,7 +117,7 @@ const fixture = {
     inputPath: liveCapture ? 'node-live-devices' :
         backendCapture ? nodeBackend ? 'node-capture-drivers' : 'python-capture-drivers' : 'browser-injection',
     frequencyBand, computePoints, stftView, stftWindow, stftTransport, webTrial, workspaceRelay, workerProfile, workspaceOmitSource,
-    verifyHistory: cli['verify-history'] === true
+    verifyHistory: cli['verify-history'] === true, latencyMode, latencyStallWidget
 };
 if (cli['check-fixture']) {
     console.log(JSON.stringify(fixture, null, 2));
@@ -262,7 +268,8 @@ try {
         workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
         webTrial, stftWindow, stftView, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource,
-        verifyHistory: cli['verify-history'] === true || liveCapture, profileOriginUs, liveCapture, stftTransport
+        verifyHistory: cli['verify-history'] === true || liveCapture, profileOriginUs, liveCapture, stftTransport,
+        latencyMode, latencyStallWidget
     }) + ')', devtools.timeout);
     if (liveCapture) {
         const targetId = (await devtools.call('Target.getTargetInfo')).targetInfo.targetId;

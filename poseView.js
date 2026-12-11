@@ -109,6 +109,7 @@
             this.requestRender();
         }
         clear() {
+            this.latencyPaint = null;
             this.lastValid = null; this.target = null; this.renderedKey = null; this.expired = false;
             this.followLatest();
         }
@@ -193,10 +194,12 @@
                             if (!this.visible || this.disposed || !job || job.frames !== this.frames ||
                                 job.revision !== this.revision || job.targetOrder !== this.targetOrder ||
                                 job.pixelWidth !== this.canvas.width || job.pixelHeight !== this.canvas.height) return;
+                            const started = this.now();
                             this.ctx.setTransform(1, 0, 0, 1, 0, 0);
                             this.ctx.clearRect(0, 0, job.pixelWidth, job.pixelHeight);
                             this.ctx.drawImage(bitmap, 0, 0);
                             this._finishRender(job.key, job.rebuilding, job.stale, job.camera);
+                            this.presentation?.commit?.(started);
                         } catch { this._disablePoseWorker(); }
                         finally {
                             bitmap?.close?.();
@@ -234,7 +237,15 @@
                 status += matches[currentMatch] && this.target.order >= matches[currentMatch].startOrder && this.target.order <= matches[currentMatch].endOrder ? ' · 当前搜索命中' : ' · 搜索命中';
             if (this.statusElement) { this.statusElement.textContent = status; this.statusElement.dataset.valid = String(this.target.valid); }
             this.completedDraws++; this.lastDrawAt = this.now(); this.renderedKey = key; this.paintedCamera = camera;
+            if (this.target.valid) this.latencyPaint = { order: this.target.order, wall: this.target.timestamp };
             if (this.cameraTransition) this.requestRender();
+        }
+        latencyProgress() {
+            const live = this.visible && !this.disposed && !this.isPaused && this.followTail && !this.drag && !this.cameraTransition;
+            const input = live ? D.read(this.frames, this.frames.length - 1, this.settings) : null;
+            return { mode: 'pose', live, status: this.poseJob ? 'analysis' : input?.valid ? 'current' : 'no-result',
+                tracks: [{ id: 'pose', ready: input?.valid && !this.poseJob ? input.order : undefined,
+                    painted: this.latencyPaint?.order, paintedAt: this.latencyPaint?.wall }] };
         }
         jumpToFrame(index) {
             if (!Number.isInteger(index) || index < 0 || index >= this.frames.length) return false;

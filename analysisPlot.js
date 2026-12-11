@@ -731,6 +731,7 @@
             this.frames = frames; this.clear();
         }
         clear() {
+            this.latencyPaint = null;
             this.viewport.cancelWheelZoom(false);
             this.wavelet?.clear(); this.waveletDrawSnapshot = null; this.waveletTimeBounds = null;
             this.spectrogram?.clear();
@@ -1033,6 +1034,7 @@
             }
             this.spectrumKey = key;
             this.dataKey = null;
+            this.latencySpectrumReadyAt = performance.now();
         }
         liveSpectrumWindow(pair) {
             const { frames, spectrumWindowPoints: limit } = this;
@@ -1250,17 +1252,21 @@
                 if (histogram.remoteValues) histogram.reset();
                 histogram.remoteValues = false;
                 histogram.update(frames, start, end, bounds);
+                histogram.latencyInput = { order: frames.orderAt?.(end - 1), time: frames.timestampAt?.(end - 1),
+                    at: performance.now() };
                 return;
             }
             if (backend.state !== 'bound' || histogram.pending || histogram.resultKey === key || synchronous) return;
             const task = histogram.backendTask(frames, start, end, bounds);
             if (!task) { histogram.reset(); return; }
             const session = backend.session;
+            const order = frames.orderAt?.(end - 1), time = frames.timestampAt?.(end - 1);
             histogram.pending = true;
             pool.runTask(task).then(result => {
                 if (this.histogram !== histogram || backend.session !== session || this.disposed) return;
                 const { counts, matched, missed, invalid } = result;
                 Object.assign(histogram, { counts, matched, missed, invalid, remoteValues: true });
+                histogram.latencyInput = { order, time, at: performance.now() };
                 this.paintKey = null;
                 this.invalidateData();
             }).catch(() => {}).finally(() => {
@@ -1469,6 +1475,48 @@
             this.drawOverlay();
             this.updateScrollbars();
             this.completedDraws++;
+            if (!preview) this.latencyPaint = this.latencyReady(true);
+        }
+        latencyReady(painted = false) {
+            if (this.wavelet) {
+                const snapshot = painted ? this.waveletDrawSnapshot : this.spectrogram.snapshot;
+                const cached = !painted && this.spectrogram.liveProgress;
+                if (cached && !(snapshot?.validColumnEnd >= cached.position)) return [{ id: 'stft', ...cached }];
+                return [{ id: 'stft', position: snapshot?.validColumnEnd, wall: snapshot?.validColumnTime, at: snapshot?.readyAt }];
+            }
+            if (this.spectral) return this.spectra.map(spectrum => {
+                const window = this.spectrumProgress?.get(spectrum.pair);
+                return { id: spectrum.pair.id ?? `${spectrum.pair.x}/${spectrum.pair.y}`,
+                    position: spectrum.blocks > 0 ? window?.ordinal : undefined,
+                    wall: window?.bounds.last, at: this.latencySpectrumReadyAt };
+            });
+            if (this.histogram) {
+                const input = this.histogram.latencyInput;
+                return [{ id: 'histogram', position: this.histogram.matched + this.histogram.missed > 0 ? input?.order : undefined,
+                    wall: input?.time, at: input?.at }];
+            }
+            return (this.traces ?? []).map(({ pair, points }) => {
+                const time = points.at(-1)?.time;
+                return { id: pair.id ?? `${pair.x}/${pair.y}`, position: time, wall: time };
+            });
+        }
+        latencyProgress() {
+            const mode = this.type === 'wavelet' || this.type === 'xy' ? this.settings.viewMode : this.type;
+            const live = this.visible && !this.disposed && !this.isPaused && this.historyOrdinal == null && !this.drag &&
+                !this.viewport.wheelZoom &&
+                (!this.wavelet || this.showingStft && (!this.zoom?.x || Number.isFinite(this.waveletFollowFrom)));
+            if (!live) return { mode, live, tracks: [] };
+            const painted = new Map((this.latencyPaint ?? []).map(point => [point.id, point]));
+            const tracks = this.latencyReady().map(point => ({ id: point.id, ready: point.position, readyAt: point.at,
+                painted: painted.get(point.id)?.position, paintedAt: painted.get(point.id)?.wall,
+                paintedReadyAt: painted.get(point.id)?.at }));
+            const eligible = this.spectrogram?.requestedWindow?.eligibleColumnEnd;
+            if (this.wavelet) tracks[0].eligible = eligible;
+            const pending = this.spectrumRequest || this.trajectoryRequest || this.histogram?.pending ||
+                this.spectrogram?.request || this.wavelet && Number.isFinite(eligible) && !(tracks[0].ready >= eligible);
+            const status = !this.frames.length ? 'no-input' : this.wavelet && !Number.isFinite(eligible) ? 'window'
+                : pending ? 'analysis' : tracks.some(track => Number.isFinite(track.ready)) ? 'current' : 'no-result';
+            return { mode: this.wavelet ? `${mode}:${this.spectrogram.resolutionKey ?? ''}` : mode, live, status, tracks };
         }
         px(x) {
             if (this.range[0] === this.range[1]) return this.area.left;

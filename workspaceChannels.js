@@ -365,6 +365,17 @@
             return this.sourceHistories.get(mapping?.sourceId)?.channelEvents(mapping.number - 1, this.liveStarts.get(channel)) ?? this.events.get(channel);
         }
 
+        latestRawTraceTime(channel) {
+            const mapping = this.rawMappings?.[channel];
+            const lane = this.sourceHistories.get(mapping?.sourceId);
+            const event = lane ? lane.at(-1) : this.events.get(channel)?.at(-1);
+            if (!event || event.origin?.breakBefore) return undefined;
+            const time = sampleTime(event), start = this.liveStarts.get(channel);
+            if (start && (time < start.time || event.origin?.timestamp < start.receivedAt)) return undefined;
+            const value = lane ? lane.valueAt(mapping.number - 1, event) : event.value;
+            return Number.isFinite(value) ? time : undefined;
+        }
+
         recordSource(time, ref, origin, traceTime) {
             this.earliestTrace = Math.min(this.earliestTrace, traceTime);
             this.latestTrace = Math.max(this.latestTrace, traceTime);
