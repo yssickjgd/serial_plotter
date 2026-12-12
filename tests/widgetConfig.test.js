@@ -30,16 +30,18 @@ test('old sampled waveforms keep their freeze-on-zoom behavior on import', () =>
 test('interface layout defaults migrate and custom panel preferences roundtrip with strict validation', () => {
     const config = migrateWorkspaceConfig(null);
     assert.deepEqual(config.uiLayout, { leftWidth: 268, rightWidth: 320, leftOpen: true, rightOpen: true,
-        searchOpen: true, sendOpen: true, helpOpen: true, sendHeight: 200, leftSplitRatio: .5 });
+        searchOpen: true, sendOpen: true, helpOpen: true, sendHeight: 200, leftSplitRatio: .5, latencyColumnWidths: null });
     const legacyLayout = { leftWidth: 355, rightWidth: 410, leftOpen: false, rightOpen: true, sendHeight: 300, leftSplitRatio: .5 };
     assert.deepEqual(validateWorkspaceConfig({ ...config, uiLayout: legacyLayout }).uiLayout,
-        { ...legacyLayout, searchOpen: true, sendOpen: true, helpOpen: false });
-    config.uiLayout = { ...legacyLayout, searchOpen: false, sendOpen: false, helpOpen: false };
+        { ...legacyLayout, searchOpen: true, sendOpen: true, helpOpen: false, latencyColumnWidths: null });
+    config.uiLayout = { ...legacyLayout, searchOpen: false, sendOpen: false, helpOpen: false,
+        latencyColumnWidths: [100, 176.5, 84, 100, 92, 104, 84, 64] };
     assert.deepEqual(validateWorkspaceConfig(JSON.parse(JSON.stringify(config))).uiLayout, config.uiLayout);
     assert.deepEqual(migrateWorkspaceConfig({}).uiLayout, migrateWorkspaceConfig(null).uiLayout);
     assert.equal(migrateWorkspaceConfig({ serialBaud: '115200' }).uiLayout.helpOpen, false);
     for (const input of [null, [], 'bad', { leftWidth: 239 }, { rightWidth: 701 }, { sendHeight: 159 },
-        { sendHeight: Infinity }, { leftOpen: 'false' }, { rightOpen: 0 }, { searchOpen: 0 }, { sendOpen: null }, { helpOpen: 0 }]) {
+        { sendHeight: Infinity }, { leftOpen: 'false' }, { rightOpen: 0 }, { searchOpen: 0 }, { sendOpen: null }, { helpOpen: 0 },
+        { latencyColumnWidths: [] }, { latencyColumnWidths: [100, 47, 84, 100, 92, 104, 84, 64] }]) {
         assert.throws(() => validateWorkspaceConfig({ ...config, uiLayout: input }), /界面布局/);
     }
 });

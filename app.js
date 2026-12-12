@@ -2965,7 +2965,8 @@ async function startSerialPlotterApplication() {
     function getConfig() {
         saveExportProfile(); saveWidgetExportProfile();
         return { version: 3, global: { ...globals, channelNames: [...globals.channelNames], channelRecords: widgets.getChannelRegistry().toJSON() }, widgets: widgets.serialize(),
-            workspace: workspace.serialize(), nextNumber: widgets.nextNumber, uiLayout: { ...uiLayout },
+            workspace: workspace.serialize(), nextNumber: widgets.nextNumber,
+            uiLayout: { ...uiLayout, latencyColumnWidths: uiLayout.latencyColumnWidths?.slice() ?? null },
             dataEngine: dataEngine.serialize(), workspaceChannels: workspaceChannels.settings, serialSources: { nextNumber: nextConnectionSourceNumber, bindings: portBindings.snapshot(),
                 ...connectionView.navigationSettings(),
                 entries: [...connectionSources.values()].map(({ settings, capture }) => {
@@ -3132,7 +3133,43 @@ async function startSerialPlotterApplication() {
     const help = el('workspace-help'), helpToggle = el('workspace-help-toggle');
     const latencyPanel = el('workspace-latency'), latencyToggle = el('workspace-latency-toggle');
     const latencyResizer = el('workspace-latency-resizer'), workspaceArea = el('monitor-workspace');
-    const latencyHeaders = [...latencyPanel.querySelectorAll('[data-sort-key]')];
+    const latencyTable = latencyPanel.querySelector('table');
+    const latencyColumns = [...latencyTable.querySelectorAll('col')];
+    const latencyHeaders = [...latencyTable.querySelectorAll('[data-sort-key]')];
+    const { min: latencyColumnMin, max: latencyColumnMax } = S.WidgetConfig.LATENCY_COLUMN_WIDTHS;
+    const latencyColumnHandles = latencyHeaders.map(button => {
+        const handle = document.createElement('div');
+        handle.className = 'latency-column-resizer';
+        handle.setAttribute('tabindex', '0');
+        handle.setAttribute('role', 'separator');
+        handle.setAttribute('aria-orientation', 'vertical');
+        handle.setAttribute('aria-label', '调整「' + button.getAttribute('title') + '」列宽');
+        handle.setAttribute('aria-valuemin', String(latencyColumnMin));
+        handle.setAttribute('aria-valuemax', String(latencyColumnMax));
+        button.parentElement.appendChild(handle);
+        return handle;
+    });
+    function getLatencyColumnWidths() {
+        return uiLayout.latencyColumnWidths?.slice() ??
+            latencyHeaders.map(button => button.parentElement.getBoundingClientRect().width);
+    }
+    function syncLatencyColumnValues(widths) {
+        latencyColumnHandles.forEach((handle, index) =>
+            handle.setAttribute('aria-valuenow', String(Math.round(widths[index]))));
+    }
+    function applyLatencyColumnWidths(widths) {
+        latencyColumns.forEach((column, index) => { column.style.width = widths ? widths[index] + 'px' : ''; });
+        latencyTable.style.width = widths ? widths.reduce((total, width) => total + width, 0) + 'px' : '';
+        latencyTable.style.minWidth = widths ? '0' : '';
+        if (widths || !latencyPanel.hidden) syncLatencyColumnValues(widths ?? getLatencyColumnWidths());
+    }
+    function resizeLatencyColumn(widths, index, requested) {
+        const width = Math.max(latencyColumnMin, Math.min(latencyColumnMax, requested));
+        if (width === widths[index]) return false;
+        widths[index] = width;
+        applyLatencyColumnWidths(widths);
+        return true;
+    }
     const latencyCollator = new Intl.Collator('zh-CN', { numeric: true });
     let latencySort = latencyHeaders.find(button => button.dataset.sortKey === 'waitingMs'), latencyDescending = true;
     let latencyHeight = 210;
@@ -3248,6 +3285,7 @@ async function startSerialPlotterApplication() {
             latencyResizer.setAttribute('aria-valuemin', String(minimum));
             latencyResizer.setAttribute('aria-valuemax', String(maximum));
             latencyResizer.setAttribute('aria-valuenow', String(height));
+            if (!uiLayout.latencyColumnWidths && !panelDrag?.widths) syncLatencyColumnValues(getLatencyColumnWidths());
         }
         workspace.refresh();
         for (const id of widgets.widgets.keys()) widgets.resize(id);
@@ -3262,6 +3300,10 @@ async function startSerialPlotterApplication() {
     ];
     const sendMinimum = () => parseFloat(window.getComputedStyle?.(sender)?.minHeight) || 160;
     function setPanelSize(drag, size) {
+        if (drag.widths) {
+            resizeLatencyColumn(drag.widths, drag.columnIndex, size);
+            return;
+        }
         if (drag.panel === latencyPanel) {
             resizeViews(size);
             return;
@@ -3314,6 +3356,7 @@ async function startSerialPlotterApplication() {
     function applyUiLayout(layout) {
         endPanelResize(null, true);
         Object.assign(uiLayout, layout);
+        applyLatencyColumnWidths(uiLayout.latencyColumnWidths);
         preferredSidebarOpen.left = layout.leftOpen; preferredSidebarOpen.right = layout.rightOpen;
         el('sidebar').style.setProperty('--sidebar-w', layout.leftWidth + 'px');
         el('channel-sidebar').style.setProperty('--channel-sidebar-w', layout.rightWidth + 'px');
@@ -3325,9 +3368,17 @@ async function startSerialPlotterApplication() {
         const drag = panelDrag;
         if (!drag || event?.pointerId !== undefined && drag.pointerId !== event.pointerId) return;
         panelDrag = null;
-        if (cancelled) setPanelSize(drag, drag.size);
+        if (cancelled && !drag.widths) setPanelSize(drag, drag.size);
         Object.assign(document.body.style, { cursor: drag.cursor, userSelect: drag.userSelect });
         try { drag.handle.releasePointerCapture?.(drag.pointerId); } catch { /* Capture may already be released. */ }
+        if (drag.widths) {
+            drag.handle.classList.remove('is-resizing');
+            if (!cancelled && drag.widths[drag.columnIndex] !== drag.size) {
+                uiLayout.latencyColumnWidths = drag.widths;
+                saveNow();
+            } else applyLatencyColumnWidths(uiLayout.latencyColumnWidths);
+            return;
+        }
         if (drag.variable) syncSidebarLayout();
         if (!cancelled) {
             if (drag.panel === latencyPanel) {
@@ -3340,28 +3391,42 @@ async function startSerialPlotterApplication() {
             saveSoon();
         }
     }
-    for (const [handle, panel, sign, variable] of [
+    for (const [handle, panel, sign, variable, columnIndex] of [
         [el('h-resizer'), el('sidebar'), 1, '--sidebar-w'],
         [el('right-resizer'), el('channel-sidebar'), -1, '--channel-sidebar-w'],
         [latencyResizer, latencyPanel, 1, null],
-        ...sendResizers.map(handle => [handle, sender, -1, null])
+        ...sendResizers.map(handle => [handle, sender, -1, null]),
+        ...latencyColumnHandles.map((handle, index) => [handle, latencyPanel, 1, null, index])
     ]) {
         listen(handle, 'pointerdown', event => {
-            if (event.button !== 0 || panelDrag || handle.hidden) return;
+            if (event.button !== 0 || panelDrag || handle.hidden || panel.hidden) return;
             event.preventDefault();
-            panelDrag = { handle, panel, sign, variable, pointerId: event.pointerId,
-                start: variable ? event.clientX : event.clientY,
-                size: panel.getBoundingClientRect()[variable ? 'width' : 'height'],
+            const widths = columnIndex === undefined ? null : getLatencyColumnWidths();
+            const horizontal = Boolean(variable || widths);
+            panelDrag = { handle, panel, sign, variable, columnIndex, widths, horizontal, pointerId: event.pointerId,
+                start: horizontal ? event.clientX : event.clientY,
+                size: widths ? widths[columnIndex] : panel.getBoundingClientRect()[horizontal ? 'width' : 'height'],
                 minimum: variable ? 240 : panel === latencyPanel ? latencyMinimum() : sendMinimum(),
                 cursor: document.body.style.cursor, userSelect: document.body.style.userSelect };
-            Object.assign(document.body.style, { cursor: variable ? 'ew-resize' : 'ns-resize', userSelect: 'none' });
+            if (widths) handle.classList.add('is-resizing');
+            Object.assign(document.body.style, { cursor: horizontal ? 'ew-resize' : 'ns-resize', userSelect: 'none' });
             try { handle.setPointerCapture?.(event.pointerId); } catch { /* Document listeners still finish the drag. */ }
         });
         listen(handle, 'lostpointercapture', event => endPanelResize(event, true));
     }
+    latencyColumnHandles.forEach((handle, index) => listen(handle, 'keydown', event => {
+        if (panelDrag || latencyPanel.hidden || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+        event.preventDefault();
+        const widths = getLatencyColumnWidths();
+        const delta = event.key === 'ArrowLeft' ? -12 : 12;
+        if (resizeLatencyColumn(widths, index, widths[index] + delta)) {
+            uiLayout.latencyColumnWidths = widths;
+            saveSoon();
+        }
+    }));
     listen(document, 'pointermove', event => {
         if (!panelDrag || panelDrag.pointerId !== event.pointerId) return;
-        const position = panelDrag.variable ? event.clientX : event.clientY;
+        const position = panelDrag.horizontal ? event.clientX : event.clientY;
         setPanelSize(panelDrag, panelDrag.size + panelDrag.sign * (position - panelDrag.start));
     });
     listen(document, 'pointerup', event => endPanelResize(event));
@@ -3427,7 +3492,7 @@ async function startSerialPlotterApplication() {
     listen(document, 'wheel', scrollPastSelect, { capture: true, passive: true });
     function dispose() {
         if (disposed) return;
-        endPanelResize(null);
+        endPanelResize(null, Boolean(panelDrag?.widths));
         if (saveTimer !== null) saveNow();
         disposed = true; if (saveTimer !== null) clearTimeout(saveTimer);
         actionConfirmation.cancel();

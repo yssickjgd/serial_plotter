@@ -278,20 +278,21 @@
                                 <col />
                                 <col class="latency-status-column" />
                                 <col class="latency-wait-column" />
-                                <col class="latency-duration-column" span="2" />
+                                <col class="latency-duration-column" />
+                                <col class="latency-duration-column" />
                                 <col class="latency-rate-column" />
                                 <col class="latency-wait-column" />
                                 <col class="latency-priority-column" />
                             </colgroup>
                             <thead><tr>
-                                <th scope="col"><button type="button" data-sort-key="title">控件</button></th>
-                                <th scope="col"><button type="button" data-sort-key="status">当前状态</button></th>
-                                <th scope="col" aria-sort="descending"><button type="button" data-sort-key="waitingMs">就绪未绘</button></th>
-                                <th scope="col"><button type="button" data-sort-key="drawDelayMs">就绪至绘制</button></th>
-                                <th scope="col"><button type="button" data-sort-key="endToEndMs">采集至绘制</button></th>
-                                <th scope="col"><button type="button" data-sort-key="effectiveRate">有效更新／秒</button></th>
-                                <th scope="col"><button type="button" data-sort-key="maxWaitMs">最长等待</button></th>
-                                <th scope="col"><button type="button" data-sort-key="promoted">优先级</button></th>
+                                <th scope="col"><button type="button" data-sort-key="title" title="控件"><span>控件</span></button></th>
+                                <th scope="col"><button type="button" data-sort-key="status" title="当前状态"><span>当前状态</span></button></th>
+                                <th scope="col" aria-sort="descending"><button type="button" data-sort-key="waitingMs" title="就绪未绘"><span>就绪未绘</span></button></th>
+                                <th scope="col"><button type="button" data-sort-key="drawDelayMs" title="就绪至绘制"><span>就绪至绘制</span></button></th>
+                                <th scope="col"><button type="button" data-sort-key="endToEndMs" title="采集至绘制"><span>采集至绘制</span></button></th>
+                                <th scope="col"><button type="button" data-sort-key="effectiveRate" title="有效更新／秒"><span>有效更新／秒</span></button></th>
+                                <th scope="col"><button type="button" data-sort-key="maxWaitMs" title="最长等待"><span>最长等待</span></button></th>
+                                <th scope="col"><button type="button" data-sort-key="promoted" title="优先级"><span>优先级</span></button></th>
                             </tr></thead>
                             <tbody id="workspace-latency-rows"></tbody>
                         </table>

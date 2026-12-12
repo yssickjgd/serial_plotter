@@ -937,18 +937,28 @@ input.channel-name-input {
 .workspace-latency th, .workspace-latency td { text-align: left; padding: 4px 6px; white-space: nowrap; }
 .workspace-latency th { position: sticky; top: 0; background: #18212b; }
 .workspace-latency th button {
-    display: inline-flex; align-items: baseline; gap: 4px; padding: 0;
+    display: inline-flex; align-items: baseline; gap: 4px; padding: 0; max-width: 100%;
     border: 0; background: transparent; font: inherit; color: inherit; cursor: pointer;
 }
+.workspace-latency th button span { overflow: hidden; text-overflow: ellipsis; }
 .workspace-latency th button:hover { color: #9cd1ff; }
 .workspace-latency th button:focus-visible { outline: 2px solid #79b5e6; outline-offset: 1px; }
-.workspace-latency th button::after { content: '↕'; opacity: .65; }
+.workspace-latency th button::after { content: '↕'; flex: none; opacity: .65; }
 .workspace-latency th[aria-sort="ascending"] button::after { content: '↑'; opacity: 1; }
 .workspace-latency th[aria-sort="descending"] button::after { content: '↓'; opacity: 1; }
 .workspace-latency td {
     border-top: 1px solid #384957; font-variant-numeric: tabular-nums;
     overflow: hidden; text-overflow: ellipsis;
 }
+.latency-column-resizer {
+    position: absolute; inset: 0 0 0 auto; width: 7px;
+    cursor: col-resize; touch-action: none;
+}
+.latency-column-resizer::after {
+    content: ''; position: absolute; inset: 4px 2px; border-right: 1px solid #607688;
+}
+.latency-column-resizer:is(:hover, :focus-visible, .is-resizing) { background: #36516a; outline: none; }
+.latency-column-resizer:is(:hover, :focus-visible, .is-resizing)::after { border-color: #9cd1ff; }
 .workspace-panel-controls :is([aria-expanded="false"], [aria-pressed="false"]) { color: #8fbfe8; border-color: #6aa3d3; }
 .app-container.left-collapsed > .sidebar, .app-container.right-collapsed > .channel-sidebar {
     width: 0; min-width: 0; max-width: 0; border-width: 0; visibility: hidden; pointer-events: none;

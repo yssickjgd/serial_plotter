@@ -19,7 +19,7 @@ test('panel dimensions and explicit collapse preferences survive save reload and
     f.get('global-send').clientHeight = 200;
     f.get('send-resizer').dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
     const expected = { leftWidth: 355, rightWidth: 410, leftOpen: false, rightOpen: true, searchOpen: true, sendOpen: true,
-        helpOpen: true, sendHeight: 220, leftSplitRatio: .5 };
+        helpOpen: true, sendHeight: 220, leftSplitRatio: .5, latencyColumnWidths: null };
     assert.deepEqual(JSON.parse(JSON.stringify(f.app.getConfig().uiLayout)), expected);
     await f.tick(200);
     assert.deepEqual(JSON.parse(f.storage.get('serialplot_v3_config')).uiLayout, expected);
@@ -184,6 +184,54 @@ test('the diagnostic separator keeps room for the mode controls and the plot', t
     assert.equal(panel.style.height, '116px');
 });
 
+test('diagnostic column drags preserve neighboring widths and save only on release', async t => {
+    const f = boot(t), panel = f.get('workspace-latency');
+    const widths = [104, 176, 84, 92, 92, 104, 84, 64];
+    const cols = panel.querySelectorAll('col');
+    const headers = panel.querySelectorAll('th');
+    const handles = panel.querySelectorAll('.latency-column-resizer');
+    assert.equal(headers.length, widths.length);
+    assert.equal(handles.length, widths.length);
+    headers.forEach((header, index) => { header.clientWidth = widths[index]; });
+    f.click('workspace-latency-toggle');
+
+    const start = handle => handle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 7, clientX: 500 });
+    const move = x => f.document.dispatchEvent({ type: 'pointermove', pointerId: 7, clientX: x });
+    const end = () => f.document.dispatchEvent({ type: 'pointerup', pointerId: 7 });
+    const stored = () => JSON.parse(JSON.stringify(f.app.getConfig().uiLayout.latencyColumnWidths));
+    const colStyles = () => cols.map(col => col.style.width);
+    start(handles[1]);
+    move(560);
+    const adjusted = [104, 236, 84, 92, 92, 104, 84, 64];
+    assert.deepEqual(colStyles(), adjusted.map(width => width + 'px'));
+    assert.equal(stored(), null);
+    f.document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.deepEqual(colStyles(), widths.map(() => ''));
+    assert.equal(stored(), null);
+
+    start(handles[1]);
+    move(560);
+    end();
+    assert.deepEqual(stored(), adjusted);
+    assert.equal(panel.querySelector('[aria-sort]').querySelector('button').dataset.sortKey, 'waitingMs');
+    start(handles[3]);
+    move(0);
+    assert.equal(cols[3].style.width, '48px');
+    f.document.dispatchEvent({ type: 'pointercancel', pointerId: 7 });
+    assert.deepEqual(colStyles(), adjusted.map(width => width + 'px'));
+    handles[7].dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    adjusted[7] += 12;
+
+    await f.tick(200);
+    const saved = JSON.parse(f.storage.get('serialplot_v3_config'));
+    assert.deepEqual(saved.uiLayout.latencyColumnWidths, adjusted);
+    const restored = boot(t, saved);
+    assert.deepEqual(restored.get('workspace-latency').querySelectorAll('col').map(col => col.style.width),
+        adjusted.map(width => width + 'px'));
+    f.app.applyConfig({ ...saved, uiLayout: { ...saved.uiLayout, latencyColumnWidths: widths } });
+    assert.deepEqual(colStyles(), widths.map(width => width + 'px'));
+});
+
 test('all latency columns sort in both directions and put missing measurements last', t => {
     const f = boot(t), panel = f.get('workspace-latency');
     const data = [
@@ -220,7 +268,7 @@ test('all latency columns sort in both directions and put missing measurements l
 test('temporary compact layout and sender clamping preserve imported layout preferences', t => {
     const f = boot(t);
     const preferred = { leftWidth: 350, rightWidth: 400, leftOpen: true, rightOpen: false, searchOpen: true, sendOpen: true,
-        helpOpen: true, sendHeight: 350, leftSplitRatio: .5 };
+        helpOpen: true, sendHeight: 350, leftSplitRatio: .5, latencyColumnWidths: null };
     f.window.innerWidth = 900;
     f.get('main-display').clientHeight = 380;
     f.get('navigation-panel').clientHeight = 70;

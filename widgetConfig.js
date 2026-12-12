@@ -37,8 +37,9 @@ const WAVE_DEFAULTS = {
 const BYTE_DEFAULTS = {
     connectionSource: 'primary', engineSource: null, protocolFieldPaths: null, captureMode: 'hex', hexBoundary: 'idle', textEncoding: 'utf-8', textBoundary: 'idle', idleGapSeconds: '0.001', exportSettings: null
 };
+const LATENCY_COLUMN_WIDTHS = Object.freeze({ count: 8, min: 48, max: 65536 });
 const UI_LAYOUT_DEFAULTS = { leftWidth: 268, rightWidth: 320, leftOpen: true, rightOpen: true,
-    searchOpen: true, sendOpen: true, helpOpen: false, sendHeight: 200, leftSplitRatio: .5 };
+    searchOpen: true, sendOpen: true, helpOpen: false, sendHeight: 200, leftSplitRatio: .5, latencyColumnWidths: null };
 const copy = value => JSON.parse(JSON.stringify(value));
 const isValidWidgetId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]+$/.test(id) && !['numeric', 'base'].includes(id);
 const pick = (object, defaults) => Object.fromEntries(Object.keys(defaults)
@@ -558,6 +559,10 @@ function validateWorkspaceConfig(config) {
         !Number.isFinite(uiLayout.leftSplitRatio) || uiLayout.leftSplitRatio <= 0 || uiLayout.leftSplitRatio >= 1 ||
         !Number.isFinite(uiLayout.sendHeight) || uiLayout.sendHeight < 160 || uiLayout.sendHeight > 1e7)
         throw new Error('界面布局尺寸或收起状态无效');
+    const widths = uiLayout.latencyColumnWidths;
+    if (widths !== null && (!Array.isArray(widths) || widths.length !== LATENCY_COLUMN_WIDTHS.count ||
+        widths.some(width => !Number.isFinite(width) || width < LATENCY_COLUMN_WIDTHS.min || width > LATENCY_COLUMN_WIDTHS.max)))
+        throw new Error('界面布局的延迟诊断列宽无效');
     const migration = widgetSymbolUtils().migrateEngineSymbols(config.dataEngine);
     const dataEngine = engineApi.normalizeDataEngine(migration.settings, globals);
     if (windowPoints !== undefined) {
@@ -616,7 +621,7 @@ function probeChannelCount(settings) {
     return settings.mode === 'probe' ? settings.probeVariables?.length || 1 : null;
 }
 
-const WidgetConfig = { GLOBAL_DEFAULTS, WAVE_DEFAULTS, BYTE_DEFAULTS, normalizeProbeSettings, probeChannelCount, probeScalarSizes, probeVariableLimit,
+const WidgetConfig = { GLOBAL_DEFAULTS, WAVE_DEFAULTS, BYTE_DEFAULTS, LATENCY_COLUMN_WIDTHS, normalizeProbeSettings, probeChannelCount, probeScalarSizes, probeVariableLimit,
     isValidWidgetId, isSerialConnectionMode, normalizeConnectionSettings, normalizeConnectionSource, serialSourceGlobals, normalizeWidgetExportSettings, normalizeBufferExportSettings, normalizeWidgetSettings, validateWorkspaceConfig, migrateWorkspaceConfig };
 globalThis.SerialPlotter ??= {};
 globalThis.SerialPlotter.WidgetConfig = WidgetConfig;
