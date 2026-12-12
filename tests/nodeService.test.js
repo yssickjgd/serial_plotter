@@ -491,6 +491,39 @@ test('V3 protects active sessions, resumes disconnected owners and releases over
     assert.notEqual(fresh.session, paired.session);
 });
 
+test('connection diagnostics survive a page reconnect and distinguish driver faults from requested closes', async t => {
+    const drivers = new Map();
+    const { origin } = await fixture(t, { captureFactory: undefined,
+        openTransport: async (settings, callbacks) => {
+            drivers.set(settings.name, callbacks);
+            return { close: async () => {} };
+        } });
+    const owner = await connection(t, origin);
+    const { session } = await owner.request({ cmd: 'pair', code: 'test-owner-code' });
+    for (const [source, name] of [['input', '麦克风'], ['output', '扬声器']]) {
+        const opened = await owner.request({ cmd: 'open', source, settings: { mode: 'microphone', name } });
+        assert.equal(opened.ok, true, opened.error);
+    }
+    drivers.get('麦克风').onStatus('error', 'WASAPI read error');
+    drivers.get('麦克风').onStatus('disconnected');
+    await owner.request({ cmd: 'close', source: 'output', reason: 'settings-change' });
+    const closed = once(owner.ws, 'close');
+    owner.ws.close(1001);
+    await closed;
+    const next = await connection(t, origin);
+    assert.equal((await next.request({ cmd: 'pair', resume: session })).ok, true);
+    const { connectionEvents: events, processMemory } = await next.request({ cmd: 'capture-diagnostics' });
+    assert.equal(processMemory, undefined);
+    const profiled = await next.request({ cmd: 'capture-diagnostics', memory: true });
+    for (const key of ['rss', 'heapUsed', 'external', 'arrayBuffers']) assert.ok(profiled.processMemory?.[key] > 0);
+    assert.ok(events.some(e => e.type === 'source-error' && e.source === 'input' && e.detail === 'WASAPI read error'));
+    assert.ok(events.some(e => e.type === 'source-close-request' && e.source === 'output' && e.detail === 'settings-change'));
+    assert.ok(events.some(e => e.type === 'session-detached' && e.closeCode === 1001));
+    assert.equal(events.at(-1).type, 'session-resumed');
+    assert.ok(events.every(e => Number.isSafeInteger(e.timestamp)));
+    assert.ok(!JSON.stringify(events).includes(session));
+});
+
 test('V3 captures aligned array values and replays retained data before live events', async t => {
     const drivers = [];
     const { origin } = await fixture(t, { captureFactory: undefined,

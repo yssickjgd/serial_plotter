@@ -899,7 +899,7 @@ async function startSerialPlotterApplication() {
             onConfirm?.();
         });
         return {
-            request(target, title, text, onConfirm) {
+            request(target, title, text, onConfirm, confirmLabel = '确认删除') {
                 if (disposed || dialog.open) return false;
                 pending = { target, onConfirm };
                 heading.textContent = title; message.textContent = text;
@@ -1488,7 +1488,7 @@ async function startSerialPlotterApplication() {
         } else {
             const keys = settings.mode === 'microphone' ? ['microphoneDeviceId', 'audioKind', 'audioDeviceId'] : serial ? ['baudRate', 'dataBits', 'stopBits', 'parity']
                 : ['mode', 'host', 'port', 'localPort'];
-            if (source.connected && keys.some(key => previous[key] !== settings[key])) void adapter.disconnect();
+            if (source.connected && keys.some(key => previous[key] !== settings[key])) void adapter.disconnect('settings-change');
         }
         if (variablesChanged) {
             source.capture.clear();
@@ -1727,7 +1727,11 @@ async function startSerialPlotterApplication() {
         getWorkspaceCapture: () => workspaceChannels, projectReceiveTime: projectVisibleReceiveTime, getSourcePlotTimeline: source => sourcePlotTimelines.get(source),
         latencySource(widget) {
             const id = widget.settings.connectionSource;
-            if (id === 'workspace') return { clockAligned: !workspaceChannels.pauses.length && !visibilityPauses.length };
+            if (id === 'workspace') return { clockAligned: !workspaceChannels.pauses.length && !visibilityPauses.length,
+                workspaceInput(sourceId) {
+                    const slot = sourceId === 'primary' ? primarySource : connectionSources.get(sourceId);
+                    return { name: slot?.settings.name, connected: Boolean(slot?.connected) };
+                } };
             const slot = !id || id === 'primary' ? primarySource : connectionSources.get(id);
             const frames = widget.source?.frames;
             return slot && { connected: slot.connected, clockAligned: !visibilityPauses.length,
@@ -3129,6 +3133,7 @@ async function startSerialPlotterApplication() {
     const latencyPanel = el('workspace-latency'), latencyToggle = el('workspace-latency-toggle');
     const latencyStatuses = { 'paint-queued': '等待绘制', current: '实时', analysis: '等待计算', window: '等待完整窗口',
         'no-input': '等待输入', 'no-result': '暂无有效结果', 'log-prep': '等待字节流整理', 'source-idle': '来源未连接',
+        'source-wait': '等待来源', 'sync-wait': '等待同步或公式',
         paused: '暂停捕获', hidden: '不可见', history: '回看或交互中' };
     function renderLatencyPanel() {
         if (!widgets || el('workspace-latency')?.hidden !== false) return;
@@ -3136,7 +3141,9 @@ async function startSerialPlotterApplication() {
         const rows = diagnostic.summary(performance.now()).map(row => {
             const tr = document.createElement('tr');
             const ms = value => Number.isFinite(value) ? Math.round(value) + ' ms' : '—';
-            for (const value of [row.title, latencyStatuses[row.status] ?? '暂无计量', ms(row.waitingMs),
+            const state = latencyStatuses[row.status] ?? '暂无计量';
+            const detail = row.status === 'source-wait' && row.waitingSources.length ? ' · ' + row.waitingSources.join('、') : '';
+            for (const value of [row.title, state + detail, ms(row.waitingMs),
                 ms(row.drawDelayMs), ms(row.endToEndMs), row.effectiveRate.toFixed(1), ms(row.maxWaitMs),
                 row.promoted ? '已提权' : '常规']) {
                 const td = document.createElement('td');
@@ -3157,10 +3164,25 @@ async function startSerialPlotterApplication() {
         widgets.setLatencyMode(event.target.value);
         renderLatencyPanel();
     });
-    listen(el('workspace-latency-export'), 'click', () => {
+    listen(el('workspace-latency-export'), 'click', async () => {
         const { presentationLatency: diagnostic, latencySampleMs } = widgets;
         const now = performance.now();
-        const report = { mode: diagnostic.mode, latencySampleMs, widgets: diagnostic.summary(now), events: diagnostic.events() };
+        const exportedAt = Date.now();
+        const connections = { state: python.state, captureVisibleOnly: globals.captureVisibleOnly,
+            manualPause: manuallyPaused, visibilityPause: Boolean(visibilityCutoff),
+            configured: allConnections().map(({ settings, connected, error }) => ({
+                id: settings.id, name: settings.name, mode: settings.mode, connected, error
+            })), backend: null };
+        const report = { exportedAt, timeOrigin: performance.timeOrigin ?? exportedAt - now, connections,
+            mode: diagnostic.mode, latencySampleMs, widgets: diagnostic.summary(now), events: diagnostic.events() };
+        if (connections.state === 'bound') {
+            try {
+                const { header } = await python.request({ cmd: 'capture-diagnostics' }, undefined, { timeout: 1500 });
+                connections.backend = { events: header.connectionEvents ?? null, queue: header.queue,
+                    sources: Object.fromEntries(Object.entries(header.sources ?? {}).map(([id, { state, visible, driver, capture }]) =>
+                        [id, { state, visible, driver, capture }])) };
+            } catch (error) { connections.backendError = error.message; }
+        }
         download([JSON.stringify(report, null, 2)], 'serialplot-latency.json', 'application/json');
     });
     function setWorkspaceHelp(open) { help.hidden = !open; helpToggle.setAttribute('aria-expanded', String(open)); resizeViews(); }

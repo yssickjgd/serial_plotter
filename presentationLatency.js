@@ -68,7 +68,7 @@
                 }
                 const earliest = Math.min(now, Math.max(sample.queuedAt ?? now, track.readyAt ?? -Infinity));
                 const waitingSince = queued ? advanced ? earliest : started ?? earliest : null;
-                row.tracks.set(track.id, { ...track, waitingSince,
+                row.tracks.set(track.id, { ...track, waitingSince, status: queued ? 'paint-queued' : track.status,
                     endToEndMs: track.paintedAt >= 1e12 && sample.wallNow >= track.paintedAt ? sample.wallNow - track.paintedAt : null });
             }
             if (effective) {
@@ -86,6 +86,7 @@
             row.active = sample.active;
             row.sourceReadyAt = sample.sourceReadyAt;
             row.deliveredThrough = sample.deliveredThrough;
+            row.waitingSources = sample.waitingSources ?? [];
             const state = row.waitingSince < Infinity ? 'paint-queued' : sample.status ?? 'current';
             if (state !== row.status) this.event(row, 'stage', now, state);
             row.status = state;
@@ -138,9 +139,9 @@
                     endToEndMs: row.endToEndMs ?? null, lastDrawMs: row.lastDrawMs ?? null, updates: row.updates,
                     effectiveRate: elapsed > 0 ? (row.updates - first.updates) / elapsed : 0,
                     promoted: this.isPromoted(row.widget), sourceReadyAt: row.sourceReadyAt ?? null,
-                    deliveredThrough: row.deliveredThrough ?? null,
-                    tracks: Array.from(row.tracks.values(), ({ id, ready, eligible, painted, endToEndMs }) =>
-                        ({ id, ready, eligible, painted, endToEndMs })) };
+                    deliveredThrough: row.deliveredThrough ?? null, waitingSources: row.waitingSources,
+                    tracks: Array.from(row.tracks.values(), ({ id, ready, eligible, painted, endToEndMs, status, sources, synchronizedThrough }) =>
+                        ({ id, ready, eligible, painted, endToEndMs, status, sources, synchronizedThrough })) };
             }).sort((a, b) => b.waitingMs - a.waitingMs || b.maxWaitMs - a.maxWaitMs);
         }
     }

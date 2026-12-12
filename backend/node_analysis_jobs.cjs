@@ -68,7 +68,12 @@ function spectrumJob(task) {
     const size = task.options?.fftSize;
     if (!Number.isInteger(size) || size < 2 || size >= 2 ** 30 || (size & (size - 1)) !== 0)
         throw new RangeError('FFT 长度必须是 2 的幂');
+    const fftStarted = !task.workspacePair && task.profileSpectrum === true ? performance.now() : null;
     const result = task.workspacePair ? runWorkspacePairSpectrum(task, workspaceFftFrames) : pairSpectrum(task.segments, task.options);
+    if (fftStarted !== null) {
+        const finished = performance.now();
+        result.spectrumTiming = { fftMs: finished - fftStarted, fftFinishedAtMs: performance.timeOrigin + finished };
+    }
     if (task.view != null) {
         if (task.view !== 'phase') delete result.phase;
         if (task.view !== 'coherence') delete result.coherence;

@@ -274,13 +274,21 @@
         return boundary(end, i => frames.timestampAt(i) <= last + 1e-8);
     }
 
-    function runWorkspacePairSpectrum({ workspacePair, rate, options }, workspaceFftFrames) {
+    function runWorkspacePairSpectrum({ workspacePair, rate, options, profileSpectrum }, workspaceFftFrames) {
+        const started = profileSpectrum === true ? performance.now() : null;
         const frames = workspaceFftFrames(workspacePair);
         // This path is reserved for pairs that do not come from the same packet.
         frames.channelSourceIds = [0, 1];
         const { segments, pair, ...info } = readSpectrumInput(frames, { x: 0, y: 1 }, 0, frames.length,
             {}, options.fftSize, options.fftOverlap, frames.length, rate);
-        return { ...info, ...pairSpectrum(segments, { ...options, fftSize: info.fftSize }) };
+        const fftStarted = started === null ? null : performance.now();
+        const result = { ...info, ...pairSpectrum(segments, { ...options, fftSize: info.fftSize }) };
+        if (fftStarted !== null) {
+            const finished = performance.now();
+            result.spectrumTiming = { pairingMs: fftStarted - started, fftMs: finished - fftStarted,
+                fftFinishedAtMs: performance.timeOrigin + finished };
+        }
+        return result;
     }
 
     function histogramDigits(length, valueAt) {
@@ -1564,7 +1572,7 @@
                 this.spectrogram?.request || this.wavelet && Number.isFinite(eligible) && !(tracks[0].ready >= eligible);
             const status = !this.frames.length ? 'no-input' : this.wavelet && !Number.isFinite(eligible) ? 'window'
                 : pending ? 'analysis' : tracks.some(track => Number.isFinite(track.ready)) ? 'current' : 'no-result';
-            return { mode: this.wavelet ? `${mode}:${this.spectrogram.resolutionKey ?? ''}` : mode, live, status, tracks };
+            return { mode, revision: this.spectrogram?.resolutionKey, live, status, tracks };
         }
         px(x) {
             if (this.range[0] === this.range[1]) return this.area.left;

@@ -303,4 +303,13 @@ test('Node Welch anchors direct and workspace spectra at the newest sample of ea
     const result = await run({ kind: 'pairSpectrum', workspacePair: [snapshot(x), snapshot(y)], options, rate: 1000 });
     assert.deepEqual([result.recovered, result.samples, result.fftSize, result.rate, result.blocks], [0, 5000, 2048, 1000, 2]);
     assert.deepEqual(result, { recovered: 0, samples: 5000, fftSize: 2048, rate: 1000, ...anchored([2, 2952]) });
+
+    for (const input of [{ segments: [{ x, y }] }, { workspacePair: [snapshot(x), snapshot(y)] }]) {
+        const { spectrumTiming, ...profiled } = await run({ kind: 'pairSpectrum', ...input, options, rate: 1000,
+            profileSpectrum: true });
+        assert.deepEqual(profiled, input.workspacePair ? result : direct);
+        assert.ok(spectrumTiming?.fftMs >= 0);
+        assert.ok(spectrumTiming?.fftFinishedAtMs > 0);
+        if (input.workspacePair) assert.ok(spectrumTiming?.pairingMs >= 0);
+    }
 });

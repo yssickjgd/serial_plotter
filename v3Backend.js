@@ -970,8 +970,9 @@
             this.statusCallback?.(false, undefined, { detached: true });
         }
 
-        async disconnect() {
-            if (this.client.state === 'bound') await this.client.request({ cmd: 'close', source: this.id });
+        async disconnect(reason) {
+            if (this.client.state === 'bound') await this.client.request({ cmd: 'close', source: this.id,
+                ...(reason === 'settings-change' && { reason }) });
             this.connected = false;
             this.statusCallback?.(false);
         }

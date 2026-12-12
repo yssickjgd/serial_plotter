@@ -897,6 +897,62 @@
             return new Set(this.requiredColumns(widgets, requestedSources).keys());
         }
 
+        presentationInputs(widget, progress, readInput) {
+            const { frames } = this.numericSource, { type, settings } = widget;
+            let groups;
+            if (type === 'xy') groups = settings.pairs.filter(pair => pair.visible)
+                .map(pair => [pair.id ?? `${pair.x}/${pair.y}`, [pair.x, pair.y]]);
+            else if (type === 'wave' && settings.plotContent !== 'response') {
+                const visible = settings.channels.flatMap((channel, index) => channel?.visible ? [index] : []);
+                groups = progress.mode === 'time' ? visible.map(index => [index, [index]]) : [['fft', visible]];
+            } else if (type === 'wavelet' || type === 'histogram')
+                groups = [[type === 'wavelet' ? 'stft' : 'histogram', [settings.channel]]];
+            else return progress;
+
+            const inputByChannel = new Map(), byId = new Map(progress.tracks.map(track => [track.id, track]));
+            const waitingSources = new Map();
+            const tracks = groups.map(([id, channels]) => {
+                const remaining = [...channels], seen = new Set(), inputs = new Map();
+                let formula = false;
+                while (remaining.length) {
+                    const channel = remaining.pop();
+                    if (!Number.isInteger(channel) || channel < 0 || seen.has(channel)) continue;
+                    seen.add(channel);
+                    const mapping = this.mappings[channel];
+                    if (!mapping) {
+                        const entry = frames.engine.entries.get(channel + 1);
+                        if (entry?.definition.type !== 'formula') continue;
+                        formula = true;
+                        for (const number of entry.dependencies) remaining.push(number - 1);
+                        continue;
+                    }
+                    if (!inputByChannel.has(channel)) {
+                        const source = readInput(mapping.sourceId);
+                        const latest = frames.latestRawTraceTime(channel);
+                        inputByChannel.set(channel, { id: mapping.sourceId, name: source?.name ?? mapping.sourceId,
+                            connected: source?.connected ?? null, latest: latest ?? null,
+                            waiting: source?.connected === false || !Number.isFinite(latest) });
+                    }
+                    const input = inputByChannel.get(channel), previous = inputs.get(input.id);
+                    if (!previous || input.waiting && !previous.waiting || input.latest < previous.latest) inputs.set(input.id, input);
+                    if (input.waiting) waitingSources.set(input.id, input.name);
+                }
+                const sources = [...inputs.values()], through = frames.timestampAt(frames.length - 1);
+                const aligned = formula || type === 'xy' && new Set(channels.map(index => this.mappings[index]?.sourceId)).size > 1 &&
+                    progress.mode === 'trajectory';
+                const synchronizationPending = aligned && sources.length > 0 &&
+                    Math.min(...sources.map(input => input.latest ?? -Infinity)) > (Number.isFinite(through) ? through : -Infinity);
+                const track = byId.get(id) ?? { id };
+                const status = sources.some(input => input.waiting) ? 'source-wait' :
+                    synchronizationPending ? 'sync-wait' : progress.status === 'no-input' && Number.isFinite(track.ready)
+                        ? 'current' : progress.status;
+                return { ...track, status, sources, ...(aligned && { synchronizedThrough: Number.isFinite(through) ? through : null }) };
+            });
+            const status = waitingSources.size ? 'source-wait' : tracks.some(track => track.status === 'sync-wait') ? 'sync-wait' :
+                tracks.some(track => track.status === 'current') ? 'current' : progress.status;
+            return { ...progress, status, tracks, waitingSources: [...waitingSources.values()] };
+        }
+
         requiredColumns(widgets, requestedSources = [], requestedChannels = []) {
             const { frames } = this.numericSource;
             const required = new Map(Array.from(requestedSources, id => [id, new Set()]));

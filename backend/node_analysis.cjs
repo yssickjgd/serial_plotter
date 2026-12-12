@@ -214,9 +214,13 @@ function createAnalysis({ readCapture = () => null, engine = 'cpu', workers, onW
         if (stftJobs.has(task.kind)) return runStft(task, current);
         if ((task.kind === 'fft' || task.kind === 'pairSpectrum') && task.workspaceRead !== undefined) {
             const { workspaceRead, ...input } = task;
+            const started = task.kind === 'pairSpectrum' && task.profileSpectrum === true ? performance.now() : null;
             const snapshot = await send({ kind: 'spectrum-input', workspaceRead, pair: task.kind === 'pairSpectrum' },
                 current, { index: workspaceSlot });
-            return send({ ...input, ...snapshot }, current, { transfer: transferableBuffers(snapshot) });
+            const snapshotMs = started === null ? null : performance.now() - started;
+            const result = await send({ ...input, ...snapshot }, current, { transfer: transferableBuffers(snapshot) });
+            if (snapshotMs !== null) result.spectrumTiming.workspaceSnapshotMs = snapshotMs;
+            return result;
         }
         if (task.kind === 'wavelet') {
             if (task.workspaceRead != null) {

@@ -19,6 +19,7 @@ const queuePacketLimit = 256;
 const queueByteLimit = 2 * 1048576;
 const captureBatchDelayMs = 8;
 const captureIdleWaitMs = 200;
+const connectionEventLimit = 256;
 const mimeTypes = new Map([
     ['.html', 'text/html; charset=utf-8'], ['.js', 'text/javascript; charset=utf-8'],
     ['.mjs', 'text/javascript; charset=utf-8'], ['.css', 'text/css; charset=utf-8'],
@@ -187,6 +188,7 @@ class NodeBackend {
         this.captureLive = true;
         this.highWater = this.overflows = 0;
         this.feed = { batches: 0, events: 0, pendingPeak: 0 };
+        this.connectionEvents = [];
         this.capture = captureFactory({ publish: (header, payload, packet) => this.publish(header, payload, packet),
             onFault: (source, cause) => this.sourceState(source, 'error', cause) });
     }
@@ -219,6 +221,7 @@ class NodeBackend {
             if (!this.session) {
                 this.highWater = this.overflows = 0;
                 this.feed = { batches: 0, events: 0, pendingPeak: 0 };
+                this.connectionEvents.length = 0;
                 this.capture.resetReplayDiagnostics?.();
                 const analysis = await this.analysisFactory({ engine: this.engine,
                     readCapture: (reference, options) => this.capture.read(reference, options) });
@@ -236,6 +239,7 @@ class NodeBackend {
             peer.captureFeed = this.captureClient && captureFeed === true;
             this.capture.lineProjection = rawLineProjection === true;
             this.captureLive = !(resumes && this.captureClient && retained.length);
+            this.recordConnection(resumes ? 'session-resumed' : 'session-bound');
             this.log?.(resumes ? '浏览器已重连，会话已恢复' : '浏览器已登录，后端会话已绑定');
             return { instance: this.instance, session: this.session, engine: this.engine,
                 analysisKinds: this.analysis.analysisKinds, protocolKernel: true, rawFollowKernel: true,
@@ -250,12 +254,21 @@ class NodeBackend {
                     gap: Boolean(source.traceGap && !this.captureClient) })) };
         } finally { this.pairing = false; }
     }
-    detach(peer) {
+    detach(peer, closeCode) {
         if (peer !== this.owner) return;
         this.owner = null;
         for (const source of this.sources.values()) source.traceGap = true;
-        if (this.session && !this.releasing && !this.stopping)
+        if (this.session && !this.releasing && !this.stopping) {
+            this.recordConnection('session-detached', { closeCode, detail: peer.disconnectReason });
             this.log?.('浏览器连接已断开，保留会话和现有设备连接，等待重连');
+        }
+    }
+    recordConnection(type, { source, detail, closeCode } = {}) {
+        this.connectionEvents.push({ type, timestamp: Date.now(),
+            ...(source && { source: source.key, name: source.settings.name, mode: source.settings.mode }),
+            ...(detail && { detail: String(detail.message ?? detail).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 1200) }),
+            ...(Number.isInteger(closeCode) && { closeCode }) });
+        if (this.connectionEvents.length > connectionEventLimit) this.connectionEvents.shift();
     }
     logSource(source, status, cause) {
         if (!this.log) return;
@@ -280,6 +293,7 @@ class NodeBackend {
         const previous = source.state;
         if (event !== 'peer-disconnected') source.state = event;
         this.capture.record(source, { event: 'source', state: event, error: cause ? String(cause.message || cause) : null });
+        this.recordConnection('source-' + event, { source, detail: cause });
         if (event === 'error') this.logSource(source, source.handle ? '连接错误' : '连接失败', cause);
         else if (event === 'disconnected' && previous !== event) this.logSource(source, '已断开');
         else if (event === 'peer-connected') this.logSource(source, '对端已连接');
@@ -315,7 +329,11 @@ class NodeBackend {
         }
         this.logSource(source, '正在连接');
         try { await this.capture.open(source); }
-        catch (cause) { this.logSource(source, '连接失败', cause); throw cause; }
+        catch (cause) {
+            this.recordConnection('source-error', { source, detail: cause });
+            this.logSource(source, '连接失败', cause);
+            throw cause;
+        }
         if (this.releasing || session !== this.session) {
             await this.capture.close(source);
             throw error('会话正在退出', 'workspace-releasing');
@@ -351,7 +369,10 @@ class NodeBackend {
             return { info: source.detail, state: source.state, stream: source.stream };
         } catch (cause) {
             if (this.sources.get(key) === source) {
-                if (source.state !== 'error') this.logSource(source, '连接失败', cause);
+                if (source.state !== 'error') {
+                    this.recordConnection('source-error', { source, detail: cause });
+                    this.logSource(source, '连接失败', cause);
+                }
                 await this.closeSource(key, Boolean(identical));
             }
             throw cause;
@@ -380,8 +401,15 @@ class NodeBackend {
                 }
             } finally {
                 try { await source.handle?.close(); }
-                catch (cause) { this.logSource(source, '断开失败', cause); throw cause; }
-                if (source.handle && !wasDisconnected) this.logSource(source, '已断开');
+                catch (cause) {
+                    this.recordConnection('source-close-error', { source, detail: cause });
+                    this.logSource(source, '断开失败', cause);
+                    throw cause;
+                }
+                if (source.handle && !wasDisconnected) {
+                    this.recordConnection('source-disconnected', { source });
+                    this.logSource(source, '已断开');
+                }
             }
         })();
         this.closing.add(closing);
@@ -494,8 +522,11 @@ class NodeBackend {
                 .map(source => [source.key, { ...probeCounters(source, source.probeStatsOffset),
                     revision: source.probeStatsRevision, active: source.state === 'connected' && source.visible }])) };
         if (cmd === 'capture-diagnostics') return { capture: this.capture.diagnostics(),
+            ...(header.memory === true && { processMemory: process.memoryUsage() }),
             sources: Object.fromEntries(this.retainedSources().map(source => [source.key, { stream: source.stream, sequence: source.sequence,
-                state: source.state, driver: source.handle?.captureDiagnostics?.() ?? null, capture: source.captureCounts }])),
+                state: source.state, visible: source.visible, driver: source.handle?.captureDiagnostics?.() ?? null,
+                capture: source.captureCounts }])),
+            connectionEvents: this.connectionEvents,
             queue: { size: this.owner?.depth ?? 0, highWater: this.highWater, overflows: this.overflows, feed: { ...this.feed } },
             replay: this.capture.replayDiagnostics?.(), waveletHistory: this.analysis.diagnostics?.() };
         if (cmd === 'capture-clear') {
@@ -553,7 +584,13 @@ class NodeBackend {
         }
         if (typeof key !== 'string' || !sourceId.test(key)) throw error('来源标识无效');
         if (cmd === 'open') return this.open(key, header.settings);
-        if (cmd === 'close' || cmd === 'forget-capture') { await this.closeSource(key, cmd === 'close'); return {}; }
+        if (cmd === 'close' || cmd === 'forget-capture') {
+            const source = this.sources.get(key);
+            if (source) this.recordConnection('source-close-request', { source,
+                detail: cmd === 'forget-capture' ? cmd : header.reason === 'settings-change' ? header.reason : 'client-request' });
+            await this.closeSource(key, cmd === 'close');
+            return {};
+        }
         const source = this.sources.get(key);
         if (!source?.handle) throw error('来源未连接', 'source-closed');
         if (cmd === 'send') {
@@ -658,7 +695,7 @@ function createBackendServer({ accessCode = generateAccessCode(), engine = 'cpu'
         clients.add(peer);
         socket.on('pong', () => { peer.pong = true; });
         socket.on('error', () => socket.terminate());
-        socket.on('close', () => { peer.wakeCapture?.(true); clients.delete(peer); backend.detach(peer); });
+        socket.on('close', code => { peer.wakeCapture?.(true); clients.delete(peer); backend.detach(peer, code); });
         socket.on('message', (data, binary) => {
             let header, payload;
             try {
@@ -698,7 +735,10 @@ function createBackendServer({ accessCode = generateAccessCode(), engine = 'cpu'
     });
     const heartbeat = setInterval(() => {
         for (const peer of clients) if (peer.open) {
-            if (!peer.pong) peer.socket.terminate();
+            if (!peer.pong) {
+                peer.disconnectReason = 'heartbeat-timeout';
+                peer.socket.terminate();
+            }
             else { peer.pong = false; peer.socket.ping(); }
         }
     }, 15000);

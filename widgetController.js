@@ -125,12 +125,14 @@ class WidgetController {
         const source = view?.frames;
         const transport = this.latencySource?.(widget);
         const offline = transport?.connected === false;
-        const progress = hidden || paused || offline ? null : view?.latencyProgress?.();
-        return { source, epoch: [widget.capture?.epoch, widget.source?.generation, source?.generation].join('|'),
+        let progress = hidden || paused || offline ? null : view?.latencyProgress?.();
+        if (progress?.live && transport?.workspaceInput)
+            progress = widget.capture.presentationInputs(widget, progress, transport.workspaceInput);
+        return { source, epoch: [widget.capture?.epoch, widget.source?.generation, source?.generation, progress?.revision].join('|'),
             binding: widget.settings, mode: progress?.mode ?? widget.settings?.viewMode ?? view?.displayMode ?? widget.type,
             active: Boolean(progress?.live), status: hidden ? 'hidden' : paused ? 'paused' : offline ? 'source-idle'
                 : !progress?.live ? 'history' : progress.status,
-            queued: Boolean(job), queuedAt: job?.since, tracks: progress?.tracks ?? [],
+            queued: Boolean(job), queuedAt: job?.since, tracks: progress?.tracks ?? [], waitingSources: progress?.waitingSources,
             sourceReadyAt: transport?.sourceReadyAt, deliveredThrough: transport?.deliveredThrough,
             wallNow: transport?.clockAligned === false ? undefined : (performance.timeOrigin ?? Date.now() - now) + now };
     }

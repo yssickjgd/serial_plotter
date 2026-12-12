@@ -196,11 +196,13 @@ test('latency monitoring identifies a received STFT column before its first pain
     const spectrogram = new StftStreamView();
     spectrogram.following = true;
     spectrogram.requestedWindow = { eligibleColumnEnd: 256 };
-    spectrogram.stream = { windowPoints: 64, liveRequest: {} };
+    spectrogram.stream = { windowPoints: 64, liveRequest: {}, key: 'private-stft-stream-key' };
     const view = { type: 'wavelet', visible: true, viewport: {}, wavelet: {}, spectrogram, showingStft: true,
         settings: { viewMode: 'spectrogram' }, frames: { length: 256 },
         latencyReady: AnalysisPlot.prototype.latencyReady, latencyPaint: [{ id: 'stft', position: 224, at: 80 }] };
     const progress = () => AnalysisPlot.prototype.latencyProgress.call(view);
+    assert.equal(progress().mode, 'spectrogram');
+    assert.equal(progress().revision, spectrogram.stream.key);
     assert.equal(progress().status, 'analysis');
     assert.equal(progress().tracks[0].ready, undefined);
     spectrogram.stream.liveRequest = null;

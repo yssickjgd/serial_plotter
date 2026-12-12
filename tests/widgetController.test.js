@@ -38,6 +38,34 @@ test('resuming capture clears navigation and makes every retained widget follow 
 });
 const { bootArrayApplication: bootApplication } = require('./helpers/widgetAppHarness');
 
+test('workspace latency identifies the disconnected input and the published formula boundary per track', () => {
+    const { WidgetController } = require('../widgetController');
+    const { WorkspaceChannelCapture } = require('../workspaceChannels');
+    const capture = new WorkspaceChannelCapture({ mappings: ['primary', 'serial-2', 'serial-3'].map((sourceId, index) =>
+        ({ sourceId, channelId: 'raw:0', number: 1, name: 'raw' + index, color: '#123abc' })),
+        channelDefinitions: [{ type: 'formula', number: 4, expression: 'raw0 * 2' }] }, 64);
+    try {
+        const { frames } = capture.numericSource;
+        capture.ingest([{ time: 10, values: [[0, 1]], origin: {} }, { time: 30, values: [[0, 2], [1, 3]], origin: {} }], true, 20);
+        const pair = { x: 0, y: 1, visible: true }, formulaPair = { x: 0, y: 3, visible: true };
+        const widget = { capture, type: 'xy', settings: { connectionSource: 'workspace', pairs: [pair, formulaPair] },
+            view: { frames, latencyProgress: () => ({ live: true, status: 'current',
+                tracks: [{ id: '0/1', ready: 10, painted: 10 }, { id: '0/3', ready: 20, painted: 20 }] }) } };
+        const controller = { document: { hidden: false }, latencySource: () => ({ workspaceInput: id =>
+            ({ name: { primary: 'COM3', 'serial-2': 'COM518' }[id], connected: id === 'primary' }) }) };
+        const sample = WidgetController.prototype._latencySample.call(controller, widget, null, 100);
+        assert.equal(sample.status, 'source-wait');
+        assert.equal(sample.tracks[0].status, 'source-wait');
+        assert.equal(sample.tracks[0].sources.find(input => input.waiting).name, 'COM518');
+        assert.equal(sample.tracks[1].status, 'sync-wait');
+        assert.equal(sample.tracks[1].synchronizedThrough, 20);
+        assert.deepEqual(sample.tracks[1].sources.map(input => [input.id, input.latest]), [['primary', 30]]);
+        assert.equal(sample.active, true, 'a source warning must preserve existing draw eligibility');
+    } finally {
+        capture.dispose();
+    }
+});
+
 test('structured monitor adds a decoded parent path alongside manual field paths', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const engine = f.app.dataEngine, settings = engine.serialize();
@@ -377,6 +405,35 @@ test('restoring the workspace layout requires confirmation and preserves widgets
     widgets.requestRemove(widget.id);
     assert.equal(confirm.textContent, '确认删除');
     f.click('widget-delete-cancel');
+});
+
+test('the latency export includes source diagnostics without exposing the backend session or stream IDs', async t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const { python } = f.app;
+    const secret = 'private-session-identifier';
+    const event = { type: 'source-error', source: 'primary', timestamp: 100, detail: 'read failed' };
+    python.state = 'bound';
+    python.session = secret;
+    python.request = async ({ cmd }) => {
+        assert.equal(cmd, 'capture-diagnostics');
+        return { header: { session: secret, connectionEvents: [event], sources: {
+            primary: { stream: secret, state: 'error', driver: { readErrors: 1 } }
+        } } };
+    };
+    f.click('workspace-latency-export');
+    await f.tick(0);
+    const output = await f.blobs.at(-1).text();
+    assert.ok(!output.includes(secret));
+    const report = JSON.parse(output);
+    assert.deepEqual(report.connections.backend.events, [event]);
+    assert.deepEqual(report.connections.backend.sources.primary, { state: 'error', driver: { readErrors: 1 } });
+    assert.ok(Number.isFinite(report.exportedAt));
+    python.request = async () => { throw new Error('backend offline'); };
+    f.click('workspace-latency-export');
+    await f.tick(0);
+    const offline = JSON.parse(await f.blobs.at(-1).text());
+    assert.equal(offline.connections.backend, null);
+    assert.equal(offline.connections.backendError, 'backend offline');
 });
 
 test('workspace scroll position autosaves and round-trips through startup and config export/import', async t => {
