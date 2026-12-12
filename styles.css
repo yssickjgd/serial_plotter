@@ -927,8 +927,13 @@ input.channel-name-input {
 .workspace-latency .workspace-toolbar-group { flex: none; overflow-x: auto; }
 .workspace-latency .workspace-toolbar-group > :is(label, button) { flex: none; white-space: nowrap; }
 .workspace-latency .workspace-toolbar-group > select { width: auto; min-width: 0; }
-.workspace-latency-table { flex: 1 1 auto; min-height: 0; margin-top: 4px; overflow: auto; }
-.workspace-latency table { width: 100%; border-collapse: collapse; }
+.workspace-latency-table { flex: 1 1 auto; min-height: 0; margin-top: 4px; overflow: auto; scrollbar-gutter: stable; }
+.workspace-latency table { width: 100%; min-width: 50rem; table-layout: fixed; border-collapse: collapse; }
+.workspace-latency .latency-status-column { width: 22%; }
+.workspace-latency .latency-wait-column { width: 5.25rem; }
+.workspace-latency .latency-duration-column { width: 5.75rem; }
+.workspace-latency .latency-rate-column { width: 6.5rem; }
+.workspace-latency .latency-priority-column { width: 4rem; }
 .workspace-latency th, .workspace-latency td { text-align: left; padding: 4px 6px; white-space: nowrap; }
 .workspace-latency th { position: sticky; top: 0; background: #18212b; }
 .workspace-latency th button {
@@ -940,7 +945,10 @@ input.channel-name-input {
 .workspace-latency th button::after { content: '↕'; opacity: .65; }
 .workspace-latency th[aria-sort="ascending"] button::after { content: '↑'; opacity: 1; }
 .workspace-latency th[aria-sort="descending"] button::after { content: '↓'; opacity: 1; }
-.workspace-latency td { border-top: 1px solid #384957; font-variant-numeric: tabular-nums; }
+.workspace-latency td {
+    border-top: 1px solid #384957; font-variant-numeric: tabular-nums;
+    overflow: hidden; text-overflow: ellipsis;
+}
 .workspace-panel-controls :is([aria-expanded="false"], [aria-pressed="false"]) { color: #8fbfe8; border-color: #6aa3d3; }
 .app-container.left-collapsed > .sidebar, .app-container.right-collapsed > .channel-sidebar {
     width: 0; min-width: 0; max-width: 0; border-width: 0; visibility: hidden; pointer-events: none;

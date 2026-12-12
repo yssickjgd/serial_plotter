@@ -3164,6 +3164,7 @@ async function startSerialPlotterApplication() {
                 row.promoted ? '已提权' : '常规']) {
                 const td = document.createElement('td');
                 td.textContent = value;
+                td.title = value;
                 tr.appendChild(td);
             }
             return tr;
