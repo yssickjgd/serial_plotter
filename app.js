@@ -3131,19 +3131,35 @@ async function startSerialPlotterApplication() {
     for (const side of ['left', 'right']) listen(el(`sidebar-close-${side}`), 'click', () => setSidebarOpen(side, false));
     const help = el('workspace-help'), helpToggle = el('workspace-help-toggle');
     const latencyPanel = el('workspace-latency'), latencyToggle = el('workspace-latency-toggle');
+    const latencyResizer = el('workspace-latency-resizer'), workspaceArea = el('monitor-workspace');
+    const latencyHeaders = [...latencyPanel.querySelectorAll('[data-sort-key]')];
+    const latencyCollator = new Intl.Collator('zh-CN', { numeric: true });
+    let latencySort = latencyHeaders.find(button => button.dataset.sortKey === 'waitingMs'), latencyDescending = true;
+    let latencyHeight = 210;
     const latencyStatuses = { 'paint-queued': '等待绘制', current: '实时', analysis: '等待计算', window: '等待完整窗口',
         'no-input': '等待输入', 'no-result': '暂无有效结果', 'log-prep': '等待字节流整理', 'source-idle': '来源未连接',
         'source-wait': '等待来源', 'sync-wait': '等待同步或公式',
         paused: '暂停捕获', hidden: '不可见', history: '回看或交互中' };
+    function latencyStatus(row) {
+        const state = latencyStatuses[row.status] ?? '暂无计量';
+        return row.status === 'source-wait' && row.waitingSources?.length ? state + ' · ' + row.waitingSources.join('、') : state;
+    }
     function renderLatencyPanel() {
-        if (!widgets || el('workspace-latency')?.hidden !== false) return;
-        const diagnostic = widgets.presentationLatency;
-        const rows = diagnostic.summary(performance.now()).map(row => {
+        if (!widgets || latencyPanel.hidden) return;
+        const { sortKey } = latencySort.dataset;
+        const sortValue = sortKey === 'status' ? latencyStatus :
+            sortKey === 'promoted' ? row => Number(row.promoted) : row => row[sortKey];
+        const direction = latencyDescending ? -1 : 1;
+        const sorted = widgets.presentationLatency.summary(performance.now()).sort((a, b) => {
+            const left = sortValue(a), right = sortValue(b);
+            if (typeof left === 'string') return direction * latencyCollator.compare(left, right);
+            if (!Number.isFinite(left) || !Number.isFinite(right)) return Number.isFinite(right) - Number.isFinite(left);
+            return direction * (left - right);
+        });
+        const rows = sorted.map(row => {
             const tr = document.createElement('tr');
             const ms = value => Number.isFinite(value) ? Math.round(value) + ' ms' : '—';
-            const state = latencyStatuses[row.status] ?? '暂无计量';
-            const detail = row.status === 'source-wait' && row.waitingSources.length ? ' · ' + row.waitingSources.join('、') : '';
-            for (const value of [row.title, state + detail, ms(row.waitingMs),
+            for (const value of [row.title, latencyStatus(row), ms(row.waitingMs),
                 ms(row.drawDelayMs), ms(row.endToEndMs), row.effectiveRate.toFixed(1), ms(row.maxWaitMs),
                 row.promoted ? '已提权' : '常规']) {
                 const td = document.createElement('td');
@@ -3154,11 +3170,19 @@ async function startSerialPlotterApplication() {
         });
         el('workspace-latency-rows').replaceChildren(...rows);
     }
+    for (const button of latencyHeaders) listen(button, 'click', () => {
+        latencyDescending = button === latencySort ? !latencyDescending : !['title', 'status'].includes(button.dataset.sortKey);
+        latencySort.parentElement.removeAttribute('aria-sort');
+        latencySort = button;
+        button.parentElement.setAttribute('aria-sort', latencyDescending ? 'descending' : 'ascending');
+        renderLatencyPanel();
+    });
     listen(latencyToggle, 'click', () => {
-        latencyPanel.hidden = !latencyPanel.hidden;
+        if (panelDrag?.panel === latencyPanel) endPanelResize(null, true);
+        latencyPanel.hidden = latencyResizer.hidden = !latencyPanel.hidden;
         latencyToggle.setAttribute('aria-expanded', String(!latencyPanel.hidden));
         renderLatencyPanel();
-        resizeViews();
+        syncSendHeight();
     });
     listen(el('workspace-latency-mode'), 'change', event => {
         widgets.setLatencyMode(event.target.value);
@@ -3185,7 +3209,16 @@ async function startSerialPlotterApplication() {
         }
         download([JSON.stringify(report, null, 2)], 'serialplot-latency.json', 'application/json');
     });
-    function setWorkspaceHelp(open) { help.hidden = !open; helpToggle.setAttribute('aria-expanded', String(open)); resizeViews(); }
+    function syncWorkspaceHelp() {
+        help.hidden = !uiLayout.helpOpen;
+        helpToggle.setAttribute('aria-expanded', String(uiLayout.helpOpen));
+    }
+    function setWorkspaceHelp(open) {
+        uiLayout.helpOpen = open;
+        syncWorkspaceHelp();
+        syncSendHeight();
+        saveSoon();
+    }
     listen(helpToggle, 'click', () => setWorkspaceHelp(help.hidden));
     listen(el('workspace-help-dismiss'), 'click', () => setWorkspaceHelp(false));
     listen(el('workspace-step'), 'change', () => { workspace.setStep(Number(el('workspace-step').value)); saveSoon(); });
@@ -3198,7 +3231,26 @@ async function startSerialPlotterApplication() {
         el('workspace-zoom-percent').value = String(Math.round(workspace.zoom * 100));
     }, listen);
     let panelDrag = null;
-    const resizeViews = () => { workspace.refresh(); for (const id of widgets.widgets.keys()) widgets.resize(id); };
+    const latencyMinimum = () => parseFloat(window.getComputedStyle?.(latencyPanel)?.minHeight) || 116;
+    const workspaceChromeHeight = () => el('workspace-toolbar').offsetHeight + (help.hidden ? 0 : help.offsetHeight);
+    const minimumPlotHeight = 122;
+    const minimumWorkspaceHeight = () => Math.max(150, workspaceChromeHeight() + minimumPlotHeight +
+        (latencyPanel.hidden ? 0 : latencyMinimum() + latencyResizer.offsetHeight));
+    function resizeViews(preferredLatencyHeight = latencyHeight) {
+        workspaceArea.style.minHeight = latencyPanel.hidden ? '' : minimumWorkspaceHeight() + 'px';
+        if (!latencyPanel.hidden) {
+            const minimum = latencyMinimum();
+            const maximum = Math.max(minimum, workspaceArea.clientHeight - workspaceChromeHeight() -
+                latencyResizer.offsetHeight - minimumPlotHeight);
+            const height = Math.max(minimum, Math.min(maximum, preferredLatencyHeight));
+            latencyPanel.style.height = height + 'px';
+            latencyResizer.setAttribute('aria-valuemin', String(minimum));
+            latencyResizer.setAttribute('aria-valuemax', String(maximum));
+            latencyResizer.setAttribute('aria-valuenow', String(height));
+        }
+        workspace.refresh();
+        for (const id of widgets.widgets.keys()) widgets.resize(id);
+    }
     syncSidebarLayout();
     const sender = el('global-send');
     const sendResizer = el('send-resizer'), workspaceSendResizer = el('workspace-send-resizer');
@@ -3209,9 +3261,13 @@ async function startSerialPlotterApplication() {
     ];
     const sendMinimum = () => parseFloat(window.getComputedStyle?.(sender)?.minHeight) || 160;
     function setPanelSize(drag, size) {
+        if (drag.panel === latencyPanel) {
+            resizeViews(size);
+            return;
+        }
         if (drag.variable) drag.panel.style.setProperty(drag.variable, Math.min(700, Math.max(240, size)) + 'px');
         else {
-            const area = el('monitor-workspace'), main = el('main-display');
+            const main = el('main-display');
             const css = window.getComputedStyle?.(main);
             const padding = (parseFloat(css?.paddingTop) || 0) + (parseFloat(css?.paddingBottom) || 0);
             const verticalMargin = node => {
@@ -3222,11 +3278,9 @@ async function startSerialPlotterApplication() {
                 if (node.hidden) return 0;
                 return node.getBoundingClientRect().height + verticalMargin(node);
             };
-            const fixedHeight = [...main.children].filter(node => node !== area && node !== sender)
+            const fixedHeight = [...main.children].filter(node => node !== workspaceArea && node !== sender)
                 .reduce((height, node) => height + outerHeight(node), 0);
-            const minimumWorkspace = Math.max(150, el('workspace-toolbar').offsetHeight +
-                (el('workspace-help').hidden ? 0 : el('workspace-help').offsetHeight) + 122);
-            const max = Math.max(drag.minimum, main.clientHeight - padding - fixedHeight - verticalMargin(sender) - minimumWorkspace);
+            const max = Math.max(drag.minimum, main.clientHeight - padding - fixedHeight - verticalMargin(sender) - minimumWorkspaceHeight());
             const height = Math.max(drag.minimum, Math.min(max, size));
             sender.style.height = height + 'px';
             for (const handle of sendResizers) {
@@ -3262,6 +3316,7 @@ async function startSerialPlotterApplication() {
         preferredSidebarOpen.left = layout.leftOpen; preferredSidebarOpen.right = layout.rightOpen;
         el('sidebar').style.setProperty('--sidebar-w', layout.leftWidth + 'px');
         el('channel-sidebar').style.setProperty('--channel-sidebar-w', layout.rightWidth + 'px');
+        syncWorkspaceHelp();
         syncSidebarLayout(true);
         syncLowerPanels();
     }
@@ -3274,6 +3329,10 @@ async function startSerialPlotterApplication() {
         try { drag.handle.releasePointerCapture?.(drag.pointerId); } catch { /* Capture may already be released. */ }
         if (drag.variable) syncSidebarLayout();
         if (!cancelled) {
+            if (drag.panel === latencyPanel) {
+                latencyHeight = parseFloat(latencyPanel.style.height);
+                return;
+            }
             if (drag.variable) uiLayout[drag.variable === '--sidebar-w' ? 'leftWidth' : 'rightWidth'] =
                 parseFloat(drag.panel.style.getPropertyValue?.(drag.variable) || drag.panel.style[drag.variable]);
             else uiLayout.sendHeight = parseFloat(sender.style.height);
@@ -3283,6 +3342,7 @@ async function startSerialPlotterApplication() {
     for (const [handle, panel, sign, variable] of [
         [el('h-resizer'), el('sidebar'), 1, '--sidebar-w'],
         [el('right-resizer'), el('channel-sidebar'), -1, '--channel-sidebar-w'],
+        [latencyResizer, latencyPanel, 1, null],
         ...sendResizers.map(handle => [handle, sender, -1, null])
     ]) {
         listen(handle, 'pointerdown', event => {
@@ -3290,7 +3350,8 @@ async function startSerialPlotterApplication() {
             event.preventDefault();
             panelDrag = { handle, panel, sign, variable, pointerId: event.pointerId,
                 start: variable ? event.clientX : event.clientY,
-                size: panel.getBoundingClientRect()[variable ? 'width' : 'height'], minimum: variable ? 240 : sendMinimum(),
+                size: panel.getBoundingClientRect()[variable ? 'width' : 'height'],
+                minimum: variable ? 240 : panel === latencyPanel ? latencyMinimum() : sendMinimum(),
                 cursor: document.body.style.cursor, userSelect: document.body.style.userSelect };
             Object.assign(document.body.style, { cursor: variable ? 'ew-resize' : 'ns-resize', userSelect: 'none' });
             try { handle.setPointerCapture?.(event.pointerId); } catch { /* Document listeners still finish the drag. */ }
@@ -3306,6 +3367,15 @@ async function startSerialPlotterApplication() {
     listen(document, 'pointercancel', event => endPanelResize(event, true));
     listen(document, 'keydown', event => {
         if (event.key === 'Escape' && panelDrag) { event.preventDefault(); endPanelResize(null, true); }
+    });
+    listen(latencyResizer, 'keydown', event => {
+        if (panelDrag || latencyResizer.hidden || !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const height = parseFloat(latencyPanel.style.height);
+        const requested = event.key === 'Home' ? latencyMinimum() : event.key === 'End' ? Infinity :
+            height + (event.key === 'ArrowDown' ? 20 : -20);
+        resizeViews(requested);
+        latencyHeight = parseFloat(latencyPanel.style.height);
     });
     for (const handle of sendResizers) listen(handle, 'keydown', event => {
         if (!['ArrowUp', 'ArrowDown', 'Home'].includes(event.key) || panelDrag || handle.hidden) return;

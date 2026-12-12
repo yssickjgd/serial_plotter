@@ -38,7 +38,7 @@ const BYTE_DEFAULTS = {
     connectionSource: 'primary', engineSource: null, protocolFieldPaths: null, captureMode: 'hex', hexBoundary: 'idle', textEncoding: 'utf-8', textBoundary: 'idle', idleGapSeconds: '0.001', exportSettings: null
 };
 const UI_LAYOUT_DEFAULTS = { leftWidth: 268, rightWidth: 320, leftOpen: true, rightOpen: true,
-    searchOpen: true, sendOpen: true, sendHeight: 200, leftSplitRatio: .5 };
+    searchOpen: true, sendOpen: true, helpOpen: false, sendHeight: 200, leftSplitRatio: .5 };
 const copy = value => JSON.parse(JSON.stringify(value));
 const isValidWidgetId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]+$/.test(id) && !['numeric', 'base'].includes(id);
 const pick = (object, defaults) => Object.fromEntries(Object.keys(defaults)
@@ -554,7 +554,7 @@ function validateWorkspaceConfig(config) {
         throw new Error('界面布局配置无效');
     const uiLayout = pick(config.uiLayout ?? {}, UI_LAYOUT_DEFAULTS);
     if (['leftWidth', 'rightWidth'].some(key => !Number.isFinite(uiLayout[key]) || uiLayout[key] < 240 || uiLayout[key] > 700) ||
-        ['leftOpen', 'rightOpen', 'searchOpen', 'sendOpen'].some(key => typeof uiLayout[key] !== 'boolean') ||
+        ['leftOpen', 'rightOpen', 'searchOpen', 'sendOpen', 'helpOpen'].some(key => typeof uiLayout[key] !== 'boolean') ||
         !Number.isFinite(uiLayout.leftSplitRatio) || uiLayout.leftSplitRatio <= 0 || uiLayout.leftSplitRatio >= 1 ||
         !Number.isFinite(uiLayout.sendHeight) || uiLayout.sendHeight < 160 || uiLayout.sendHeight > 1e7)
         throw new Error('界面布局尺寸或收起状态无效');
@@ -586,7 +586,7 @@ function migrateWorkspaceConfig(legacy, legacyLayout) {
     if (legacy?.version !== undefined) throw new Error('工作区配置版本无效');
     if (legacy === null || legacy === undefined) return validateWorkspaceConfig({
         version: 2, global: GLOBAL_DEFAULTS, dataEngine: { mode: 'Raw_Data' },
-        widgets: [], workspace: { step: 10, rects: {} }, nextNumber: 1
+        widgets: [], workspace: { step: 10, rects: {} }, nextNumber: 1, uiLayout: { helpOpen: true }
     });
     widgetConfigUtils.validateConfig(legacy);
     const legacyDefaults = { ...GLOBAL_DEFAULTS, maxPoints: '1000', captureMemoryMiB: 4096,
@@ -608,6 +608,7 @@ function migrateWorkspaceConfig(legacy, legacyLayout) {
     const rects = oldRects ? { 'wave-1': oldRects.wave, 'byte-1': oldRects.byte } : {};
     return validateWorkspaceConfig({ version: 2, global: globals, widgets,
         workspace: { step: legacyLayout?.step ?? 10, rects }, nextNumber: 2,
+        uiLayout: { helpOpen: Object.keys(legacy).length === 0 },
         tools: { sourceId: 'byte-1', referenceId: 'byte-1', exportSourceId: 'numeric' } });
 }
 

@@ -19,7 +19,7 @@ test('panel dimensions and explicit collapse preferences survive save reload and
     f.get('global-send').clientHeight = 200;
     f.get('send-resizer').dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
     const expected = { leftWidth: 355, rightWidth: 410, leftOpen: false, rightOpen: true, searchOpen: true, sendOpen: true,
-        sendHeight: 220, leftSplitRatio: .5 };
+        helpOpen: true, sendHeight: 220, leftSplitRatio: .5 };
     assert.deepEqual(JSON.parse(JSON.stringify(f.app.getConfig().uiLayout)), expected);
     await f.tick(200);
     assert.deepEqual(JSON.parse(f.storage.get('serialplot_v3_config')).uiLayout, expected);
@@ -149,10 +149,78 @@ test('sender pointer resize saves only the completed drag and cancellation prese
     assert.equal(JSON.parse(f.storage.get('serialplot_v3_config')).uiLayout.sendHeight, 300);
 });
 
+test('the diagnostic separator keeps room for the mode controls and the plot', t => {
+    const f = boot(t), panel = f.get('workspace-latency'), handle = f.get('workspace-latency-resizer');
+    const area = f.get('monitor-workspace');
+    area.clientHeight = 500;
+    f.get('workspace-toolbar').offsetHeight = 28;
+    handle.offsetHeight = 7;
+    panel.getBoundingClientRect = () => ({ height: parseFloat(panel.style.height) });
+    assert.equal(handle.hidden, true);
+    f.click('workspace-latency-toggle');
+    assert.equal(handle.hidden, false);
+    assert.equal(f.get('workspace-latency-mode').value, 'observe');
+    assert.equal(panel.style.height, '210px');
+
+    const move = clientY => f.document.dispatchEvent({ type: 'pointermove', pointerId: 4, clientY });
+    handle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 4, clientY: 200 });
+    move(0);
+    assert.equal(panel.style.height, '116px');
+    move(1000);
+    assert.equal(panel.style.height, '323px');
+    f.document.dispatchEvent({ type: 'pointercancel', pointerId: 4 });
+    assert.equal(panel.style.height, '210px');
+    handle.dispatchEvent({ type: 'keydown', key: 'Home' });
+    assert.equal(handle.getAttribute('aria-valuenow'), '116');
+    f.click('workspace-latency-toggle');
+    assert.equal(handle.hidden, true);
+    f.click('workspace-latency-toggle');
+    assert.equal(panel.style.height, '116px');
+    handle.dispatchEvent({ type: 'keydown', key: 'End' });
+    assert.equal(panel.style.height, '323px');
+    area.clientHeight = 180;
+    f.window.dispatchEvent({ type: 'resize' });
+    assert.equal(area.style.minHeight, '293px');
+    assert.equal(panel.style.height, '116px');
+});
+
+test('all latency columns sort in both directions and put missing measurements last', t => {
+    const f = boot(t), panel = f.get('workspace-latency');
+    const data = [
+        { title: '控件 2', status: 'current', waitingMs: 8, drawDelayMs: null, endToEndMs: 20, effectiveRate: 50, maxWaitMs: 80, promoted: false },
+        { title: '控件 10', status: 'paused', waitingMs: 50, drawDelayMs: 100, endToEndMs: 8, effectiveRate: 2, maxWaitMs: 110, promoted: true },
+        { title: '控件 1', status: 'paint-queued', waitingMs: 12, drawDelayMs: 8, endToEndMs: 5, effectiveRate: 9, maxWaitMs: 20, promoted: false }
+    ];
+    f.app.widgets.presentationLatency.summary = () => data.slice();
+    const titles = () => f.get('workspace-latency-rows').children.map(row => Number(row.children[0].textContent.split(' ').at(-1)));
+    f.click('workspace-latency-toggle');
+    assert.deepEqual(titles(), [10, 1, 2]);
+    const checks = [
+        ['title', [1, 2, 10], [10, 2, 1]],
+        ['status', [1, 2, 10], [10, 2, 1]],
+        ['waitingMs', [10, 1, 2], [2, 1, 10]],
+        ['drawDelayMs', [10, 1, 2], [1, 10, 2]],
+        ['endToEndMs', [2, 10, 1], [1, 10, 2]],
+        ['effectiveRate', [2, 1, 10], [10, 1, 2]],
+        ['maxWaitMs', [10, 2, 1], [1, 2, 10]],
+        ['promoted', [10, 2, 1], [2, 1, 10]]
+    ];
+    for (const [column, first, second] of checks) {
+        const button = panel.querySelector(`[data-sort-key="${column}"]`);
+        button.click();
+        assert.deepEqual(titles(), first, column);
+        const direction = button.parentElement.getAttribute('aria-sort');
+        assert.equal(panel.querySelectorAll('[aria-sort]').length, 1);
+        button.click();
+        assert.deepEqual(titles(), second, column);
+        assert.notEqual(button.parentElement.getAttribute('aria-sort'), direction);
+    }
+});
+
 test('temporary compact layout and sender clamping preserve imported layout preferences', t => {
     const f = boot(t);
     const preferred = { leftWidth: 350, rightWidth: 400, leftOpen: true, rightOpen: false, searchOpen: true, sendOpen: true,
-        sendHeight: 350, leftSplitRatio: .5 };
+        helpOpen: true, sendHeight: 350, leftSplitRatio: .5 };
     f.window.innerWidth = 900;
     f.get('main-display').clientHeight = 380;
     f.get('navigation-panel').clientHeight = 70;
@@ -1149,14 +1217,22 @@ test('sidebar controls preserve panel width and scroll position while giving the
     assert.equal(right.scrollTop, 27);
 });
 
-test('workspace help is initially visible and can be dismissed and reopened', t => {
+test('workspace help defaults to visible and remembers dismissing across reload and import', async t => {
     const f = boot(t);
     assert.equal(f.get('workspace-help').hidden, false);
     f.click('workspace-help-dismiss');
     assert.equal(f.get('workspace-help').hidden, true);
     assert.equal(f.get('workspace-help-toggle').getAttribute('aria-expanded'), 'false');
-    f.click('workspace-help-toggle');
-    assert.equal(f.get('workspace-help').hidden, false);
+    await f.tick(200);
+    const saved = JSON.parse(f.storage.get('serialplot_v3_config'));
+    assert.equal(saved.uiLayout.helpOpen, false);
+    const restored = boot(t, saved);
+    assert.equal(restored.get('workspace-help').hidden, true);
+    assert.equal(restored.get('workspace-help-toggle').getAttribute('aria-expanded'), 'false');
+    restored.click('workspace-help-toggle');
+    assert.equal(restored.get('workspace-help').hidden, false);
+    restored.app.applyConfig(saved);
+    assert.equal(restored.get('workspace-help').hidden, true);
 });
 
 test('narrow layout collapses both panels and reopening one keeps the other closed', t => {

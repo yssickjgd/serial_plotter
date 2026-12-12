@@ -272,13 +272,24 @@
                         </select>
                         <button id="workspace-latency-export" type="button">导出诊断摘要</button>
                     </div>
-                    <table>
-                        <thead><tr><th scope="col">控件</th><th scope="col">当前状态</th><th scope="col">就绪未绘</th>
-                            <th scope="col">就绪至绘制</th><th scope="col">采集至绘制</th><th scope="col">有效更新／秒</th>
-                            <th scope="col">最长等待</th><th scope="col">优先级</th></tr></thead>
-                        <tbody id="workspace-latency-rows"></tbody>
-                    </table>
+                    <div class="workspace-latency-table">
+                        <table>
+                            <thead><tr>
+                                <th scope="col"><button type="button" data-sort-key="title">控件</button></th>
+                                <th scope="col"><button type="button" data-sort-key="status">当前状态</button></th>
+                                <th scope="col" aria-sort="descending"><button type="button" data-sort-key="waitingMs">就绪未绘</button></th>
+                                <th scope="col"><button type="button" data-sort-key="drawDelayMs">就绪至绘制</button></th>
+                                <th scope="col"><button type="button" data-sort-key="endToEndMs">采集至绘制</button></th>
+                                <th scope="col"><button type="button" data-sort-key="effectiveRate">有效更新／秒</button></th>
+                                <th scope="col"><button type="button" data-sort-key="maxWaitMs">最长等待</button></th>
+                                <th scope="col"><button type="button" data-sort-key="promoted">优先级</button></th>
+                            </tr></thead>
+                            <tbody id="workspace-latency-rows"></tbody>
+                        </table>
+                    </div>
                 </section>
+                <div class="send-resizer" id="workspace-latency-resizer" role="separator" aria-orientation="horizontal"
+                    aria-label="调整延迟诊断面板高度" aria-controls="workspace-latency" tabindex="0" hidden></div>
                 <div class="workspace-viewport" id="workspace-viewport">
                     <div class="workspace-surface" id="workspace-surface">
                         <div id="workspace-empty" class="workspace-empty">从左侧“控件”拖入监视台，或点击“添加”。</div>

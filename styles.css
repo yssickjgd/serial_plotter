@@ -920,13 +920,26 @@ input.channel-name-input {
 .workspace-help button:hover { text-decoration: underline; }
 #workspace-help-toggle { white-space: nowrap; }
 .workspace-latency {
-    flex: 0 0 auto; max-height: 210px; overflow: auto; padding: 6px 8px;
+    flex: 0 0 auto; display: flex; flex-direction: column; height: 210px; min-height: 116px;
+    overflow: hidden; padding: 6px 8px;
     background: #18212b; color: #dce6ee; border-bottom: 1px solid #384957; font-size: .81rem;
 }
+.workspace-latency .workspace-toolbar-group { flex: none; overflow-x: auto; }
 .workspace-latency .workspace-toolbar-group > :is(label, button) { flex: none; white-space: nowrap; }
 .workspace-latency .workspace-toolbar-group > select { width: auto; min-width: 0; }
-.workspace-latency table { width: 100%; margin-top: 4px; border-collapse: collapse; }
+.workspace-latency-table { flex: 1 1 auto; min-height: 0; margin-top: 4px; overflow: auto; }
+.workspace-latency table { width: 100%; border-collapse: collapse; }
 .workspace-latency th, .workspace-latency td { text-align: left; padding: 4px 6px; white-space: nowrap; }
+.workspace-latency th { position: sticky; top: 0; background: #18212b; }
+.workspace-latency th button {
+    display: inline-flex; align-items: baseline; gap: 4px; padding: 0;
+    border: 0; background: transparent; font: inherit; color: inherit; cursor: pointer;
+}
+.workspace-latency th button:hover { color: #9cd1ff; }
+.workspace-latency th button:focus-visible { outline: 2px solid #79b5e6; outline-offset: 1px; }
+.workspace-latency th button::after { content: '↕'; opacity: .65; }
+.workspace-latency th[aria-sort="ascending"] button::after { content: '↑'; opacity: 1; }
+.workspace-latency th[aria-sort="descending"] button::after { content: '↓'; opacity: 1; }
 .workspace-latency td { border-top: 1px solid #384957; font-variant-numeric: tabular-nums; }
 .workspace-panel-controls :is([aria-expanded="false"], [aria-pressed="false"]) { color: #8fbfe8; border-color: #6aa3d3; }
 .app-container.left-collapsed > .sidebar, .app-container.right-collapsed > .channel-sidebar {
