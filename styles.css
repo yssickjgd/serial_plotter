@@ -923,6 +923,8 @@ input.channel-name-input {
     flex: 0 0 auto; max-height: 210px; overflow: auto; padding: 6px 8px;
     background: #18212b; color: #dce6ee; border-bottom: 1px solid #384957; font-size: .81rem;
 }
+.workspace-latency .workspace-toolbar-group > :is(label, button) { flex: none; white-space: nowrap; }
+.workspace-latency .workspace-toolbar-group > select { width: auto; min-width: 0; }
 .workspace-latency table { width: 100%; margin-top: 4px; border-collapse: collapse; }
 .workspace-latency th, .workspace-latency td { text-align: left; padding: 4px 6px; white-space: nowrap; }
 .workspace-latency td { border-top: 1px solid #384957; font-variant-numeric: tabular-nums; }

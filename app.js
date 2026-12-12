@@ -879,9 +879,10 @@ async function startSerialPlotterApplication() {
         for (const id of ['engine-parsing', 'engine-raw-records']) for (const badge of el(id).querySelectorAll('.scope-badge'))
             badge.textContent = multiple && badge.getAttribute('data-global-scope') === null ? '来源共用' : '全局共用';
     }
-    const deleteConfirmation = setupDeleteConfirmation();
-    function setupDeleteConfirmation() {
+    const actionConfirmation = setupActionConfirmation();
+    function setupActionConfirmation() {
         const dialog = el('widget-delete-dialog'), heading = el('widget-delete-heading'), message = el('widget-delete-message');
+        const confirmButton = el('widget-delete-confirm');
         let pending = null;
         function cancel(target) {
             if (target && pending?.target !== target) return;
@@ -891,7 +892,7 @@ async function startSerialPlotterApplication() {
         listen(el('widget-delete-cancel'), 'click', () => cancel());
         listen(dialog, 'cancel', event => { event.preventDefault(); cancel(); });
         listen(dialog, 'close', () => { if (!dialog.open) pending = null; });
-        listen(el('widget-delete-confirm'), 'click', () => {
+        listen(confirmButton, 'click', () => {
             if (!dialog.open) return;
             const onConfirm = pending?.onConfirm;
             cancel();
@@ -902,6 +903,7 @@ async function startSerialPlotterApplication() {
                 if (disposed || dialog.open) return false;
                 pending = { target, onConfirm };
                 heading.textContent = title; message.textContent = text;
+                confirmButton.textContent = confirmLabel;
                 dialog.showModal();
                 return true;
             },
@@ -965,7 +967,7 @@ async function startSerialPlotterApplication() {
         },
         onRemove(source) {
             if (!canRemoveConnectionSource(source)) return;
-            deleteConfirmation.request(source, '删除通讯来源',
+            actionConfirmation.request(source, '删除通讯来源',
                 `确定删除通讯来源“${source.settings.name}”吗？该来源的接收记录将一并删除。`,
                 () => removeConnectionSource(source));
         },
@@ -1632,7 +1634,7 @@ async function startSerialPlotterApplication() {
         }
     }
     function dropConnectionSource(source) {
-        deleteConfirmation.cancel(source);
+        actionConfirmation.cancel(source);
         const { id } = source.settings;
         connectionSources.delete(id); portBindings.remove(id); connectionView.remove(id);
         delete workspaceChannels.timebases[id];
@@ -1720,7 +1722,7 @@ async function startSerialPlotterApplication() {
         onActivate: id => widgets?.activate(id), onResize: id => widgets?.resize(id),
         onDelete: id => widgets?.requestRemove(id), onDrop: ({ type, rect }) => widgets?.create({ type, rect }),
         onLayoutChange: saveSoon, onScrollChange: saveSoon });
-    widgets = new S.WidgetController({ document, service, globals, workspace, deleteConfirmation, getConnections: connectionChoices,
+    widgets = new S.WidgetController({ document, service, globals, workspace, deleteConfirmation: actionConfirmation, getConnections: connectionChoices,
         getLinkedChannel: linkedRawChannel,
         getWorkspaceCapture: () => workspaceChannels, projectReceiveTime: projectVisibleReceiveTime, getSourcePlotTimeline: source => sourcePlotTimelines.get(source),
         latencySource(widget) {
@@ -3002,7 +3004,7 @@ async function startSerialPlotterApplication() {
         return applyValidatedConfig(validateStoredConfig(input));
     }
     function applyValidatedConfig(config) {
-        deleteConfirmation.cancel();
+        actionConfirmation.cancel();
         connectionView.close(false);
         dialogAlignment.drafts.clear();
         engineView.rebuildDrafts = new WeakMap();
@@ -3165,7 +3167,8 @@ async function startSerialPlotterApplication() {
     listen(helpToggle, 'click', () => setWorkspaceHelp(help.hidden));
     listen(el('workspace-help-dismiss'), 'click', () => setWorkspaceHelp(false));
     listen(el('workspace-step'), 'change', () => { workspace.setStep(Number(el('workspace-step').value)); saveSoon(); });
-    listen(el('workspace-reset'), 'click', () => workspace.reset());
+    listen(el('workspace-reset'), 'click', () => actionConfirmation.request(workspace, '恢复布局',
+        '确定恢复布局吗？这会重新排列控件并重设其大小。', () => workspace.reset(), '确认恢复'));
     listen(el('workspace-zoom-reset'), 'click', () => workspace.animateZoom(1));
     S.bindSettingField(el('workspace-zoom-percent'), () => {
         const value = Number(el('workspace-zoom-percent').value);
@@ -3334,7 +3337,7 @@ async function startSerialPlotterApplication() {
         endPanelResize(null);
         if (saveTimer !== null) saveNow();
         disposed = true; if (saveTimer !== null) clearTimeout(saveTimer);
-        deleteConfirmation.cancel();
+        actionConfirmation.cancel();
         clearTimeout(visibilityTimer);
         if (uiFrame !== null) cancelAnimationFrame(uiFrame);
         if (workspaceChannelTimer !== null) clearTimeout(workspaceChannelTimer);

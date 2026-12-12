@@ -347,6 +347,38 @@ test('confirmation cannot switch its target and stale or disposed deletion reque
     assert.equal(f.app.widgets.requestRemove(third.id), false);
 });
 
+test('restoring the workspace layout requires confirmation and preserves widgets and samples', t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const { widgets, workspace, service } = f.app;
+    const widget = widgets.create({ type: 'wave', rect: { x: 1200, y: 900, width: 500, height: 400 } });
+    service.receive(Uint8Array.of(0, 0, 128, 63, 0, 0, 128, 127), { timestamp: 100 });
+    const rect = () => workspace.serialize().rects[widget.id];
+    const before = rect();
+    const dialog = f.get('widget-delete-dialog');
+    const confirm = f.get('widget-delete-confirm');
+    f.click('workspace-reset');
+    assert.equal(dialog.open, true);
+    assert.equal(f.get('widget-delete-heading').textContent, '恢复布局');
+    assert.equal(confirm.textContent, '确认恢复');
+    assert.deepEqual(rect(), before);
+    f.click('widget-delete-cancel');
+    assert.equal(dialog.open, false);
+    assert.deepEqual(rect(), before);
+    f.click('workspace-reset');
+    dialog.dispatchEvent({ type: 'cancel' });
+    assert.equal(dialog.open, false);
+    assert.deepEqual(rect(), before);
+    f.click('workspace-reset');
+    f.click('widget-delete-confirm');
+    assert.equal(dialog.open, false);
+    assert.notDeepEqual(rect(), before);
+    assert.equal(widgets.widgets.get(widget.id), widget);
+    assert.equal(widget.source.frames.getValue(0, 0), 1);
+    widgets.requestRemove(widget.id);
+    assert.equal(confirm.textContent, '确认删除');
+    f.click('widget-delete-cancel');
+});
+
 test('workspace scroll position autosaves and round-trips through startup and config export/import', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const { workspace, widgets } = f.app;
