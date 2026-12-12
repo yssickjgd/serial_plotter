@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 
 import WidgetConfig from '../../widgetConfig.js';
 import { makeWorkspace, pcmRate, serialRate, pcmBlock, pcmSource, secondSerial, waveletId, replayWorker } from './fixture.mjs';
-import { runInBrowser } from './measure.mjs';
+import { runInBrowser, verifyLiveSerialGap } from './measure.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const cli = parseArgs({ options: {
@@ -23,7 +23,9 @@ const cli = parseArgs({ options: {
     'stft-transport': { type: 'string', default: 'auto' },
     'expect-compute-engine': { type: 'string' }, 'workspace-relay': { type: 'boolean' },
     'worker-profile': { type: 'boolean' }, 'workspace-omit-source': { type: 'string' }, 'verify-history': { type: 'boolean' },
-    'latency-mode': { type: 'string' }, 'latency-stall-widget': { type: 'string' },
+    'latency-mode': { type: 'string' }, 'latency-stall-widget': { type: 'string' }, 'report-clear-check': { type: 'boolean' },
+    'verify-live-serial-gap': { type: 'boolean' },
+    'verify-live-interactions': { type: 'boolean' },
     'check-fixture': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
 } }).values;
 if (cli.help) {
@@ -32,7 +34,10 @@ if (cli.help) {
         'Use --stft-view spectrogram|phaseSpectrogram and --stft-window 0|2–65536.\n' +
         'Use --stft-transport http|websocket to compare live column delivery with the same input.\n' +
         'Use --web-trial with browser injection to replay without pairing, or --node-backend to invoke Node V3.\n' +
-        'Use --node-backend --live-capture --config FILE to open the configured devices and check pause, history and clear.\n' +
+        'Use --node-backend --live-capture --config FILE to open the configured devices and check pause, history and clear. Live capture supports up to 1800 seconds.\n' +
+        'Use --report-clear-check to retain live measurements when the subsequent clear recovery check fails.\n' +
+        'Use --verify-live-serial-gap to close and reopen only the second live serial port after measurement. Add --verify-history to also run pause, history and clear checks.\n' +
+        'Use --verify-live-interactions with --worker-profile and --latency-mode observe|auto to exercise focus, pause and history during live capture.\n' +
         'Use --wavelet-band LOW,HIGH and --wavelet-points N for the paused transform.\n' +
         'Use --workspace-relay with Node back-end capture to compare browser sample uploads with capture references.\n' +
         'Use --worker-profile with Node back-end capture to measure worker timing and workspace stages.\n' +
@@ -53,6 +58,15 @@ const workspaceRelay = cli['workspace-relay'] === true;
 const workerProfile = cli['worker-profile'] === true;
 const workspaceOmitSource = cli['workspace-omit-source'];
 const latencyMode = cli['latency-mode'], latencyStallWidget = cli['latency-stall-widget'];
+const reportClearCheck = cli['report-clear-check'] === true;
+const liveSerialGap = cli['verify-live-serial-gap'] === true;
+const liveInteractions = cli['verify-live-interactions'] === true;
+const verifyHistory = cli['verify-history'] === true || liveCapture && !liveSerialGap;
+if (reportClearCheck && !liveCapture) throw new Error('--report-clear-check requires --live-capture');
+if (liveSerialGap && (!liveCapture || !workerProfile))
+    throw new Error('--verify-live-serial-gap requires --live-capture and --worker-profile');
+if (liveInteractions && (!liveCapture || !workerProfile || !['observe', 'auto'].includes(latencyMode)))
+    throw new Error('--verify-live-interactions requires --live-capture, --worker-profile and --latency-mode observe|auto');
 if (latencyMode && !['off', 'observe', 'auto'].includes(latencyMode)) throw new Error('Invalid latency diagnostic mode');
 if (latencyStallWidget && !['observe', 'auto'].includes(latencyMode))
     throw new Error('--latency-stall-widget requires --latency-mode observe|auto');
@@ -82,7 +96,9 @@ if (!['cpu', 'cuda'].includes(engine)) throw new Error('--engine must be cpu or 
 if (!['cpu', 'cuda'].includes(expectedComputeEngine))
     throw new Error('--expect-compute-engine must be cpu or cuda');
 if (!Number.isFinite(warmup) || warmup < 6 || warmup > 120) throw new Error('--warmup must be 6–120 seconds');
-if (!Number.isFinite(seconds) || seconds < 1 || seconds > 120) throw new Error('--seconds must be 1–120 seconds');
+const durationLimit = liveCapture ? 1800 : 120;
+if (!Number.isFinite(seconds) || seconds < 1 || seconds > durationLimit)
+    throw new Error(`--seconds must be 1–${durationLimit} seconds`);
 const sourceBlocks = Math.floor((warmup + seconds) * pcmRate / pcmBlock);
 const rawWorkspace = cli.config ? JSON.parse(readFileSync(path.resolve(cli.config), 'utf8').replace(/^\uFEFF/, '')) : makeWorkspace();
 if (cli.config) {
@@ -117,7 +133,8 @@ const fixture = {
     inputPath: liveCapture ? 'node-live-devices' :
         backendCapture ? nodeBackend ? 'node-capture-drivers' : 'python-capture-drivers' : 'browser-injection',
     frequencyBand, computePoints, stftView, stftWindow, stftTransport, webTrial, workspaceRelay, workerProfile, workspaceOmitSource,
-    verifyHistory: cli['verify-history'] === true, latencyMode, latencyStallWidget
+    verifyHistory, latencyMode, latencyStallWidget,
+    ...(reportClearCheck && { reportClearCheck }), ...(liveSerialGap && { liveSerialGap }), ...(liveInteractions && { liveInteractions })
 };
 if (cli['check-fixture']) {
     console.log(JSON.stringify(fixture, null, 2));
@@ -165,12 +182,15 @@ async function connectDevTools(url, timeout) {
         ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('DevTools WebSocket failed')); }, { once: true });
     }).catch(error => { ws.close(); throw error; });
 
-    const pending = new Map();
+    const pending = new Map(), workers = new Set();
     let sequence = 0, lastPageError;
     ws.onmessage = ({ data }) => {
         const response = JSON.parse(data), entry = pending.get(response.id);
         if (response.method === 'Runtime.exceptionThrown')
             lastPageError = response.params.exceptionDetails.exception?.description ?? response.params.exceptionDetails.text;
+        if (response.method === 'Target.attachedToTarget' &&
+            ['worker', 'shared_worker'].includes(response.params.targetInfo.type)) workers.add(response.params.sessionId);
+        if (response.method === 'Target.detachedFromTarget') workers.delete(response.params.sessionId);
         if (!entry) return;
         pending.delete(response.id);
         clearTimeout(entry.timer);
@@ -184,21 +204,29 @@ async function connectDevTools(url, timeout) {
         }
         pending.clear();
     };
-    const call = (method, params, maxWait = 5000) => new Promise((resolve, reject) => {
+    const call = (method, params, maxWait = 5000, sessionId) => new Promise((resolve, reject) => {
         const id = ++sequence;
         const timer = setTimeout(() => {
             pending.delete(id);
             reject(new Error(method + ' timed out'));
         }, maxWait);
         pending.set(id, { resolve, reject, timer });
-        ws.send(JSON.stringify({ id, method, params }));
+        ws.send(JSON.stringify({ id, method, params, sessionId }));
     });
     const evaluate = async (expression, maxWait = 5000) => {
         const response = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, maxWait);
         if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
         return response.result.value;
     };
-    return { ws, call, evaluate, timeout, get lastPageError() { return lastPageError; } };
+    return { ws, call, evaluate, timeout, workers, get lastPageError() { return lastPageError; } };
+}
+
+async function sampleRuntimeMemory(devtools) {
+    const started = Date.now();
+    const page = await devtools.call('Runtime.getHeapUsage');
+    const workers = await Promise.all(Array.from(devtools.workers, sessionId =>
+        devtools.call('Runtime.getHeapUsage', {}, 2500, sessionId).catch(error => ({ error: error.message }))));
+    return { started, page, workers };
 }
 
 const backendArgs = nodeBackend ? backendCapture && !liveCapture
@@ -213,7 +241,7 @@ const backendArgs = nodeBackend ? backendCapture && !liveCapture
 const backend = start(nodeBackend ? process.execPath : python, backendArgs, {
     env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' }, stdio: ['ignore', 'pipe', 'inherit']
 });
-let log = '', chromeProcess, profile, tmpRoot, devtools;
+let log = '', chromeProcess, profile, tmpRoot, devtools, firstMemoryTimer, memoryTimer, pendingMemory;
 backend.stdout.setEncoding('utf8').on('data', chunk => { log += chunk; });
 try {
     const { origin, accessCode } = await until(() => {
@@ -264,14 +292,41 @@ try {
         await devtools.call('Profiler.enable');
         await devtools.call('Profiler.start');
     }
-    const result = await devtools.evaluate('(' + runInBrowser.toString() + ')(' + JSON.stringify({
+    const runtimeMemory = [];
+    if (liveInteractions)
+        await devtools.call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+    const benchmark = devtools.evaluate('(' + runInBrowser.toString() + ')(' + JSON.stringify({
         workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
         webTrial, stftWindow, stftView, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource,
-        verifyHistory: cli['verify-history'] === true || liveCapture, profileOriginUs, liveCapture, stftTransport,
-        latencyMode, latencyStallWidget
+        verifyHistory, profileOriginUs, liveCapture, stftTransport,
+        latencyMode, latencyStallWidget, reportClearCheck, liveInteractions
     }) + ')', devtools.timeout);
+    if (liveInteractions) {
+        const sample = () => {
+            if (pendingMemory) return;
+            pendingMemory = sampleRuntimeMemory(devtools)
+                .catch(error => ({ started: Date.now(), error: error.message }))
+                .then(entry => runtimeMemory.push(entry)).finally(() => { pendingMemory = null; });
+        };
+        sample();
+        firstMemoryTimer = setTimeout(sample, 10000);
+        memoryTimer = setInterval(sample, 60000);
+    }
+    const result = await benchmark;
+    clearTimeout(firstMemoryTimer);
+    clearInterval(memoryTimer);
+    await pendingMemory;
+    if (liveInteractions) result.browserRuntimeMemory = runtimeMemory;
     if (liveCapture) {
+        if (liveSerialGap) {
+            try {
+                result.liveCapture.serialGap = await devtools.evaluate(
+                    '(' + verifyLiveSerialGap.toString() + ')(' + JSON.stringify(secondSerial) + ')', 45000);
+            } catch (error) {
+                result.liveCapture.serialGap = { passed: false, error: error.message };
+            }
+        }
         const targetId = (await devtools.call('Target.getTargetInfo')).targetInfo.targetId;
         const { targetId: backgroundTestTab } = await devtools.call('Target.createTarget', { url: 'about:blank' });
         try {
@@ -301,6 +356,8 @@ try {
     if (cli.output) writeFileSync(path.resolve(cli.output), output, { flag: 'wx' });
     process.stdout.write(output);
 } finally {
+    clearTimeout(firstMemoryTimer);
+    clearInterval(memoryTimer);
     if (devtools?.ws.readyState === WebSocket.OPEN) {
         await devtools.call('Browser.close', {}, 1000).catch(() => {});
         devtools.ws.close();

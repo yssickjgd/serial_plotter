@@ -1,9 +1,92 @@
+export async function verifyLiveSerialGap(sourceId) {
+    const app = globalThis.SerialPlotter.application;
+    const source = app.serialSources.get(sourceId);
+    const view = [...app.widgets.widgets.values()].find(widget => widget.view.spectral)?.view;
+    const pair = view?.settings.pairs.find(({ x, y, visible }) => {
+        const a = view.frames.rawMappings?.[x]?.sourceId, b = view.frames.rawMappings?.[y]?.sourceId;
+        return visible && a && b && a !== b && [a, b].includes(sourceId);
+    });
+    if (!source?.connected || !pair) throw new Error('A connected second port and visible cross-source raw pair are required');
+    const channel = view.frames.rawMappings[pair.x].sourceId === sourceId ? pair.x : pair.y;
+    const other = channel === pair.x ? pair.y : pair.x;
+    const trackId = pair.id ?? `${pair.x}/${pair.y}`;
+    const painted = () => view.latencyPaint?.find(track => track.id === trackId)?.wall;
+    const rawTail = () => view.frames.latestRawTraceTime(channel);
+    const pause = time => new Promise(resolve => setTimeout(resolve, time));
+    const until = async (read, label) => {
+        const deadline = performance.now() + 10000;
+        let value;
+        while (!(value = read()) && performance.now() < deadline) await pause(20);
+        if (!value) throw new Error(label);
+        return value;
+    };
+    const runAnalysis = app.python.runAnalysis;
+    app.python.runAnalysis = async function(task, ...args) {
+        const result = await runAnalysis.call(this, task, ...args);
+        if (task.kind === 'pairSpectrum' && task.segments) result.serialGapRuns = task.segments.map(segment => segment.x.length);
+        return result;
+    };
+    const { adapter, settings } = source;
+    try {
+        await until(() => view.spectrumProgress.get(pair)?.liveGrid?.count >= 4000 && Number.isFinite(painted()),
+            'The full raw live spectrum did not become available');
+        const stream = adapter.stream;
+        const closedAt = performance.now();
+        await adapter.disconnect();
+        await pause(400);
+        const frozen = rawTail(), frozenPaint = painted(), otherStart = view.frames.latestRawTraceTime(other);
+        if (!Number.isFinite(frozen) || !Number.isFinite(frozenPaint)) throw new Error('Lost the previously observed raw pair on close');
+        const widget = [...app.widgets.widgets.values()].find(widget => widget.view === view);
+        const waiting = await until(() => {
+            const row = app.widgets.presentationLatency.summary(performance.now()).find(row => row.id === widget.id);
+            return row?.status === 'source-wait' && row.tracks.some(track => track.sources?.some(input => input.id === sourceId &&
+                input.waiting && input.connected === false)) && row.waitingSources;
+        }, 'Latency diagnostics did not identify the closed source');
+        const started = performance.now();
+        let newestDuringGap = frozenPaint;
+        while (performance.now() - started < 2000) {
+            await pause(40);
+            if (Number.isFinite(painted())) newestDuringGap = Math.max(newestDuringGap, painted());
+        }
+        const disconnectedMs = performance.now() - closedAt;
+        const otherAdvancedMs = view.frames.latestRawTraceTime(other) - otherStart;
+        if (source.connected || rawTail() !== frozen || newestDuringGap > frozen || !(otherAdvancedMs >= 1500))
+            throw new Error('The closed lane or its spectrum advanced, or the other lane did not continue');
+
+        const reconnect = performance.now();
+        await adapter.connect({ ...settings, path: settings.pythonSerialPath });
+        const recovered = await until(() => Number.isFinite(painted()) && painted() > frozen && painted(),
+            'No new paired spectrum was painted after reopening the second port');
+        const firstPaintMs = performance.now() - reconnect;
+        const gapProbeOffsetMs = 500;
+        const split = await until(() => {
+            const window = view.spectrumProgress.get(pair), spectrum = view.spectra.find(plot => plot.pair === pair);
+            if (!window?.liveGrid || !(window.bounds.first < frozen && painted() > frozen + 1000) ||
+                !(spectrum?.serialGapRuns?.length >= 2)) return null;
+            const { time, step, first, count } = window.liveGrid;
+            const index = Math.round((frozen + gapProbeOffsetMs - time) / step) - first;
+            if (index < 0 || index >= count) return null;
+            const lost = view.frames.readLiveSpectrumChannel(channel, window.liveGrid).values[index];
+            const present = view.frames.readLiveSpectrumChannel(other, window.liveGrid).values[index];
+            return Number.isNaN(lost) && Number.isFinite(present) && spectrum.serialGapRuns;
+        }, 'The reopened port did not leave a missing interval between two Welch runs');
+        if (!source.connected || !adapter.connected) throw new Error('The serial port did not reconnect');
+        return { passed: true, disconnectedMs, otherAdvancedMs, paintedAdvanceWhileDownMs: newestDuringGap - frozenPaint,
+            paintedPastClosedTailMs: newestDuringGap - frozen, firstPaintMs,
+            firstPaintAdvanceMs: recovered - frozen, continuousRunLengths: split, gapProbeOffsetMs, gapProbeMissing: true,
+            archiveStreamReused: adapter.stream === stream, waitingSources: waiting };
+    } finally {
+        app.python.runAnalysis = runAnalysis;
+        if (!source.connected) await adapter.connect({ ...settings, path: settings.pythonSerialPath });
+    }
+}
+
 export async function runInBrowser(options) {
     const S = globalThis.SerialPlotter, app = S.application;
     const { workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
         webTrial, stftWindow, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource, verifyHistory, profileOriginUs,
-        liveCapture, stftTransport, latencyMode, latencyStallWidget } = options;
+        liveCapture, stftTransport, latencyMode, latencyStallWidget, reportClearCheck, liveInteractions } = options;
     const paired = webTrial ? null : await app.python.bind(location.origin, accessCode);
     if (!webTrial && paired.engine !== engine) throw new Error('Paired backend selected ' + paired.engine);
     if (stftTransport === 'http') app.python.stftReadSocket = false;
@@ -58,7 +141,7 @@ export async function runInBrowser(options) {
     if (latencyStallWidget && (!target?.intersecting || target === controller._foregroundPresentation()))
         throw new Error('Expected a visible background widget for latency fault injection: ' + latencyStallWidget);
     if (latencyMode) controller.setLatencyMode(latencyMode);
-    const { painted, observe } = latency;
+    const { painted, observe, event } = latency;
     const samplePresentation = controller.onLatencySample;
 
     const watch = app.widgets.widgets.get(waveletId).view;
@@ -92,10 +175,10 @@ export async function runInBrowser(options) {
         name, bytes: capture.stats.rxBytes, frames: source.parser.frameCount,
         errors: source.parser.failCount ?? 0, retained: source.frames.length
     }));
-    const diagnostics = async () => {
-        const { header } = await app.python.request({ cmd: 'capture-diagnostics' });
-        const { queue, capture, sources } = header;
-        return { queue, capture, sources: Object.fromEntries(Object.entries(sources)
+    const diagnostics = async (memory = false) => {
+        const { header } = await app.python.request({ cmd: 'capture-diagnostics', memory });
+        const { queue, capture, sources, processMemory } = header;
+        return { queue, capture, processMemory, sources: Object.fromEntries(Object.entries(sources)
             .map(([id, { state, driver, capture }]) => [id, { state, driver, capture }])) };
     };
     const waitFor = async (condition, message, timeout = 10000) => {
@@ -130,9 +213,44 @@ export async function runInBrowser(options) {
         const measureStarts = inputStarts + warmup * 1000;
         const measureEnds = measureStarts + seconds * 1000;
         const inputEpoch = performance.timeOrigin + inputStarts;
-        const active = time => time >= measureStarts && time < measureEnds;
-        const presentationSamples = new Map(), sampleCosts = [], injections = [];
+        const interactions = [];
+        const measured = time => time >= measureStarts && time < measureEnds;
+        const active = time => measured(time) && !interactions.some(range => time >= range.started && time < (range.finished ?? Infinity));
+        const memoryBreakdown = [];
+        let nextMemorySample = measureStarts, pendingMemorySample;
+        const sampleMemory = async (phase, now) => {
+            const frames = app.workspaceChannels.numericSource.frames;
+            const sample = { phase, seconds: (now - measureStarts) / 1000,
+                browserHeapBytes: performance.memory?.usedJSHeapSize,
+                ...(liveInteractions && { canvasBackingEstimateBytes: [...document.querySelectorAll('canvas')]
+                    .reduce((bytes, canvas) => bytes + canvas.width * canvas.height * 4, 0) }),
+                browserSources: sources.map(([name, capture, source]) => ({
+                    name, retained: source.frames.length, captureBytes: capture.memoryUsage().usedBytes,
+                    frameBytes: source.frames.estimatedMemoryBytes, archiveBytes: capture.history.estimatedMemoryBytes
+                })),
+                workspace: { retained: frames.length, bytes: frames.estimatedMemoryBytes,
+                    sourceIndexBytes: frames.sourceHistoryBytes } };
+            try {
+                const { capture, processMemory, sources: sourceDiagnostics } = await diagnostics(true);
+                sample.backend = { capture, processMemory, ...(liveInteractions && { sources: sourceDiagnostics }) };
+            } catch (error) {
+                sample.backendError = error.message;
+            }
+            memoryBreakdown.push(sample);
+        };
+        const presentationSamples = new Map(), presentationCounts = new Map(), sampleCosts = [], panelCosts = [], injections = [];
+        const slowPaints = [], longTaskSpans = [], sourceTimeline = [];
+        let nextSourceProbe = measureStarts;
+        const heapSamples = [];
+        let nextHeapSample = measureStarts;
         if (latencyMode && latencyMode !== 'off') {
+            latency.event = function(row, kind, now, value) {
+                event.call(this, row, kind, now, value);
+                if (!active(now) || !['long-stall', 'priority-up', 'priority-down'].includes(kind)) return;
+                const id = row.widget.id;
+                if (!presentationCounts.has(id)) presentationCounts.set(id, { 'long-stall': 0, 'priority-up': 0, 'priority-down': 0 });
+                presentationCounts.get(id)[kind]++;
+            };
             latency.painted = function(widget, sample, now, ...args) {
                 const previous = this.records.get(widget);
                 const count = previous?.updates;
@@ -142,12 +260,25 @@ export async function runInBrowser(options) {
                 if (!presentationSamples.has(widget.id)) presentationSamples.set(widget.id, []);
                 presentationSamples.get(widget.id).push({ queue: row.queueDelayMs, paint: row.drawDelayMs,
                     lag: row.endToEndMs, draw: row.lastDrawMs });
+                if (liveInteractions && (row.drawDelayMs >= 160 || row.lastDrawMs >= 50))
+                    slowPaints.push({ id: widget.id, at: now, readyToPaintMs: row.drawDelayMs,
+                        queueMs: row.queueDelayMs, drawMs: row.lastDrawMs });
                 const injection = widget === target && injections.at(-1);
                 if (injection && injection.recovered == null) injection.recovered = now;
             };
             controller.onLatencySample = function() {
+                const started = performance.now();
                 samplePresentation?.();
-                if (active(performance.now())) sampleCosts.push(this.latencySampleMs);
+                const now = performance.now();
+                if (liveInteractions && measured(now) && !document.getElementById('workspace-latency').hidden)
+                    panelCosts.push(now - started);
+                if (!active(now)) return;
+                sampleCosts.push(this.latencySampleMs);
+                if (now >= nextHeapSample) {
+                    nextHeapSample = now + 5000;
+                    const bytes = performance.memory?.usedJSHeapSize;
+                    if (Number.isFinite(bytes)) heapSamples.push({ seconds: (now - measureStarts) / 1000, bytes });
+                }
             };
             // The fault only delays the regular due time. Input, result generation
             // and the priority path are identical to an uninjected run.
@@ -165,8 +296,9 @@ export async function runInBrowser(options) {
         const workspaceExchanges = [], currentExchanges = new Map(), serialReadyLagMs = [[], []];
         const browserWorkerEntries = [], workspaceSourceCounts = new Map();
         const xyPrepareMs = [], xyLagMs = [], stftReads = [], stftReplies = new Map(), stftReadyToPaintMs = [];
+        const xyStageSamples = [], xyMeasured = new WeakSet();
         const stftSocket = { turnaround: [], replyToBrowser: [], server: [], fallback: 0 };
-        let xyPainted = NaN, xyUpdates = 0, fetchProfile, resourceNumber = 0;
+        let xyPainted = NaN, xyUpdates = 0, xySelection, xyExactInput, fetchProfile, resourceNumber = 0;
         for (const { view, restore, timings } of waveformStages) {
             for (const [method, label] of Object.entries({ _renderFrame: 'frame', _collectWindowSeries: 'read',
                 _prepareTracePoints: 'simplify', _drawTrace2D: 'trace2d', _drawGrid2D: 'grid2d', _drawXAxisLabels: 'xLabels',
@@ -214,19 +346,48 @@ export async function runInBrowser(options) {
             if (xy) {
                 xy.updateSpectra = function(...args) {
                     const before = this.spectrumRequest, started = performance.now();
-                    const result = xyUpdate.apply(this, args);
-                    if (active(started) && this.spectrumRequest && this.spectrumRequest !== before)
-                        xyPrepareMs.push(performance.now() - started);
-                    return result;
+                    if (!active(started)) return xyUpdate.apply(this, args);
+                    xySelection = { started };
+                    try {
+                        return xyUpdate.apply(this, args);
+                    } finally {
+                        xySelection = null;
+                        if (this.spectrumRequest && this.spectrumRequest !== before) xyPrepareMs.push(performance.now() - started);
+                    }
                 };
                 xy.renderNow = function(...args) {
                     const before = this.completedDraws, result = xyRender.apply(this, args);
-                    if (this.completedDraws !== before && active(performance.now())) {
+                    const paintedAt = performance.now();
+                    if (this.completedDraws !== before && active(paintedAt)) {
                         const times = this.spectra.filter(spectrum => spectrum.blocks >= 2).map(spectrum => {
                             const window = this.spectrumProgress.get(spectrum.pair);
                             if (!window) return NaN;
+                            const timing = spectrum.benchmarkTiming;
+                            if (timing && !xyMeasured.has(timing) && Number.isFinite(window.bounds.last)) {
+                                xyMeasured.add(timing);
+                                const { selectedAt, requestedAt, receivedAt, rawEnds, gridEnd, path, worker, runs, exactInput } = timing;
+                                const windowEnd = window.bounds.last, rawEnd = rawEnds.get(spectrum.pair);
+                                const plotClock = time => this.frames === app.workspaceChannels.numericSource.frames
+                                    ? app.workspaceChannels.plotTime(time) : time;
+                                const wallRequested = plotClock(performance.timeOrigin + requestedAt);
+                                if (exactInput) xyExactInput = exactInput;
+                                xyStageSamples.push({ path,
+                                    inputAgeAtSelectionMs: plotClock(performance.timeOrigin + selectedAt) - windowEnd,
+                                    rawPairAgeAtRequestMs: wallRequested - rawEnd,
+                                    rawPairAheadOfWindowMs: rawEnd - windowEnd,
+                                    rawPairAheadOfGridMs: rawEnd - gridEnd,
+                                    gridAheadOfWindowMs: gridEnd - windowEnd,
+                                    selectionToRequestMs: requestedAt - selectedAt,
+                                    workspaceSnapshotMs: worker.workspaceSnapshotMs,
+                                    workerPairingMs: worker.pairingMs, workerFftMs: worker.fftMs,
+                                    requestToReceiveMs: receivedAt - requestedAt,
+                                    fftFinishedToReceiveMs: performance.timeOrigin + receivedAt - worker.fftFinishedAtMs,
+                                    receiveToPaintMs: paintedAt - receivedAt,
+                                    windowEndToPaintMs: plotClock(performance.timeOrigin + paintedAt) - windowEnd,
+                                    unpairedPoints: window.count - spectrum.samples, continuousRuns: runs });
+                            }
                             const nativeEnd = window.bounds.nativeEnds?.[0];
-                            if (nativeEnd === undefined) return window.bounds.last;
+                            if (nativeEnd === undefined) return spectrum.lastPairedTime ?? window.bounds.last;
                             const event = S.AnalysisSamples.nativeChannelEvents(this.frames, window.pair.x)?.at(nativeEnd - 1);
                             return event?.traceTime ?? event?.timestamp;
                         }).filter(Number.isFinite);
@@ -295,6 +456,16 @@ export async function runInBrowser(options) {
             const collect = task.kind === 'workspace-sync' && task.operation === 'collect';
             const profile = collect && currentExchanges.get(task.key);
             const started = performance.now();
+            const selection = task.kind === 'pairSpectrum' ? xySelection : null;
+            if (selection && !selection.rawEnds) {
+                const frames = xy.frames;
+                selection.rawEnds = new Map(xy.settings.pairs.filter(pair => pair.visible).map(pair => [pair,
+                    Math.min(frames.latestRawTraceTime?.(pair.x), frames.latestRawTraceTime?.(pair.y))]));
+                selection.gridEnd = frames.timestampAt(frames.length - 1);
+            }
+            const requestedAt = selection ? performance.now() : null;
+            const inputPath = selection && (task.workspaceRead ? 'backend-workspace-read' :
+                task.workspacePair ? 'browser-workspace-snapshot' : 'browser-paired-segments');
             const stft = workerProfile && task.kind === 'spectrogram-read' && active(started)
                 ? { started, live: Number.isFinite(task.latestFirst) } : null;
             if (profile) {
@@ -314,7 +485,7 @@ export async function runInBrowser(options) {
                     (source.captureRead ? source.captureRead.end - source.captureRead.first : 0), 0) : 0;
             try {
                 fetchProfile = stft || profile;
-                const work = runAnalysis.call(this, task, ...args);
+                const work = runAnalysis.call(this, selection ? { ...task, profileSpectrum: true } : task, ...args);
                 fetchProfile = null;
                 const reply = await work;
                 if (stft) {
@@ -324,6 +495,13 @@ export async function runInBrowser(options) {
                         stftReplies.set(task.latestFirst, stft.replied);
                 }
                 referencedFrames += direct || 0;
+                if (selection && reply.spectrumTiming) {
+                    reply.benchmarkTiming = { selectedAt: selection.started, requestedAt, receivedAt: performance.now(),
+                        rawEnds: selection.rawEnds, gridEnd: selection.gridEnd, path: inputPath, worker: reply.spectrumTiming,
+                        runs: task.segments?.length,
+                        ...(task.segments && requestedAt >= measureEnds - 2000 &&
+                            { exactInput: { task, values: reply[task.view].slice(), blocks: reply.blocks } }) };
+                }
                 return reply;
             } catch (error) {
                 if (direct && error.code === 'workspace-capture-stale') staleReferences++;
@@ -437,11 +615,14 @@ export async function runInBrowser(options) {
             return returned;
         };
         observer = new PerformanceObserver(list => {
-            for (const entry of list.getEntries()) if (active(entry.startTime)) {
-                longTasks.push(entry.duration);
-                if (Number.isFinite(profileOriginUs)) profiledLongTasks.push({
-                    startUs: profileOriginUs + entry.startTime * 1000, durationUs: entry.duration * 1000
-                });
+            for (const entry of list.getEntries()) {
+                if (liveInteractions && measured(entry.startTime)) longTaskSpans.push({ start: entry.startTime, duration: entry.duration });
+                if (active(entry.startTime)) {
+                    longTasks.push(entry.duration);
+                    if (Number.isFinite(profileOriginUs)) profiledLongTasks.push({
+                        startUs: profileOriginUs + entry.startTime * 1000, durationUs: entry.duration * 1000
+                    });
+                }
             }
         });
         observer.observe({ type: 'longtask' });
@@ -450,8 +631,17 @@ export async function runInBrowser(options) {
                 deliveredPcm = pcm.dataEngine.pcmSource.parser.frameCount;
                 if (deliveredPcm === sourceBlocks * pcmBlock) completeInput();
             }
+            if (liveInteractions && measured(now) && now >= nextSourceProbe) {
+                sourceTimeline.push({ seconds: (now - measureStarts) / 1000, paused: app.service.paused,
+                    sources: counters().map(({ frames, errors }) => ({ frames, errors })) });
+                nextSourceProbe = now + 5000;
+            }
             // Count time spent displaying a stale cell, including transport and page backlog.
             if (active(now)) {
+                if (workerProfile && now >= nextMemorySample && !pendingMemorySample) {
+                    nextMemorySample = now + 60000;
+                    pendingMemorySample = sampleMemory('steady', now).finally(() => { pendingMemorySample = null; });
+                }
                 if (!initial) {
                     initial = counters();
                     initialFftDraws = fftView.completedSpectrumDraws;
@@ -468,7 +658,9 @@ export async function runInBrowser(options) {
                 inputLagMs.push(1000 * (newestOrdinal(now) - deliveredPcm + 1) / pcmRate);
                 const newestTime = liveCapture ? performance.timeOrigin + now :
                     inputEpoch + 1000 * newestOrdinal(now) / pcmRate;
-                if (Number.isFinite(xyPainted)) xyLagMs.push(Math.max(0, newestTime - xyPainted));
+                const workspaceTime = app.workspaceChannels.plotTime(newestTime);
+                const xyTime = xy?.frames === app.workspaceChannels.numericSource.frames ? workspaceTime : newestTime;
+                if (Number.isFinite(xyPainted)) xyLagMs.push(Math.max(0, xyTime - xyPainted));
                 if (workerProfile) serialReadyLagMs.forEach((values, i) => {
                     const { frames } = sources[i][2];
                     const received = frames.timestampAt(frames.length - 1);
@@ -485,20 +677,85 @@ export async function runInBrowser(options) {
                         item.workerFallbacks = fallbacks - item.firstWorkerFallbacks;
                     }
                     const last = view.frames.sourceTimeBounds?.(view._workspaceTimeChannels())?.last;
-                    if (Number.isFinite(last)) synchronizedMs.push(Math.max(0, newestTime - last));
+                    if (Number.isFinite(last)) synchronizedMs.push(Math.max(0, workspaceTime - last));
                     const painted = view._drawState?.aligned?.last;
-                    if (Number.isFinite(painted)) paintedMs.push(Math.max(0, newestTime - painted));
-                    if (Number.isFinite(lastSample)) sampleLagMs.push(Math.max(0, newestTime - lastSample));
+                    if (Number.isFinite(painted)) paintedMs.push(Math.max(0, workspaceTime - painted));
+                    if (Number.isFinite(lastSample)) sampleLagMs.push(Math.max(0, workspaceTime - lastSample));
                 }
                 fftDraws = fftView.completedSpectrumDraws - initialFftDraws;
             }
             frameHandle = requestAnimationFrame(probe);
         }
         frameHandle = requestAnimationFrame(probe);
+        async function exerciseWorkspace() {
+            const widget = controller.widgets.get(mixedViews[0].id), view = widget.view;
+            const panel = document.getElementById('workspace-latency');
+            const toggle = document.getElementById('workspace-latency-toggle');
+            const paintTime = () => view._drawState?.aligned?.last ?? -Infinity;
+            const bounds = () => sources.map(([, , source]) => {
+                const frames = source.frames;
+                return { rows: frames.length, first: frames.timestampAt(0), last: frames.timestampAt(frames.length - 1) };
+            });
+            const fractions = seconds >= 180 ? [1 / 6, 1 / 2, 5 / 6] : [.4];
+            for (const fraction of fractions) {
+                await new Promise(resolve => setTimeout(resolve, Math.max(0, measureStarts + seconds * fraction * 1000 - performance.now())));
+                const check = { started: performance.now(), before: bounds() };
+                interactions.push(check);
+                const panelWasHidden = panel.hidden;
+                const activeWidget = app.workspace.activeId, selected = [...app.workspace.selectedIds];
+                const pausedTotal = () => app.workspaceChannels.pauses.at(-1)?.total ?? 0;
+                const pausedBefore = pausedTotal();
+                try {
+                    if (panelWasHidden) toggle.click();
+                    const beforeFocus = paintTime(), focus = performance.now();
+                    if (!app.workspace.fitWidget(widget.id, true)) throw new Error('Could not focus the active multi-source waveform');
+                    await waitFor(() => paintTime() > beforeFocus, 'No new waveform appeared while focused');
+                    check.focusToPaintMs = performance.now() - focus;
+                    await new Promise(resolve => setTimeout(resolve, 800));
+                    if (!app.workspace.fitWidget(widget.id, true)) throw new Error('Could not return to the workspace overview');
+                    await waitFor(() => visible() === widgetNames.length, 'The overview did not restore all controls');
+                    const beforePause = paintTime();
+                    document.getElementById('btn-pause').click();
+                    await new Promise(resolve => setTimeout(resolve, 300));
+                    const pausedCounts = counters().map(source => source.frames);
+                    await new Promise(resolve => setTimeout(resolve, 650));
+                    if (counters().some((source, index) => source.frames !== pausedCounts[index]))
+                        throw new Error('Retained sample counts changed during the interaction pause');
+                    const past = Math.floor(view.frames.length / 2);
+                    if (!view.jumpToFrame(past) || !(paintTime() < beforePause))
+                        throw new Error('Could not paint retained waveform history during capture');
+                    const resumed = performance.now();
+                    document.getElementById('btn-pause').click();
+                    await waitFor(() => view.vp.time.autoFollow && paintTime() > beforePause &&
+                        counters().every((source, index) => source.frames > pausedCounts[index]), 'The live inputs or waveform did not advance after resuming');
+                    check.resumeToPaintMs = performance.now() - resumed;
+                    check.passed = true;
+                } catch (error) {
+                    check.passed = false;
+                    check.error = error.message;
+                } finally {
+                    if (app.workspace.focusState?.id === widget.id) app.workspace.fitWidget(widget.id);
+                    app.workspace._select(selected);
+                    app.workspace.activate(activeWidget);
+                    if (app.service.paused) document.getElementById('btn-pause').click();
+                    if (panelWasHidden && !panel.hidden) toggle.click();
+                    if (!view.vp.time.autoFollow) view.followLatest();
+                    await new Promise(resolve => setTimeout(resolve, 250));
+                    check.after = bounds();
+                    check.removedFromPlotClockMs = pausedTotal() - pausedBefore;
+                    check.finished = performance.now();
+                    previousFrame = undefined;
+                }
+            }
+        }
+        const interactionWork = liveInteractions && exerciseWorkspace();
         let scheduledSerialBytes;
         if (worker) worker.postMessage({ start: inputEpoch });
         else if (!liveCapture) ({ scheduledSerialBytes } = await benchmarkRequest('start', { epochMs: inputEpoch }));
         await new Promise(resolve => setTimeout(resolve, measureEnds - performance.now()));
+        await interactionWork;
+        const steadySeconds = seconds - interactions.reduce((total, range) =>
+            total + Math.max(0, Math.min(range.finished, measureEnds) - range.started) / 1000, 0);
         if (!liveCapture) await Promise.race([inputComplete, new Promise(resolve => setTimeout(resolve, 1000))]);
         if (scheduledSerialBytes) {
             const receivedAllSerial = () => counters().slice(0, 2)
@@ -526,8 +783,12 @@ export async function runInBrowser(options) {
         while (!stream.columns.has(probeStart) && performance.now() < ready)
             await new Promise(resolve => requestAnimationFrame(resolve));
         const probeColumn = stream.columns.get(probeStart);
-        if (!probeColumn) throw new Error('The end-of-input STFT probe did not arrive');
+        if (!probeColumn && !liveInteractions) throw new Error('The end-of-input STFT probe did not arrive');
         const finalCounters = counters(), finalPcm = deliveredPcm;
+        if (workerProfile) {
+            await pendingMemorySample;
+            await sampleMemory('end-of-measurement', performance.now());
+        }
         const hardware = liveCapture ? await diagnostics() : null;
 
         const summary = values => {
@@ -540,17 +801,17 @@ export async function runInBrowser(options) {
         const presentationEvents = latency.events().filter(event => active(event.at));
         const presentation = latencyMode && { mode: latencyMode, target: latencyStallWidget, injections: injections.length,
             recoveryMs: summary(injections.map(event => event.recovered - event.started)),
-            monitorMs: summary(sampleCosts),
+            monitorMs: summary(sampleCosts), panelMs: summary(panelCosts), heapSamples,
             widgets: widgetNames.map(id => {
                 const samples = presentationSamples.get(id) ?? [];
                 const row = currentPresentation.find(widget => widget.id === id);
-                const events = presentationEvents.filter(event => event.widgetId === id);
-                return { id, title: row?.title, effectiveRate: samples.length / seconds,
+                const counts = presentationCounts.get(id);
+                return { id, title: row?.title, effectiveRate: samples.length / steadySeconds,
                     queueMs: summary(samples.map(point => point.queue)), readyToPaintMs: summary(samples.map(point => point.paint)),
                     endToEndMs: summary(samples.map(point => point.lag)), drawMs: summary(samples.map(point => point.draw)),
                     maxWaitMs: row?.maxWaitMs, status: row?.status, tracks: row?.tracks,
-                    longStalls: events.filter(event => event.kind === 'long-stall').length,
-                    promotions: events.filter(event => event.kind === 'priority-up').length };
+                    longStalls: counts?.['long-stall'] ?? 0,
+                    promotions: counts?.['priority-up'] ?? 0, demotions: counts?.['priority-down'] ?? 0 };
             }), events: presentationEvents };
         const profileStart = performance.timeOrigin + measureStarts;
         const profileEnd = performance.timeOrigin + measureEnds;
@@ -584,7 +845,26 @@ export async function runInBrowser(options) {
                 responseToBodyCallbackMs: stage((read, resource) => read.bodyDelivered - resource?.responseEnd),
                 decodeToResultMs: stage(read => read.replied - read.bodyDelivered) };
         };
-        let xyProbe;
+        let xyProbe, xyVerification;
+        if (xyExactInput) {
+            const { task, values, blocks } = xyExactInput;
+            const expected = S.pairSpectrum(task.segments, task.options);
+            const bins = expected[task.view];
+            if (expected.blocks !== blocks || bins.length !== values.length)
+                throw new Error('Lissajous Worker and direct calculation returned different spectrum sizes or block counts');
+            let maxError = 0, verifiedBins = 0;
+            for (let i = 0; i < bins.length; i++) {
+                const predicted = bins[i], observed = values[i];
+                if (Number.isNaN(predicted) && Number.isNaN(observed)) continue;
+                const difference = Math.abs(predicted - observed);
+                const error = task.view === 'phase' ? Math.min(difference, Math.abs(difference - 2 * Math.PI)) : difference;
+                if (!Number.isFinite(error) || error > 1e-9 * Math.max(1, Math.abs(predicted)))
+                    throw new Error(`Lissajous ${task.view} bin ${i} differs between Worker and direct FFT: ${observed} / ${predicted}`);
+                maxError = Math.max(maxError, error);
+                verifiedBins++;
+            }
+            xyVerification = { bins: bins.length, verifiedBins, maxError, blocks, runLengths: task.segments.map(({ x }) => x.length) };
+        }
         if (xy) {
             const sample = () => {
                 xy.resetSpectrum();
@@ -595,14 +875,19 @@ export async function runInBrowser(options) {
             xyProbe = sample();
             const frames = xy.frames, originalCopy = frames.copyChannel;
             if (frames.sourceHistories?.size && originalCopy && !Object.hasOwn(frames, 'copyChannel')) {
-                frames.copyChannel = (channel, start, end) => Float64Array.from({ length: end - start },
-                    (_, index) => frames.getValue(channel, start + index));
+                const wasPaused = xy.isPaused;
+                xy.setPaused(true);
                 try {
+                    const historical = sample();
+                    frames.copyChannel = (channel, start, end) => Float64Array.from({ length: end - start },
+                        (_, index) => frames.getValue(channel, start + index));
                     const scalar = sample();
-                    if (!xyProbe.some(result => result.blocks >= 2) || JSON.stringify(scalar) !== JSON.stringify(xyProbe))
+                    if (!historical.some(result => result.blocks >= 2) || JSON.stringify(scalar) !== JSON.stringify(historical))
                         throw new Error('Lissajous bulk and scalar spectrum values differ on the same retained window');
+                    xyVerification = { ...xyVerification, historicalScalarExact: true };
                 } finally {
                     delete frames.copyChannel;
+                    xy.setPaused(wasPaused);
                 }
             }
         }
@@ -653,81 +938,122 @@ export async function runInBrowser(options) {
             pausedWavelet.history = readPaused(jumped);
         }
         let history;
-        if (verifyHistory) {
-            if (webTrial || !mixedViews.length) throw new Error('History check requires a bound multi-source waveform');
-            const { id, view } = mixedViews[0];
-            app.widgets.activate(id);
-            if (!app.service.paused) document.getElementById('btn-pause').click();
-            const timeout = performance.now() + 10000;
-            while (!app.tools.canNavigate() && performance.now() < timeout)
-                await new Promise(resolve => requestAnimationFrame(resolve));
-            const widget = app.widgets.widgets.get(id), frames = widget.source.frames;
-            const channel = widget.settings.channels.findIndex(item => item?.visible);
-            let index = Math.floor(frames.length / 2), value;
-            while (index < frames.length && !Number.isFinite(value = frames.getValue(channel, index))) index++;
-            const time = frames.timestampAt(index);
-            if (!app.tools.canNavigate() || !Number.isFinite(time) || !view.jumpToFrame(index))
-                throw new Error('Could not open retained waveform history');
-            if (!(view._drawState?.aligned?.first <= time && time <= view._drawState?.aligned?.last))
-                throw new Error('Paused waveform did not paint the requested time');
-            app.tools.syncSources({ referenceId: id });
-            app.tools.selectedChannels = new Set([channel]);
-            document.getElementById('monitor-search-query').value = String(S.transformChannelValue(value, widget.settings.channels[channel]));
-            document.getElementById('monitor-search-tolerance').value = '0';
-            if (!await app.tools.requestSearch()) throw new Error('Paused waveform search did not find a retained sample');
-            const retained = widget.source.frames, position = retained.indexAtTimeBoundary(time);
-            const options = { timestamps: true, syncStates: true };
-            const row = S.synchronizedCsvRow(retained, [channel], position, options);
-            const csv = await app.python.runAnalysis({ kind: 'workspace-sync', operation: 'workspace-csv',
-                key: retained.backendWorkspaceKey, token: retained.backendCursor.token, head: retained.head,
-                start: position, end: position + 1, indices: [channel], ...options });
-            if (csv !== row || retained.getValue(channel, position) !== value)
-                throw new Error('Retained value and backend CSV disagree');
-            history = { waveform: id, retainedRows: retained.length, searchedChannel: channel + 1,
-                historicalViewport: true, searchMatch: true, csvExact: true };
-        }
-        let hardwareChecks;
-        if (liveCapture) {
-            if (pcm.dataEngine.pcmSource.sampleRate.rate !== pcmRate ||
-                finalCounters.some(({ frames }, index) => frames <= initial[index].frames))
-                throw new Error('Expected both serial inputs and the negotiated 48 kHz PCM input to advance');
-            const beforePause = counters().map(source => source.frames);
-            await new Promise(resolve => setTimeout(resolve, 650));
-            if (counters().some((source, index) => source.frames !== beforePause[index]))
-                throw new Error('Samples entered the retained buffers during manual pause');
-            const mix = mixedViews[0].view;
-            const beforeColumn = watch.waveletDrawSnapshot?.lastColumnEnd ?? -Infinity;
-            const beforeTime = mix._drawState?.aligned?.last ?? -Infinity;
-            const resume = performance.now();
-            document.getElementById('btn-pause').click();
-            await waitFor(() => counters().every((source, index) => source.frames > beforePause[index]) &&
-                watch.waveletDrawSnapshot?.result?.stft && watch.waveletDrawSnapshot.lastColumnEnd > beforeColumn &&
-                mix._drawState?.aligned?.last > beforeTime,
-            'Sources or plots did not resume after pausing');
-            const resumedMs = performance.now() - resume;
-            const liveDraws = mix.completedDraws, last = mix._drawState.aligned.last;
-            if (!mix.jumpToFrame(Math.floor(mix.frames.length / 2))) throw new Error('Could not move the live waveform into history');
-            await waitFor(() => !mix.vp.time.autoFollow && mix.completedDraws > liveDraws && mix._drawState?.aligned?.last < last,
-                'Could not paint the live waveform history');
-            const live = performance.now();
-            const previous = mix.completedDraws;
-            mix.followLatest();
-            await waitFor(() => mix.vp.time.autoFollow && mix.completedDraws > previous &&
-                mix._drawState?.traces?.some(trace => trace.points.length), 'The live waveform did not redraw after returning to the latest point');
-            const followLatestMs = performance.now() - live;
-            const oldEpoch = app.service.epoch, clear = performance.now();
-            document.getElementById('btn-clear').click();
-            await waitFor(() => app.service.epoch !== oldEpoch && counters().every(source => source.frames > 0) &&
-                watch.waveletDrawSnapshot?.result?.stft && mix._drawState?.traces?.some(trace => trace.points.length),
-            'Plots did not recover after clearing capture buffers');
-            hardwareChecks = { diagnostics: hardware, pausePreservedCounters: true, resumedMs,
-                followLatestMs, clearToPaintMs: performance.now() - clear };
+        const hardwareChecks = liveCapture ? { diagnostics: hardware } : undefined;
+        const liveColumnBeforeHistory = watch.waveletDrawSnapshot?.lastColumnEnd ?? -Infinity;
+        const verifyRetainedCapture = async () => {
+            if (verifyHistory) {
+                if (webTrial || !mixedViews.length) throw new Error('History check requires a bound multi-source waveform');
+                const { id, view } = mixedViews[0];
+                app.widgets.activate(id);
+                if (!app.service.paused) document.getElementById('btn-pause').click();
+                const timeout = performance.now() + 10000;
+                while (!app.tools.canNavigate() && performance.now() < timeout)
+                    await new Promise(resolve => requestAnimationFrame(resolve));
+                const widget = app.widgets.widgets.get(id), frames = widget.source.frames;
+                const channel = widget.settings.channels.findIndex(item => item?.visible);
+                let index = Math.floor(frames.length / 2), value;
+                while (index < frames.length && !Number.isFinite(value = frames.getValue(channel, index))) index++;
+                const time = frames.timestampAt(index);
+                if (!app.tools.canNavigate() || !Number.isFinite(time) || !view.jumpToFrame(index))
+                    throw new Error('Could not open retained waveform history');
+                if (!(view._drawState?.aligned?.first <= time && time <= view._drawState?.aligned?.last))
+                    throw new Error('Paused waveform did not paint the requested time');
+                app.tools.syncSources({ referenceId: id });
+                app.tools.selectedChannels = new Set([channel]);
+                document.getElementById('monitor-search-query').value = String(S.transformChannelValue(value, widget.settings.channels[channel]));
+                document.getElementById('monitor-search-tolerance').value = '0';
+                if (!await app.tools.requestSearch()) throw new Error('Paused waveform search did not find a retained sample');
+                const retained = widget.source.frames, position = retained.indexAtTimeBoundary(time);
+                const options = { timestamps: true, syncStates: true };
+                const row = S.synchronizedCsvRow(retained, [channel], position, options);
+                const csv = await app.python.runAnalysis({ kind: 'workspace-sync', operation: 'workspace-csv',
+                    key: retained.backendWorkspaceKey, token: retained.backendCursor.token, head: retained.head,
+                    start: position, end: position + 1, indices: [channel], ...options });
+                if (csv !== row || retained.getValue(channel, position) !== value)
+                    throw new Error('Retained value and backend CSV disagree');
+                history = { waveform: id, retainedRows: retained.length, searchedChannel: channel + 1,
+                    historicalViewport: true, searchMatch: true, csvExact: true };
+            }
+            if (liveCapture) {
+                if (pcm.dataEngine.pcmSource.sampleRate.rate !== pcmRate ||
+                    finalCounters.some(({ frames }, index) => frames <= initial[index].frames))
+                    throw new Error('Expected both serial inputs and the negotiated 48 kHz PCM input to advance');
+            }
+            if (liveCapture && verifyHistory) {
+                const beforePause = counters().map(source => source.frames);
+                await new Promise(resolve => setTimeout(resolve, 650));
+                if (counters().some((source, index) => source.frames !== beforePause[index]))
+                    throw new Error('Samples entered the retained buffers during manual pause');
+                const mix = mixedViews[0].view;
+                const beforeColumn = liveColumnBeforeHistory;
+                const beforeTime = mix._drawState?.aligned?.last ?? -Infinity;
+                const stftHistoryOrdinal = watch.historyOrdinal;
+                const resume = performance.now();
+                document.getElementById('btn-pause').click();
+                // Searching can move the spectrogram to a retained time. Capture resumes
+                // independently of that view, so return it to live before timing new columns.
+                if (stftHistoryOrdinal != null) watch.followLatest();
+                try {
+                    await waitFor(() => counters().every((source, index) => source.frames > beforePause[index]) &&
+                        watch.waveletDrawSnapshot?.result?.stft && watch.waveletDrawSnapshot.lastColumnEnd > beforeColumn &&
+                        mix._drawState?.aligned?.last > beforeTime,
+                    'Sources or plots did not resume after pausing');
+                } catch (error) {
+                    const stft = watch.spectrogram;
+                    throw new Error(error.message + ': ' + JSON.stringify({ beforePause,
+                        frames: counters().map(source => source.frames), beforeColumn,
+                        column: watch.waveletDrawSnapshot?.lastColumnEnd, beforeTime, time: mix._drawState?.aligned?.last,
+                        stft: { paused: watch.isPaused, showing: watch.showingStft, rawSamples: watch.frames.length,
+                            error: stft.error, message: stft.message, pending: Boolean(stft.request),
+                            requested: stft.requestedWindow?.eligibleColumnEnd, ready: stft.liveProgress?.position,
+                            columns: stft.stream?.columns.size } }));
+                }
+                const resumedMs = performance.now() - resume;
+                const liveDraws = mix.completedDraws, last = mix._drawState.aligned.last;
+                if (!mix.jumpToFrame(Math.floor(mix.frames.length / 2))) throw new Error('Could not move the live waveform into history');
+                await waitFor(() => !mix.vp.time.autoFollow && mix.completedDraws > liveDraws && mix._drawState?.aligned?.last < last,
+                    'Could not paint the live waveform history');
+                const live = performance.now();
+                const previous = mix.completedDraws;
+                mix.followLatest();
+                await waitFor(() => mix.vp.time.autoFollow && mix.completedDraws > previous &&
+                    mix._drawState?.traces?.some(trace => trace.points.length), 'The live waveform did not redraw after returning to the latest point');
+                const followLatestMs = performance.now() - live;
+                Object.assign(hardwareChecks, { pausePreservedCounters: true, resumedMs, followLatestMs,
+                    stftFollowedLatestAfterHistory: stftHistoryOrdinal != null });
+                if (workerProfile) await sampleMemory('before-clear', performance.now());
+                const oldEpoch = app.service.epoch, clear = performance.now();
+                document.getElementById('btn-clear').click();
+                try {
+                    await waitFor(() => app.service.epoch !== oldEpoch && counters().every(source => source.frames > 0) &&
+                        watch.waveletDrawSnapshot?.result?.stft && mix._drawState?.traces?.some(trace => trace.points.length),
+                    'Plots did not recover after clearing capture buffers');
+                    hardwareChecks.clearToPaintMs = performance.now() - clear;
+                } catch (error) {
+                    if (!reportClearCheck) throw error;
+                    hardwareChecks.clearCheckError = error.message;
+                    hardwareChecks.afterClear = { epochAdvanced: app.service.epoch !== oldEpoch, counters: counters(),
+                        stftReady: Boolean(watch.waveletDrawSnapshot?.result?.stft),
+                        waveformReady: Boolean(mix._drawState?.traces?.some(trace => trace.points.length)),
+                        spectrogramStatus: watch.spectrogram.error || watch.spectrogram.message || null };
+                }
+                if (workerProfile) await sampleMemory('after-clear', performance.now());
+            }
+        };
+        try {
+            await verifyRetainedCapture();
+        } catch (error) {
+            if (!liveInteractions) throw error;
+            hardwareChecks.historyOrResumeError = error.message;
+            hardwareChecks.afterHistory = await diagnostics().catch(probeError => ({ error: probeError.message }));
+            if (app.service.paused) document.getElementById('btn-pause').click();
         }
         return {
-            requestedEngine: engine, plottedEngine: expected, updates, steadySeconds: seconds,
-            effectiveUpdatesPerSecond: updates / seconds, lastCellLagMs: summary(lags), windowTailLagMs: summary(tailLags),
-            publishedColumnsPerSecond: publishedColumns / seconds,
-            coefficientProbe: { first: probeStart, magnitudes: Array.from(probeColumn.magnitude), phases: Array.from(probeColumn.phase) },
+            requestedEngine: engine, plottedEngine: expected, updates, steadySeconds,
+            effectiveUpdatesPerSecond: updates / steadySeconds, lastCellLagMs: summary(lags), windowTailLagMs: summary(tailLags),
+            publishedColumnsPerSecond: publishedColumns / steadySeconds,
+            coefficientProbe: probeColumn ? { first: probeStart, magnitudes: Array.from(probeColumn.magnitude),
+                phases: Array.from(probeColumn.phase) } : null,
             pausedWavelet, history,
             wavelet: { ...latest, maxColumnCoverage, firstNearFullWindowMs, steadyColumnCoverage,
                 interiorMissingColumns: summary(interiorMissingColumns), unavailableRightColumns: summary(unavailableRightColumns),
@@ -737,7 +1063,23 @@ export async function runInBrowser(options) {
                 serverHandlingMs: summary(serverHandlingMs), replyTransitMs: summary(replyTransitMs), paintMs: summary(paintMs) },
             animationIntervalMs: summary(frameGaps), longTaskMs: summary(longTasks), fftDraws,
             ...(xy && { lissajous: { prepareMs: summary(xyPrepareMs), sampleLagMs: summary(xyLagMs),
-                effectiveUpdatesPerSecond: xyUpdates / seconds, probe: xyProbe } }),
+                effectiveUpdatesPerSecond: xyUpdates / steadySeconds, probe: xyProbe, verification: xyVerification,
+                stages: Object.fromEntries([...new Set(xyStageSamples.map(({ path }) => path))].map(path => {
+                    const matching = xyStageSamples.filter(sample => sample.path === path);
+                    return [path, Object.fromEntries(Object.keys(matching[0]).filter(key => key !== 'path')
+                        .map(key => [key, summary(matching.map(sample => sample[key]))]))];
+                })) } }),
+            ...(workerProfile && { memoryBreakdown }),
+            ...(liveInteractions && { sourceTimeline, interactions: interactions.map(({ started, finished, ...check }) =>
+                ({ seconds: (started - measureStarts) / 1000, durationMs: finished - started, ...check })),
+                slowPaints: slowPaints.sort((a, b) => b.readyToPaintMs - a.readyToPaintMs).slice(0, 15).map(paint => ({
+                    ...paint, at: paint.at - measureStarts,
+                    longTasks: longTaskSpans.filter(task => task.start <= paint.at && task.start + task.duration >= paint.at - paint.readyToPaintMs)
+                        .map(task => ({ start: task.start - measureStarts, duration: task.duration })),
+                    workspaceExchanges: workspaceExchanges.filter(exchange => exchange.started <= paint.at &&
+                        exchange.finished >= paint.at - paint.readyToPaintMs)
+                        .map(exchange => ({ start: exchange.started - measureStarts, duration: exchange.finished - exchange.started }))
+                })) }),
             ...(workerProfile && { waveformStages: Object.fromEntries(waveformStages.map(({ id, timings }) =>
                 [id, Object.fromEntries(Object.entries(timings).map(([stage, values]) => [stage,
                     { ...summary(values), total: values.reduce((sum, value) => sum + value, 0) }]))])) }),
@@ -754,7 +1096,7 @@ export async function runInBrowser(options) {
                         collectSeriesMs: summary(item.collectSeriesMs), prepareLiveFrameMs: summary(item.prepareLiveFrameMs),
                         publishToDrawMs: summary(item.publishToDrawMs), replyToDrawMs: summary(item.replyToDrawMs),
                         stalePreparedDraws: item.stalePreparedDraws,
-                        effectiveUpdatesPerSecond: item.updates / seconds,
+                        effectiveUpdatesPerSecond: item.updates / steadySeconds,
                         workerPaints: item.workerPaints, workerFallbacks: item.workerFallbacks })
                 })),
                 ...(workerProfile && { exchanges: workspaceExchanges.length,
@@ -794,6 +1136,7 @@ export async function runInBrowser(options) {
     } finally {
         latency.painted = painted;
         latency.observe = observe;
+        latency.event = event;
         controller.onLatencySample = samplePresentation;
         worker?.terminate();
         if (frameHandle !== undefined) cancelAnimationFrame(frameHandle);
