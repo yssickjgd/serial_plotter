@@ -84,6 +84,17 @@ class CaptureMemoryBudget {
             extra += source.frames.estimateAppendMemory(count, byteLength, frameLength, numeric ? parser.channelsCount : 0) + byteLength * 2;
         }
         extra += this.service.dataEngine?.estimateReceiveMemory(byteLength) ?? 0;
+        const evictions = this.evictions;
+        // Eviction may have freed chunks the incoming write was going to reuse.
+        return this._reserveReceive(extra) && (evictions === this.evictions || this.beforeReceive(byteLength));
+    }
+
+    beforeAudio(frames, count, channels, probe) {
+        const evictions = this.evictions, extra = frames.estimateAppendMemory(count, 0, 0, channels, probe);
+        return this._reserveReceive(extra) && (evictions === this.evictions || this.beforeAudio(frames, count, channels, probe));
+    }
+
+    _reserveReceive(extra) {
         if (extra > this.limitBytes) return false;
         const now = this.service.now();
         if (this.cached && now - this.checkedAt < 250 && this.debt + extra < 1048576 &&
@@ -91,9 +102,7 @@ class CaptureMemoryBudget {
             this.debt += extra;
             return true;
         }
-        const evictions = this.evictions, fits = this.enforce(extra);
-        // Eviction may have freed chunks the incoming write was going to reuse.
-        return fits && (evictions === this.evictions || this.beforeReceive(byteLength));
+        return this.enforce(extra);
     }
 
     check() {

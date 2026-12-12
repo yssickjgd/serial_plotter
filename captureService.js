@@ -187,7 +187,7 @@ class CaptureService {
         const frames = source.frames, bytes = count * channels.length * (probe ? 8 : 4);
         const gap = timing?.discontinuity
             ? Math.min(frames.capacity, Math.max(Number(frames.length > 0), Number(timing.droppedFrames) || 0)) : 0;
-        if (!this.memory.enforce(frames.estimateAppendMemory(count + gap, 0, 0, channels.length, probe))) {
+        if (!this.memory.beforeAudio(frames, count + gap, channels.length, probe)) {
             this.memory.blockedReason = probe ? '预算无法容纳探针采样块，已安全暂停' : '预算无法容纳麦克风样本块，已安全暂停';
             this.pause(true);
             this._safeNotify(this.onMemoryPressure, { ...this.memoryUsage(), blocked: true });

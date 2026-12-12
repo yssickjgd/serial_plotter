@@ -55,6 +55,35 @@ test('microphone device choice is normalized independently of unused network par
     assert.throws(() => normalizeConnectionSettings({ mode: 'microphone', microphoneChannels: '0' }));
 });
 
+test('PCM and probe blocks reuse the capture budget check and obey a reduced limit', t => {
+    for (const kind of ['microphone', 'probe']) {
+        let now = 0;
+        const capture = new CaptureService({ capacity: 10000, now: () => now });
+        t.after(() => capture.dispose());
+        const engine = new DataEngine(capture, { mode: 'Raw_Data' }, { channelsCount: '1' });
+        engine.setAudioInput(true, 1, kind);
+        const source = engine.pcmSource, probe = kind === 'probe';
+        const samples = probe ? Float64Array.of(0.25, 0.5) : Float32Array.of(0.25, 0.5);
+        capture.memory.reset();
+        const meter = t.mock.method(capture.memory, 'measure');
+        const send = first => capture.receiveAudio([samples], 1000 + first, 1000, probe
+            ? { encoding: 'probe-f64', first, clock: 'host-observation' } : undefined);
+
+        for (let first = 0; first < 20; first += samples.length) send(first);
+        assert.equal(source.parser.frameCount, 20);
+        assert.equal(source.frames.getValue(0, 19), 0.5);
+        assert.equal(meter.mock.callCount(), 1);
+        now = 251;
+        send(20);
+        assert.equal(meter.mock.callCount(), 2);
+        capture.setMemoryLimit(1);
+        send(22);
+        assert.equal(source.parser.frameCount, 22);
+        assert.equal(capture.paused, true);
+        assert.ok(capture.memory.blockedReason);
+    }
+});
+
 test('manual audio pause omits the paused PCM and separates the STFT windows', t => {
     const capture = new CaptureService({ capacity: 32 });
     t.after(() => capture.dispose());
