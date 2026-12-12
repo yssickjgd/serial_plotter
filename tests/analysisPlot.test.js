@@ -519,22 +519,80 @@ test('XY spectrum keeps historical grid rates and never joins FFT blocks across 
     assert.equal(view.spectra[0].blocks, 2, 'the sixteen samples after restart cannot bridge the previous run');
 });
 
-test('spectrum reads a full published synchronization window while live source traces are ahead', t => {
+test('raw-only Lissajous selects the slower delivered source and keeps formula and paused windows on the published grid', t => {
     const env = bootArrayApplication(); t.after(() => env.app.dispose());
     const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     const capture = new WorkspaceChannelCapture({ mappings: [
         { sourceId: 'primary', channelId: 'raw:1', number: 1, name: 'x', color: '#ff0000' },
         { sourceId: 'serial-2', channelId: 'raw:1', number: 1, name: 'y', color: '#00ff00' }
-    ], methods: { primary: 'nearest', 'serial-2': 'spline' }, holdMs: 500, waitMs: 500 }, 64);
+    ], channelDefinitions: [{ type: 'formula', number: 3, expression: 'CH1 * 2' }],
+    methods: { primary: 'nearest', 'serial-2': 'spline' }, holdMs: 500, waitMs: 500 }, 96);
     t.after(() => capture.dispose());
-    capture.ingest(Array.from({ length: 64 }, (_, i) => ({
-        time: i, values: [[0, Math.cos(i)], [1, Math.sin(i)]], origin: {}
-    })), true, 31);
-    const view = new AnalysisPlot(svg, 'xy', capture.numericSource.frames, { viewMode: 'phase' }, 32);
+    const packets = Array.from({ length: 88 }, (_, i) => {
+        const angle = Math.PI * i / 4;
+        const values = [[0, Math.cos(angle)]];
+        if (i < 80) values.push([1, Math.cos(angle + .5)]);
+        return event(i, i, values);
+    });
+    capture.ingest(packets, true, -1);
+    const frames = capture.numericSource.frames;
+    const view = new AnalysisPlot(svg, 'xy', frames, { viewMode: 'phase', fftWindow: 'rectangular',
+        pairs: [{ x: 0, y: 1 }, { x: 0, y: 2 }] }, 32);
     t.after(() => view.dispose());
     view.renderNow();
+    const [raw, calculated] = view.settings.pairs;
+    assert.equal(frames.length, 0);
+    assert.equal(view.spectrumProgress.get(raw).bounds.last, 79);
     assert.equal(view.spectra[0].samples, 32);
-    assert.equal(view.spectra[0].blocks, 3);
+    assert.ok(Math.abs(view.spectra[0].values[2] - .5) < 1e-12);
+    assert.equal(view.spectrumProgress.get(calculated).count, 0);
+
+    capture.ingest([], true, 31);
+    view.renderNow();
+    assert.equal(view.spectrumProgress.get(raw).bounds.last, 79);
+    assert.equal(view.spectrumProgress.get(calculated).bounds.last, 31);
+    assert.equal(frames.getValue(2, 31), frames.getValue(0, 31) * 2);
+    view.setPaused(true);
+    view.renderNow(true);
+    assert.equal(view.spectra[0].samples, 32);
+    assert.ok(Math.abs(view.spectra[0].values[2] - .5) < 1e-12);
+    assert.equal(frames.length, 32, 'the live raw spectrum never adds synchronized rows');
+    view.setPaused(false);
+    view.renderNow(true);
+    assert.equal(view.spectrumProgress.get(raw).bounds.last, 79);
+});
+
+test('live raw-only Welch uses the configured interpolation and preserves an explicit gap with hold recovery', t => {
+    const env = bootArrayApplication(); t.after(() => env.app.dispose());
+    const svg = env.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const capture = new WorkspaceChannelCapture({ mappings: [
+        { sourceId: 'primary', channelId: 'raw:1', number: 1, name: 'x', color: '#ff0000' },
+        { sourceId: 'serial-2', channelId: 'raw:1', number: 1, name: 'y', color: '#00ff00' }
+    ], methods: { primary: 'linear', 'serial-2': 'hold' }, holdMs: 500, waitMs: 500 }, 64);
+    t.after(() => capture.dispose());
+    const input = [];
+    for (let i = 0; i < 48; i++) {
+        if (i % 2 === 0) input.push(event(i, i, [[0, i]]));
+        if (i < 24 || i >= 32) input.push(event(i, i, [[1, i * 2]], { sourceId: 'serial-2', breakBefore: i === 32 || i === 47 }));
+    }
+    input.push(event(48, 48, [[0, 48]]));
+    capture.ingest(input, true, 10);
+    const frames = capture.numericSource.frames, jobs = [];
+    const view = new AnalysisPlot(svg, 'xy', frames, { viewMode: 'gain', fftOverlap: 0 }, 48, () => ({ rate: 1000 }), {
+        runTask(task) { jobs.push(task); return new Promise(() => {}); }
+    });
+    t.after(() => view.dispose());
+    view.renderNow();
+    assert.equal(jobs.length, 1);
+    const actual = jobs[0].segments.map(({ x, y }) => [[...x], [...y]]);
+    const run = (first, length) => {
+        const values = Array.from({ length }, (_, i) => first + i);
+        return [values, values.map(value => value * 2)];
+    };
+    assert.deepEqual(actual, [run(0, 24), run(32, 15)]);
+    view.renderNow(true);
+    assert.equal(view.spectrumProgress.get(view.settings.pairs[0]).bounds.last, 47);
+    assert.equal(view.spectra[0].lastPairedTime, 46, 'the last isolated sample has no FFT block');
 });
 
 test('worker synchronization snapshots recreate the same spectrum, gaps and recovery counts', async t => {
@@ -553,6 +611,7 @@ test('worker synchronization snapshots recreate the same spectrum, gaps and reco
     const frames = capture.numericSource.frames, settings = { viewMode: 'coherence', pairs: [{ x: 0, y: 1 }] };
     const view = new AnalysisPlot(svg, 'xy', frames, settings, frames.length, () => ({ rate: 48000 }));
     t.after(() => view.dispose());
+    view.setPaused(true);
     view.renderNow(true);
     const reference = view.spectra[0];
     assert.ok(reference.blocks >= 2 && reference.recovered > 0 && reference.samples < frames.length);

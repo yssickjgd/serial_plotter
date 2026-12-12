@@ -154,27 +154,72 @@
         }
     }
 
-    function readSpectrumInput(frames, pair, start, end, bounds, preferredSize, overlap, windowPoints, gridRate) {
+    function rawSpectrumWindow(frames, pair, limit) {
+        const grid = frames.active;
+        if (!grid || !frames.readLiveSpectrumChannel || !native(frames, pair.x) || !native(frames, pair.y)) return null;
+        const clock = [grid.first, grid.time, grid.step].join('|');
+        let firstTime = grid.time, lastTime = Infinity;
+        for (const channel of [pair.x, pair.y]) {
+            const events = nativeChannelEvents(frames, channel);
+            firstTime = Math.max(firstTime, eventTime(events.at(0) ?? { timestamp: Infinity }));
+            let last = events.length - 1;
+            while (last >= 0 && (!events.at(last).origin || !finite(events.at(last).value))) last--;
+            lastTime = Math.min(lastTime, last >= 0 ? eventTime(events.at(last)) : -Infinity);
+        }
+        const empty = { pair, bounds: {}, count: 0, ordinal: -Infinity, clock, rate: 1000 / grid.step };
+        if (firstTime > lastTime) return empty;
+        const tickTime = tick => grid.time + tick * grid.step;
+        let end = Math.round((lastTime - grid.time) / grid.step),
+            first = Math.round((firstTime - grid.time) / grid.step);
+        if (tickTime(end) > lastTime) end--;
+        if (tickTime(first) < firstTime) first++;
+        first = Math.max(first, end - limit + 1);
+        if (first > end) return empty;
+        const count = end - first + 1;
+        return { ...empty, count, ordinal: grid.first + end, bounds: { first: tickTime(first), last: tickTime(end) },
+            liveGrid: { time: grid.time, step: grid.step, first, count } };
+    }
+
+    function readLiveSpectrumPairs(frames, pair, grid, emit) {
+        const x = frames.readLiveSpectrumChannel(pair.x, grid), y = frames.readLiveSpectrumChannel(pair.y, grid);
+        let gap = true;
+        for (let i = 0; i < grid.count; i++) {
+            if (!finite(x.values[i]) || !finite(y.values[i])) { gap = true; continue; }
+            emit(x.values[i], y.values[i], grid.time + (grid.first + i) * grid.step,
+                gap || x.cuts[i] || y.cuts[i], x.recovered[i] || y.recovered[i]);
+            gap = false;
+        }
+    }
+
+    function readSpectrumInput(frames, pair, start, end, bounds, preferredSize, overlap, windowPoints, gridRate, liveGrid) {
         const nativePair = sameNativePacket(frames, pair);
-        const size = nativePair ? windowPoints : end - start;
+        const size = liveGrid?.count ?? (nativePair ? windowPoints : end - start);
         const xValues = new Float64Array(size), yValues = new Float64Array(size), segments = [];
-        let first = 0, recovered = 0, samples = 0;
+        const segmentEnds = liveGrid ? [] : null;
+        let first = 0, recovered = 0, samples = 0, lastPairedTime;
         const finish = () => {
-            if (samples - first >= 2) segments.push({ x: xValues.subarray(first, samples), y: yValues.subarray(first, samples) });
+            if (samples - first >= 2) {
+                segments.push({ x: xValues.subarray(first, samples), y: yValues.subarray(first, samples) });
+                segmentEnds?.push(lastPairedTime);
+            }
             first = samples;
         };
-        const sourceRate = readPairs(frames, pair, start, end, bounds, (x, y, time, gap, filled) => {
+        const emit = (x, y, time, gap, filled) => {
             if (gap) finish();
             xValues[samples] = x; yValues[samples++] = y;
             if (filled) recovered++;
-        }, true, size);
+            lastPairedTime = time;
+        };
+        const sourceRate = liveGrid ? readLiveSpectrumPairs(frames, pair, liveGrid, emit) :
+            readPairs(frames, pair, start, end, bounds, emit, true, size);
         finish();
         let fftSize = preferredSize, blocks = countSpectrumBlocks(segments, fftSize, overlap);
         while (blocks < 2 && fftSize > 2) {
             fftSize /= 2;
             blocks = countSpectrumBlocks(segments, fftSize, overlap);
         }
-        return { segments, pair, recovered, samples, fftSize, blocks, rate: nativePair ? sourceRate ?? 0 : gridRate };
+        return { segments, pair, recovered, samples, fftSize, blocks, rate: nativePair ? sourceRate ?? 0 : gridRate,
+            ...(liveGrid && { lastPairedTime: segmentEnds[segments.findLastIndex(({ x }) => x.length >= fftSize)] }) };
     }
 
     function latestNativePair(frames, pair, limit, searches) {
@@ -1042,6 +1087,8 @@
                 return { pair, start: 0, end: 0, bounds: {}, ordinal: -Infinity, count: 0, clock: '' };
             if (sameNativePacket(frames, pair))
                 return { pair, start: 0, end: frames.length, ...latestNativePair(frames, pair, limit, this.spectrumNativeSearches) };
+            const raw = rawSpectrumWindow(frames, pair, limit);
+            if (raw) return raw;
 
             let end = commonGridEnd(frames, pair, frames.length);
             const first = this.spectrumWindow(Math.max(0, end - limit), end).start;
@@ -1084,8 +1131,9 @@
                 if (!this.spectrumKey) this.publishSpectra([], key, rate);
                 return;
             }
-            const inputs = windows.map(({ pair, start, end, bounds, rate }) => {
-                if ((allowSnapshots || useBackendRead) && !sameNativePacket(frames, pair)) {
+            const inputs = windows.map(({ pair, start, end, bounds, rate, liveGrid, count }) => {
+                if (count === 0) return { pair, samples: 0, recovered: 0, fftSize: preferredSize, rate, blocks: 0 };
+                if (!liveGrid && (allowSnapshots || useBackendRead) && !sameNativePacket(frames, pair)) {
                     const [first, last] = gridRange(frames, start, end, bounds);
                     const workspaceRead = useBackendRead && frames.backendFrequencyRead?.([pair.x, pair.y], first, last);
                     if (workspaceRead) return { pair, workspaceRead, fftSize: preferredSize, rate };
@@ -1094,7 +1142,7 @@
                     if (x && y) return { pair, workspacePair: [x, y], fftSize: preferredSize, rate };
                 }
                 return readSpectrumInput(frames, pair, start, end, bounds,
-                    preferredSize, fftOverlap, this.spectrumWindowPoints, rate);
+                    preferredSize, fftOverlap, this.spectrumWindowPoints, rate, liveGrid);
             });
             const gainUnit = this.gainSpectrum ? (this.gainInDb ? this.settings.gainUnit : 'ratio') : null;
             const parameters = fftSize => ({ fftSize, fftWindow, fftOverlap, fftRemoveDc, gainUnit });
@@ -1488,7 +1536,7 @@
                 const window = this.spectrumProgress?.get(spectrum.pair);
                 return { id: spectrum.pair.id ?? `${spectrum.pair.x}/${spectrum.pair.y}`,
                     position: spectrum.blocks > 0 ? window?.ordinal : undefined,
-                    wall: window?.bounds.last, at: this.latencySpectrumReadyAt };
+                    wall: spectrum.lastPairedTime ?? window?.bounds.last, at: this.latencySpectrumReadyAt };
             });
             if (this.histogram) {
                 const input = this.histogram.latencyInput;

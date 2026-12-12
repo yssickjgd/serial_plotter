@@ -615,6 +615,32 @@
             return values;
         }
 
+        readLiveSpectrumChannel(channel, { time: anchor, step, first, count }) {
+            const list = this.rawEvents(channel);
+            const events = list.readView?.() ?? list;
+            const cursor = { events };
+            const values = new Float64Array(count).fill(NaN), cuts = new Uint8Array(count), recovered = new Uint8Array(count);
+            for (let offset = 0; offset < count; offset++) {
+                const time = anchor + (first + offset) * step;
+                const previous = cursor.index;
+                const sample = this._estimate(channel, time, true, cursor);
+                if (cursor.index === undefined) continue;
+                for (let i = previous ?? cursor.index; i < cursor.index; i++) {
+                    const point = events.at(i);
+                    if (!point.origin || point.origin.breakBefore || !Number.isFinite(point.value)) cuts[offset] = 1;
+                }
+                const left = cursor.index > 0 ? events.at(cursor.index - 1) : null;
+                const right = events.at(cursor.index);
+                if (!left?.origin || !Number.isFinite(left.value) ||
+                    right?.origin?.breakBefore && sampleTime(left) < time) continue;
+                if (sample) {
+                    values[offset] = sample.value;
+                    recovered[offset] = Number(Math.abs(sampleTime(left) - time) > 1e-8);
+                }
+            }
+            return { values, cuts, recovered };
+        }
+
         fftSnapshot(channel, start, end, packed = false) {
             const events = this.rawEvents(channel) ?? [];
             const first = Math.max(0, start), length = Math.max(0, Math.min(end, this.length) - first);
