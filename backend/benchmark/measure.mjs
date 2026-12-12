@@ -86,7 +86,8 @@ export async function runInBrowser(options) {
     const { workspace, accessCode, engine, pcmSource, secondSerial, waveletId, pcmRate, pcmBlock,
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
         webTrial, stftWindow, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource, verifyHistory, profileOriginUs,
-        liveCapture, stftTransport, latencyMode, latencyStallWidget, reportClearCheck, liveInteractions } = options;
+        liveCapture, stftTransport, latencyMode, latencyStallWidget, reportClearCheck, liveInteractions,
+        liveProbeSource, liveProbeChannel } = options;
     const paired = webTrial ? null : await app.python.bind(location.origin, accessCode);
     if (!webTrial && paired.engine !== engine) throw new Error('Paired backend selected ' + paired.engine);
     if (stftTransport === 'http') app.python.stftReadSocket = false;
@@ -95,6 +96,7 @@ export async function runInBrowser(options) {
     app.applyConfig(workspace);
     const pcm = app.serialSources.get(pcmSource).capture;
     const serialB = app.serialSources.get(secondSerial).capture;
+    const probeSlot = liveProbeSource ? app.serialSources.get(liveProbeSource) : null;
     const benchmarkRequest = async (route, body) => {
         const headers = { Authorization: 'Bearer ' + paired.session };
         if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -105,14 +107,18 @@ export async function runInBrowser(options) {
     };
     if (backendCapture) {
         const sourceIds = ['primary', secondSerial, pcmSource];
-        // Only those three drivers are backed by the recording. Saved layouts
-        // can contain additional sources used outside this replay.
+        // Saved layouts can contain devices outside this replay or live test.
+        if (probeSlot) sourceIds.push(liveProbeSource);
         for (const [id, source] of app.serialSources)
             if (!sourceIds.includes(id)) source.connectionUnavailable = true;
         document.getElementById('btn-connect').click();
-        const deadline = performance.now() + 5000;
+        const deadline = performance.now() + (probeSlot ? 15000 : 5000);
         while (!sourceIds.every(id => app.python.sources.get(id)?.connected)) {
-            if (performance.now() > deadline) throw new Error('Replay sources failed to connect');
+            if (performance.now() > deadline) {
+                const unavailable = sourceIds.filter(id => !app.python.sources.get(id)?.connected);
+                throw new Error('Replay sources failed to connect: ' +
+                    unavailable.map(id => app.serialSources.get(id)?.error || id).join(', '));
+            }
             await new Promise(resolve => setTimeout(resolve, 10));
         }
     } else {
@@ -120,7 +126,9 @@ export async function runInBrowser(options) {
         pcm.dataEngine.pcmSource.sampleRate.rate = pcmRate;
         app.widgets.rebindEngineSources(pcm);
     }
-    await Promise.all([app.service, serialB, pcm].flatMap(capture =>
+    const captures = [app.service, serialB, pcm];
+    if (probeSlot) captures.push(probeSlot.capture);
+    await Promise.all(captures.flatMap(capture =>
         [...capture.sources].map(source => source.ready)));
     for (const model of workspace.widgets) {
         if (model.type !== 'wave') continue;
@@ -153,6 +161,9 @@ export async function runInBrowser(options) {
     const mixedViews = workspace.widgets.filter(widget =>
         widget.type === 'wave' && widget.settings.connectionSource === 'workspace').map(({ id }) =>
         ({ id, view: app.widgets.widgets.get(id)?.view })).filter(({ view }) => view?.displayMode === 'time');
+    const interactionView = probeSlot ? mixedViews.find(({ id }) =>
+        app.widgets.widgets.get(id).settings.channels[liveProbeChannel]?.visible) : mixedViews[0];
+    if (probeSlot && !interactionView) throw new Error('The probe check requires a visible time-domain waveform');
     const mixedLags = mixedViews.map(({ id, view }) => ({ id, view, draw: view.draw,
         collectSeries: view._collectWindowSeries, prepareLiveFrame: view._prepareLiveTimeFrame,
         synchronizedMs: [], paintedMs: [], sampleLagMs: [], renderMs: [], collectSeriesMs: [], prepareLiveFrameMs: [],
@@ -165,6 +176,8 @@ export async function runInBrowser(options) {
         ['JustFloat B', serialB, serialB.dataEngine.arraySource],
         ['Stereo PCM', pcm, pcm.dataEngine.pcmSource]
     ];
+    if (probeSlot) sources.push([probeSlot.settings.name, probeSlot.capture, probeSlot.capture.numericSource]);
+    const probePaintedTime = () => interactionView.view.latencyTimePaint?.find(point => point.id === liveProbeChannel)?.wall;
     // Replay parser idle boundaries against the same input clock. A page that
     // processes two queued blocks late must not invent a different serial gap.
     for (const [, , source] of backendCapture ? [] : sources.slice(0, 2)) {
@@ -688,7 +701,7 @@ export async function runInBrowser(options) {
         }
         frameHandle = requestAnimationFrame(probe);
         async function exerciseWorkspace() {
-            const widget = controller.widgets.get(mixedViews[0].id), view = widget.view;
+            const widget = controller.widgets.get(interactionView.id), view = widget.view;
             const panel = document.getElementById('workspace-latency');
             const toggle = document.getElementById('workspace-latency-toggle');
             const paintTime = () => view._drawState?.aligned?.last ?? -Infinity;
@@ -715,6 +728,7 @@ export async function runInBrowser(options) {
                     if (!app.workspace.fitWidget(widget.id, true)) throw new Error('Could not return to the workspace overview');
                     await waitFor(() => visible() === widgetNames.length, 'The overview did not restore all controls');
                     const beforePause = paintTime();
+                    const probeBeforePause = probeSlot ? probePaintedTime() ?? -Infinity : -Infinity;
                     document.getElementById('btn-pause').click();
                     await new Promise(resolve => setTimeout(resolve, 300));
                     const pausedCounts = counters().map(source => source.frames);
@@ -727,6 +741,7 @@ export async function runInBrowser(options) {
                     const resumed = performance.now();
                     document.getElementById('btn-pause').click();
                     await waitFor(() => view.vp.time.autoFollow && paintTime() > beforePause &&
+                        (!probeSlot || probePaintedTime() > probeBeforePause) &&
                         counters().every((source, index) => source.frames > pausedCounts[index]), 'The live inputs or waveform did not advance after resuming');
                     check.resumeToPaintMs = performance.now() - resumed;
                     check.passed = true;
@@ -943,14 +958,14 @@ export async function runInBrowser(options) {
         const verifyRetainedCapture = async () => {
             if (verifyHistory) {
                 if (webTrial || !mixedViews.length) throw new Error('History check requires a bound multi-source waveform');
-                const { id, view } = mixedViews[0];
+                const { id, view } = interactionView;
                 app.widgets.activate(id);
                 if (!app.service.paused) document.getElementById('btn-pause').click();
                 const timeout = performance.now() + 10000;
                 while (!app.tools.canNavigate() && performance.now() < timeout)
                     await new Promise(resolve => requestAnimationFrame(resolve));
                 const widget = app.widgets.widgets.get(id), frames = widget.source.frames;
-                const channel = widget.settings.channels.findIndex(item => item?.visible);
+                const channel = probeSlot ? liveProbeChannel : widget.settings.channels.findIndex(item => item?.visible);
                 let index = Math.floor(frames.length / 2), value;
                 while (index < frames.length && !Number.isFinite(value = frames.getValue(channel, index))) index++;
                 const time = frames.timestampAt(index);
@@ -977,14 +992,14 @@ export async function runInBrowser(options) {
             if (liveCapture) {
                 if (pcm.dataEngine.pcmSource.sampleRate.rate !== pcmRate ||
                     finalCounters.some(({ frames }, index) => frames <= initial[index].frames))
-                    throw new Error('Expected both serial inputs and the negotiated 48 kHz PCM input to advance');
+                    throw new Error('Expected each connected source to advance, including negotiated 48 kHz PCM');
             }
             if (liveCapture && verifyHistory) {
                 const beforePause = counters().map(source => source.frames);
                 await new Promise(resolve => setTimeout(resolve, 650));
                 if (counters().some((source, index) => source.frames !== beforePause[index]))
                     throw new Error('Samples entered the retained buffers during manual pause');
-                const mix = mixedViews[0].view;
+                const mix = interactionView.view;
                 const beforeColumn = liveColumnBeforeHistory;
                 const beforeTime = mix._drawState?.aligned?.last ?? -Infinity;
                 const stftHistoryOrdinal = watch.historyOrdinal;
@@ -1021,6 +1036,31 @@ export async function runInBrowser(options) {
                 const followLatestMs = performance.now() - live;
                 Object.assign(hardwareChecks, { pausePreservedCounters: true, resumedMs, followLatestMs,
                     stftFollowedLatestAfterHistory: stftHistoryOrdinal != null });
+                if (probeSlot) {
+                    const probeFrames = () => probeSlot.capture.numericSource.parser.frameCount;
+                    const frames = mix.frames, probeStream = probeSlot.adapter.stream;
+                    await waitFor(() => Number.isFinite(probePaintedTime()), 'No live probe trace was painted');
+                    const disconnect = performance.now(), beforeClose = probePaintedTime();
+                    const closedAt = app.workspaceChannels.plotTime(performance.timeOrigin + disconnect);
+                    const gapTime = closedAt + app.workspaceChannels.holdMs + 250;
+                    await probeSlot.adapter.disconnect();
+                    const stoppedFrames = probeFrames();
+                    const beforeGap = counters().slice(0, 2).map(source => source.frames);
+                    await new Promise(resolve => setTimeout(resolve, app.workspaceChannels.holdMs + app.workspaceChannels.waitMs + 750));
+                    if (probeFrames() !== stoppedFrames || counters().slice(0, 2).some((source, index) => source.frames <= beforeGap[index]))
+                        throw new Error('Closing the probe did not isolate its capture from the two live serial inputs');
+                    const reopen = performance.now();
+                    await probeSlot.adapter.connect(probeSlot.settings);
+                    await waitFor(() => probeFrames() > stoppedFrames && probePaintedTime() > gapTime &&
+                        frames.timestampAt(frames.length - 1) > gapTime, 'No new global probe points appeared after reconnecting');
+                    const gapIndex = frames.indexAtTimeBoundary(gapTime);
+                    const time = frames.timestampAt(gapIndex), gapValue = frames.getValue(liveProbeChannel, gapIndex);
+                    hardwareChecks.probeReconnect = { channel: liveProbeChannel + 1, beforeClose,
+                        downMs: reopen - disconnect, reconnectToPaintMs: performance.now() - reopen,
+                        paintedThrough: probePaintedTime(), gapTime: time, gapMissing: !Number.isFinite(gapValue),
+                        archiveStreamReused: probeSlot.adapter.stream === probeStream };
+                    if (!Number.isFinite(time) || Number.isFinite(gapValue)) throw new Error('The global probe trace filled the unplugged interval');
+                }
                 if (workerProfile) await sampleMemory('before-clear', performance.now());
                 const oldEpoch = app.service.epoch, clear = performance.now();
                 document.getElementById('btn-clear').click();

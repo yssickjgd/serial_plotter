@@ -26,6 +26,7 @@ const cli = parseArgs({ options: {
     'latency-mode': { type: 'string' }, 'latency-stall-widget': { type: 'string' }, 'report-clear-check': { type: 'boolean' },
     'verify-live-serial-gap': { type: 'boolean' },
     'verify-live-interactions': { type: 'boolean' },
+    'live-probe-source': { type: 'string' }, 'live-probe-channel': { type: 'string' },
     'check-fixture': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }
 } }).values;
 if (cli.help) {
@@ -38,6 +39,7 @@ if (cli.help) {
         'Use --report-clear-check to retain live measurements when the subsequent clear recovery check fails.\n' +
         'Use --verify-live-serial-gap to close and reopen only the second live serial port after measurement. Add --verify-history to also run pause, history and clear checks.\n' +
         'Use --verify-live-interactions with --worker-profile and --latency-mode observe|auto to exercise focus, pause and history during live capture.\n' +
+        'Add --live-probe-source ID --live-probe-channel NUMBER to verify a visible global waveform channel backed by a live probe.\n' +
         'Use --wavelet-band LOW,HIGH and --wavelet-points N for the paused transform.\n' +
         'Use --workspace-relay with Node back-end capture to compare browser sample uploads with capture references.\n' +
         'Use --worker-profile with Node back-end capture to measure worker timing and workspace stages.\n' +
@@ -61,12 +63,17 @@ const latencyMode = cli['latency-mode'], latencyStallWidget = cli['latency-stall
 const reportClearCheck = cli['report-clear-check'] === true;
 const liveSerialGap = cli['verify-live-serial-gap'] === true;
 const liveInteractions = cli['verify-live-interactions'] === true;
-const verifyHistory = cli['verify-history'] === true || liveCapture && !liveSerialGap;
+const liveProbeSource = cli['live-probe-source'];
+const liveProbeChannel = cli['live-probe-channel'] === undefined ? undefined : Number(cli['live-probe-channel']) - 1;
+const verifyHistory = cli['verify-history'] === true || liveCapture && (!liveSerialGap || Boolean(liveProbeSource));
 if (reportClearCheck && !liveCapture) throw new Error('--report-clear-check requires --live-capture');
 if (liveSerialGap && (!liveCapture || !workerProfile))
     throw new Error('--verify-live-serial-gap requires --live-capture and --worker-profile');
 if (liveInteractions && (!liveCapture || !workerProfile || !['observe', 'auto'].includes(latencyMode)))
     throw new Error('--verify-live-interactions requires --live-capture, --worker-profile and --latency-mode observe|auto');
+if ((liveProbeSource !== undefined || liveProbeChannel !== undefined) &&
+    (!liveInteractions || !liveProbeSource || !Number.isSafeInteger(liveProbeChannel) || liveProbeChannel < 0))
+    throw new Error('Specify both --live-probe-source and --live-probe-channel with --verify-live-interactions');
 if (latencyMode && !['off', 'observe', 'auto'].includes(latencyMode)) throw new Error('Invalid latency diagnostic mode');
 if (latencyStallWidget && !['observe', 'auto'].includes(latencyMode))
     throw new Error('--latency-stall-widget requires --latency-mode observe|auto');
@@ -119,6 +126,10 @@ Object.assign(comparisonWavelet.settings, { computeWindowPoints: computePoints, 
 if (frequencyBand) Object.assign(comparisonWavelet.settings, { yAuto: false, frequencyRows: 0,
     yMin: frequencyBand[0], yMax: frequencyBand[1] });
 const workspace = WidgetConfig.validateWorkspaceConfig(rawWorkspace);
+if (liveProbeSource && (!workspace.serialSources.entries.some(source => source.id === liveProbeSource && source.mode === 'probe') ||
+    !workspace.widgets.some(widget => widget.type === 'wave' && widget.settings.connectionSource === 'workspace' &&
+        widget.settings.channels[liveProbeChannel]?.visible)))
+    throw new Error('The imported configuration must contain the probe and show its channel in a global waveform');
 const workerCode = '(' + replayWorker.toString() + ')(' + [pcmRate, pcmBlock, serialRate].join(',') + ')';
 const recording = cli.recording ? readFileSync(path.resolve(cli.recording)) : null;
 if (recording && (recording.subarray(0, 8).toString('ascii') !== 'SPV3DATA' ||
@@ -134,7 +145,8 @@ const fixture = {
         backendCapture ? nodeBackend ? 'node-capture-drivers' : 'python-capture-drivers' : 'browser-injection',
     frequencyBand, computePoints, stftView, stftWindow, stftTransport, webTrial, workspaceRelay, workerProfile, workspaceOmitSource,
     verifyHistory, latencyMode, latencyStallWidget,
-    ...(reportClearCheck && { reportClearCheck }), ...(liveSerialGap && { liveSerialGap }), ...(liveInteractions && { liveInteractions })
+    ...(reportClearCheck && { reportClearCheck }), ...(liveSerialGap && { liveSerialGap }), ...(liveInteractions && { liveInteractions }),
+    ...(liveProbeSource && { liveProbeSource, liveProbeChannel: liveProbeChannel + 1 })
 };
 if (cli['check-fixture']) {
     console.log(JSON.stringify(fixture, null, 2));
@@ -300,7 +312,7 @@ try {
         workerCode, sourceBlocks, warmup, seconds, backendCapture, frequencyBand, computePoints, expectedComputeEngine,
         webTrial, stftWindow, stftView, nodeBackend, workspaceRelay, workerProfile, workspaceOmitSource,
         verifyHistory, profileOriginUs, liveCapture, stftTransport,
-        latencyMode, latencyStallWidget, reportClearCheck, liveInteractions
+        latencyMode, latencyStallWidget, reportClearCheck, liveInteractions, liveProbeSource, liveProbeChannel
     }) + ')', devtools.timeout);
     if (liveInteractions) {
         const sample = () => {

@@ -444,3 +444,60 @@ node backend/benchmark/replay.mjs --node-backend --live-capture --worker-profile
 ```
 
 正式原始结果见本机 `tmp/latency-interactions-auto-hardware-30m-clock-20261212.json`，进程取样见 `tmp/latency-interactions-auto-hardware-30m-clock-process-20261212.jsonl`。修正脚本的短测见 `tmp/latency-interactions-clock-smoke-20261212.json`。 [交互与历史验证](../backend/benchmark/measure.mjs) · [录制和实采入口](../backend/benchmark/replay.mjs)
+
+### 2026-12-12 主线程调用栈与采集预算
+
+本地 `main` 快进合并到 `84e8e68` 后，复用上节双串口、Huawei 音箱 48 kHz 回录、18 控件、5 秒窗口及自动调度配置，开 Chrome CPU 采样连续计量 900 秒。排除三次定时交互后，`euler`、Lissajous 和 STFT 的有效更新率分别为 11.65、11.68、11.66 次/秒，已绘滞后 P95 分别为 99.8、188.1、255.3 ms。Lissajous 频谱 Worker 计算 P95 为 0.590 ms。
+
+这轮记录了 21 个 ≥50 ms 的主线程长任务。最长的 211 ms 样本中，CPU 采样约 205.8 ms 落在 V8 垃圾回收。同一时段 Lissajous 就绪至绘制最长 424.1 ms，其中排队 416.9 ms，实际绘制 7.2 ms。最长的其余 7 个长任务中，垃圾回收也占各自采样时间的大部分。多控件同一时刻等待的现象在本轮复现，待绘峰值为 424.1 ms。之前约 766 ms 的那次没有调用栈，不能直接归到同一个事件。CPU 采样确认了这轮的主要阻塞阶段，具体对象分配仍需独立观察。 [基准与 CPU 采样](../backend/benchmark/replay.mjs)
+
+采样还看到满缓冲时反复进入 `CaptureMemoryBudget.measure()`，它遍历已有帧存储并计算保留量。此前每个 PCM 块或探针读回都整表计算。现在复用串口接收已有的预算缓存，先按本批估算量预留。在缓存达到 250 ms、累计预留达到 1 MiB 或接近预算上限时重新盘点。触发淘汰后重新估算本批需要的块，确保原本可复用的块被释放时仍能检查空间。 [采集预算实现](../captureMemory.js) · [PCM 和探针预算回归](../tests/microphone.test.js)
+
+在两个均已保留 600,000 帧的采集对象中，各追加 2,000 个同样的数据块。PCM 使用每块 480 帧的 48 kHz 双声道，探针使用每组 1 个帧的 1 kHz 双通道，按基线、优化、优化、基线顺序交叉验证。PCM 的完整内存盘点从 2,000 次降到 80 次，探针从 2,000 次降到 8 次。两种输入分别核对了相同的保留帧数、末点和保留字节数。这项对照量化了扫描减少，同等观察时长的垃圾回收和绘制峰值仍需实机复测。
+
+另用同一份 `worker-channel-live-20261208.spr`，沿用 18 控件和 5 秒窗口，预热 6 秒、计量 28 秒。隔离测试页对照切换 PCM 预算盘点方式，记录该来源从预热到历史校验完成的完整盘点次数与时间。
+
+| 指标 | 每批完整盘点 | 复用预算检查 |
+| --- | ---: | ---: |
+| PCM 完整盘点数 | 1,741 | 276 |
+| PCM 完整盘点累计耗时 | 73.4 ms | 10.2 ms |
+| PCM 保留内存峰值 | 71.1 MiB | 71.1 MiB |
+| `euler` 已绘点滞后 P95 | 103.3 ms | 105.9 ms |
+| Lissajous 已绘点滞后 P95 | 190.6 ms | 191.5 ms |
+| 音频 STFT 末格滞后 P95 | 277.3 ms | 277.3 ms |
+
+两轮按各自的停表时刻计入样点，均核对了当前历史行的精确搜索和前后端 CSV。两轮有效更新约 11.4–11.6 次/秒，均未观测到 ≥50 ms 的主线程长任务。此回放验证了盘点开销下降，长时偶发停顿的改善程度仍需通过同等时长的自动调度实机对照评估。原始对照见本机 `tmp/main-audio-budget-before-replay-20261212.json` 和 `tmp/main-audio-budget-after-replay-20261212.json`。
+
+可用以下命令复现实机剖析，WASAPI 回录需要设备输出音频。
+
+```powershell
+node backend/benchmark/replay.mjs --node-backend --live-capture --worker-profile --verify-live-interactions --report-clear-check --config tmp/channel-user-layout-20261208.json --warmup 6 --seconds 900 --stft-window 8192 --stft-view spectrogram --latency-mode auto --cpu-profile tmp/main-latency-long-task-20261212.cpuprofile --output tmp/main-latency-long-task-20261212.json
+```
+
+调用栈汇总见本机 `tmp/main-latency-long-task-analysis-20261212.json`。满缓冲预算对照见 `tmp/capture-memory-budget-reuse-ab-20261212.jsonl`。
+
+### 2026-12-12 双串口、Huawei 音箱与 ST-Link 混合验收
+
+保持原 18 控件及 5 秒呈现窗口，从桌面配置加入 ST-Link 的三个变量和 `euler` 的 CH00062 蓝线。沿用 1 kHz 同步、500 ms 公式等待、1,000 ms 缺样保持上限、每来源 600,000 帧的基准配置。Huawei 音箱以 48 kHz 双声道 WASAPI 回录。ST-Link 以 Windows 高精度调度和 1,000 组/秒目标直接读三个变量。
+
+采集 12 分钟，第 2、6、10 分钟分别聚焦、回到总览、暂停、回看和恢复。暂停期间四路样点计数保持稳定，恢复后新蓝线分别在 55.1、31.3、27.6 ms 内与其余波形继续推进。末段同步表已满 600,000 行，CH00062 的历史定位、精确值搜索和前后端 CSV 同行比对均通过。
+
+| 指标 | 12 分钟混合采集 |
+| --- | ---: |
+| `euler` 有效更新／秒、已绘点滞后 P95 | 11.65、99.4 ms |
+| Lissajous 有效更新／秒、已绘点滞后 P95 | 11.66、188.3 ms |
+| 音频 STFT 有效更新／秒、末格滞后 P95 | 11.64、255.3 ms |
+| ≥50 ms 主线程长任务数／最长 | 19／229 ms |
+| ST-Link 计量期间交付的有效组 | 555,688 |
+
+探针在约 717 秒活跃采集时间内平均交付约 775 组/秒，缺槽主要由主机读回调度报告。包含预热的驱动计数为 561,825 组、161,862 个错过的调度槽，读回与交付错误均为 0。计量区间 COM3、COM518、音频分别交付 716,869、716,881、34,411,200 帧，COM518 记录 128 次分帧拒绝。后端队列溢出为 0。探针缺槽由同步策略标记或恢复，实际读回率与 1 kHz 同步表的行率分别统计。
+
+期末从应用单独关闭 ST-Link，两路串口仍更新。约 2.28 秒后重连，同一归档流中的蓝线在 1.28 秒内恢复，新旧段之间选定的同步时刻留空。清空后约 2.04 秒重绘，后台暂停、回前台恢复以及退出释放设备均通过。
+
+应用采集预算改动后，使用同一四路配置复测 30 秒。定时暂停后的蓝线在 77.1 ms 内随视图恢复，期末重连到蓝线上屏用时 1.22 秒，断开区间仍留空。CH00062 的回看、精确搜索、前后端 CSV、清空和设备释放再次通过。复测结果见本机 `tmp/main-huawei-stlink-reuse-20261212.json`。
+
+```powershell
+node backend/benchmark/replay.mjs --node-backend --live-capture --worker-profile --verify-live-interactions --report-clear-check --config tmp/main-huawei-stlink-18-control-20261212.json --warmup 6 --seconds 720 --stft-window 8192 --stft-view spectrogram --latency-mode auto --live-probe-source serial-16 --live-probe-channel 62 --output tmp/main-huawei-stlink-12m-20261212.json
+```
+
+原始结果和派生配置分别保存在本机 `tmp/main-huawei-stlink-12m-20261212.json` 与 `tmp/main-huawei-stlink-18-control-20261212.json`。用户桌面配置作为探针及映射的来源。 [混合采集验收](../backend/benchmark/measure.mjs)
