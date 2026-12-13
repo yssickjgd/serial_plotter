@@ -90,9 +90,10 @@ class WidgetController {
     register(type, definition) { this.registry.set(type, definition); }
 
     _foregroundPresentation() {
-        const selected = this.widgets.get(this.presentationFocus) ?? this.active;
-        if (selected?.view && selected.intersecting !== false) return selected;
-        return [...this.widgets.values()].find(widget => widget.view && widget.intersecting !== false);
+        const active = this.active;
+        if (!active) return null;
+        const selected = this.widgets.get(this.presentationFocus) ?? active;
+        return selected.view && selected.intersecting !== false ? selected : null;
     }
     _queuePresentation(widget, callback) {
         const previous = this.presentationJobs.get(widget);
