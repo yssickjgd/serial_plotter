@@ -4,7 +4,7 @@ const overviewFrameBudget = 5;
 const prioritizedPresentationInterval = 1000 / 24;
 
 class WidgetController {
-    constructor({ document, service, globals, workspace, deleteConfirmation, onChange = () => {}, onRulesChange = () => {}, onActivate = () => {},
+    constructor({ document, service, globals, workspace, actionConfirmation, onChange = () => {}, onRulesChange = () => {}, onActivate = () => {},
         onBeforeChannelRenumber = () => {}, onChannelMetadataChange = () => {}, getInactiveWidgets = () => [],
         getConnections = () => [{ id: 'primary', name: '主连接', capture: service }],
         getWorkspaceCapture = () => null, getLinkedChannel = () => null, getSourcePlotTimeline = () => null,
@@ -20,7 +20,7 @@ class WidgetController {
         this.captureHidden = false;
         this.globals = globals;
         this.workspace = workspace;
-        this.deleteConfirmation = deleteConfirmation;
+        this.actionConfirmation = actionConfirmation;
         this.onChange = onChange;
         this.onTextPreparation = onTextPreparation;
         this.onRulesChange = onRulesChange;
@@ -497,7 +497,11 @@ class WidgetController {
                 widget.chromeObserver.observe(refs['monitor-stats']);
             }
         }
-        this._listen(copy, 'click', event => { event.stopPropagation(); this.duplicate(id); }, widget.cleanups ??= []);
+        this._listen(copy, 'click', event => {
+            event.stopPropagation();
+            this.actionConfirmation.request(widget, '复制控件', `确定复制控件“${widget.title}”吗？`,
+                () => this.duplicate(id), '确认复制', { destructive: false });
+        }, widget.cleanups ??= []);
         this._listen(remove, 'click', event => { event.stopPropagation(); this.requestRemove(id); }, widget.cleanups);
         this.applySettings(widget);
         widget.intersecting = true;
@@ -1648,12 +1652,12 @@ class WidgetController {
     requestRemove(id) {
         const widget = this.widgets.get(id);
         if (this.disposed || !widget) return false;
-        return this.deleteConfirmation.request(widget, '删除控件', `确定删除控件“${widget.title}”吗？`, () => this.remove(id));
+        return this.actionConfirmation.request(widget, '删除控件', `确定删除控件“${widget.title}”吗？`, () => this.remove(id));
     }
     remove(id) {
         const widget = this.widgets.get(id);
         if (!widget) return;
-        this.deleteConfirmation.cancel(widget);
+        this.actionConfirmation.cancel(widget);
         this._cancelViewportRestore(widget);
         for (const cleanup of widget.cleanups ?? []) cleanup();
         widget.disposed = true; widget.visibility?.disconnect(); widget.chromeObserver?.disconnect(); widget.view.dispose(); widget.responseFrames?.dispose();

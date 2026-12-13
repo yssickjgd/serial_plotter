@@ -6,7 +6,7 @@ const pageTab = (f, id) => f.get('workspace-tab-' + id);
 const pageAction = (f, action, id = f.app.getConfig().activePageId ?? 'page-1') =>
     pageTab(f, id).parentElement.parentElement.querySelector('[data-page-action="' + action + '"]');
 
-test('workspace pages copy independently, confirm destructive actions, and restore on reload', async t => {
+test('workspace pages require confirmation to copy, close or reset, and restore on reload', async t => {
     const initial = require('../widgetConfig').migrateWorkspaceConfig({});
     initial.workspace.rects = {
         'wave-1': { x: 80, y: 60, width: 640, height: 300 },
@@ -22,6 +22,14 @@ test('workspace pages copy independently, confirm destructive actions, and resto
     name.value = '串口波形';
     name.dispatchEvent({ type: 'keydown', key: 'Enter' });
     pageAction(f, 'copy').click();
+    assert.equal(confirm.textContent, '确认复制');
+    assert.equal(confirm.classList.contains('btn-primary'), true);
+    assert.match(f.get('widget-delete-message').textContent, /串口波形/);
+    assert.deepEqual(names(), ['串口波形']);
+    f.get('widget-delete-dialog').dispatchEvent({ type: 'cancel' });
+    assert.deepEqual(names(), ['串口波形']);
+    pageAction(f, 'copy').click();
+    confirm.click();
     assert.deepEqual(names(), ['串口波形', '串口波形 副本']);
     const copied = activePage();
     assert.notEqual(copied.widgets[0].id, 'wave-1');
@@ -96,6 +104,8 @@ test('compact tabs target their own pages and append new pages next to the add i
     assert.deepEqual(pageTab(f, 'page-1').parentElement.parentElement.children.slice(1).map(button => button.dataset.pageAction),
         ['copy', 'close']);
     pageAction(f, 'copy', 'page-1').click();
+    assert.equal(f.app.getConfig().activePageId, 'page-2');
+    f.click('widget-delete-confirm');
     let cfg = f.app.getConfig();
     assert.deepEqual(Array.from(cfg.pages, page => page.id), ['page-1', 'page-3', 'page-2']);
     assert.equal(cfg.activePageId, 'page-3');
@@ -168,6 +178,16 @@ test('the widget header copies its own widget in place with independent settings
     const action = original.handle.querySelector('.widget-copy');
     assert.deepEqual(Array.from(action.parentElement.children, button => button.className), ['widget-copy', 'widget-close']);
     action.click();
+    const confirm = f.get('widget-delete-confirm');
+    assert.equal(confirm.textContent, '确认复制');
+    assert.equal(confirm.classList.contains('btn-primary'), true);
+    assert.match(f.get('widget-delete-message').textContent, /串口记录/);
+    assert.equal(widgets.widgets.size, 2);
+    f.click('widget-delete-cancel');
+    assert.equal(widgets.widgets.size, 2);
+    assert.equal(source.refs, 1);
+    action.click();
+    confirm.click();
 
     const copy = widgets.active;
     assert.notEqual(copy.id, id);
@@ -189,7 +209,8 @@ test('the widget header copies its own widget in place with independent settings
     assert.equal(restored.app.widgets.widgets.get(copy.id).title, copy.title);
     assert.deepEqual(JSON.parse(JSON.stringify(restored.app.workspace.getRect(copy.id))), JSON.parse(JSON.stringify(placed)));
     copy.handle.querySelector('.widget-close').click();
-    f.click('widget-delete-confirm');
+    assert.equal(confirm.classList.contains('btn-danger'), true);
+    confirm.click();
     assert.equal(widgets.widgets.has(copy.id), false);
     assert.equal(widgets.widgets.get(id).source, source);
     assert.equal(source.refs, 1);

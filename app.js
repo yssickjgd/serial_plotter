@@ -908,11 +908,13 @@ async function startSerialPlotterApplication() {
             onConfirm?.();
         });
         return {
-            request(target, title, text, onConfirm, confirmLabel = '确认删除') {
+            request(target, title, text, onConfirm, confirmLabel = '确认删除', { destructive = true } = {}) {
                 if (disposed || dialog.open) return false;
                 pending = { target, onConfirm };
                 heading.textContent = title; message.textContent = text;
                 confirmButton.textContent = confirmLabel;
+                confirmButton.classList.toggle('btn-danger', destructive);
+                confirmButton.classList.toggle('btn-primary', !destructive);
                 dialog.showModal();
                 return true;
             },
@@ -1738,7 +1740,7 @@ async function startSerialPlotterApplication() {
             return true;
         },
         onLayoutChange: saveSoon, onScrollChange: saveSoon });
-    widgets = new S.WidgetController({ document, service, globals, workspace, deleteConfirmation: actionConfirmation, getConnections: connectionChoices,
+    widgets = new S.WidgetController({ document, service, globals, workspace, actionConfirmation, getConnections: connectionChoices,
         getLinkedChannel: linkedRawChannel, getInactiveWidgets: inactiveWidgets,
         getWorkspaceCapture: () => workspaceChannels, projectReceiveTime: projectVisibleReceiveTime, getSourcePlotTimeline: source => sourcePlotTimelines.get(source),
         latencySource(widget) {
@@ -3421,8 +3423,10 @@ async function startSerialPlotterApplication() {
                 finishPageRename(true);
                 const page = findPage();
                 if (!page) return;
-                if (action === 'copy') addWorkspacePage(page);
-                else {
+                if (action === 'copy') {
+                    actionConfirmation.request(page, label, `确定复制页面“${page.name}”吗？`,
+                        () => addWorkspacePage(page), '确认复制', { destructive: false });
+                } else {
                     const count = page === currentWorkspacePage() ? widgets.widgets.size : page.widgets.length;
                     actionConfirmation.request(page, label,
                         '确定关闭页面“' + page.name + '”吗？该页的 ' + count + ' 个控件将一并关闭。',
