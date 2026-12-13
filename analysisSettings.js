@@ -168,7 +168,7 @@
     const stftPhaseReferences = [['center', '窗口中心'], ['start', '窗口最旧样点'],
         ['end', '窗口最新样点'], ['dominant', '相对主频相位']];
     function normalizeWavelet({ channel: index = 0, basis = 'morlet', viewMode = 'magnitude', phaseUnit = 'radians', edgeExtension = 'mirror',
-        freezeXOnZoom = false, showEdgeHatching = true, removeDc = false, frequencyRows = 0, timeColumns = 0, timeStride = 0,
+        freezeXOnZoom = true, showEdgeHatching = true, removeDc = false, frequencyRows = 0, timeColumns = 0, timeStride = 0,
         pixelScaleMode = 'auto', pixelMin = 0, pixelMax = 1, pixelSignedMin = -1, pixelSignedMax = 1,
         yAuto = true, yMin = 1, yMax = 500, frequencyScale = !yAuto && yMin === 0 ? 'linear' : 'log',
         stftOverlap = defaultManualStftOverlap, stftStepEnabled = stftOverlap !== defaultManualStftOverlap,

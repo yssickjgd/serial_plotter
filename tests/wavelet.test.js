@@ -433,10 +433,10 @@ test('resuming a wavelet from pause establishes an STFT baseline at the newest c
     assert.equal(view.waveletDrawSnapshot.lastColumnEnd, 204);
 });
 
-test('frozen STFT selections keep full coverage while capture advances and scrollbars pan', async t => {
+test('STFT zoom freezes by default and keeps full coverage while capture advances and scrollbars pan', async t => {
     const f = bootArrayApplication(); t.after(() => f.app.dispose());
     const { source, view, refs } = f.app.widgets.create({ type: 'wavelet', settings: {
-        freezeXOnZoom: true, stftWindowPoints: 64, stftStepEnabled: true, stftOverlap: 75
+        stftWindowPoints: 64, stftStepEnabled: true, stftOverlap: 75
     } });
     source.sampleRate.rate = 1000;
     const fill = (from, stop) => {
@@ -470,7 +470,7 @@ test('frozen STFT selections keep full coverage while capture advances and scrol
 test('a live STFT zoom follows incoming samples and can scroll to retained history before the default window', async t => {
     const f = bootArrayApplication({ version: 3, global: { plotWindowPoints: '400' }, dataEngine: { mode: 'Data_Array' },
         widgets: [], workspace: { step: 10, rects: {} } }); t.after(() => f.app.dispose());
-    const { source, view } = f.app.widgets.create({ type: 'wavelet', settings: { stftWindowPoints: 64 } });
+    const { source, view } = f.app.widgets.create({ type: 'wavelet', settings: { stftWindowPoints: 64, freezeXOnZoom: false } });
     source.sampleRate.rate = 1000;
     view.setSettings(view.settings, 400);
     const fill = (from, to) => {
@@ -677,7 +677,7 @@ test('wavelet widget accepts one channel, switches phase, exports, and restores 
     canvas.getContext = () => ({ createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData() {} });
     canvas.toDataURL = () => { throw new Error('live rendering must not encode PNG'); };
     f.app.widgets.activate(widget.id);
-    assert.equal(f.get('wavelet-freezeXOnZoom').checked, false);
+    assert.equal(f.get('wavelet-freezeXOnZoom').checked, true);
     assert.equal(f.get('wavelet-showEdgeHatching').checked, true);
     for (let i = 0; i < 1024; i++) {
         const samples = new Float64Array(widget.source.frames.rawChannelCount);
@@ -760,13 +760,15 @@ test('wavelet widget accepts one channel, switches phase, exports, and restores 
     assert.match(csv, /^time_s,frequency_hz,magnitude,phase_rad,status\r\n/);
     assert.ok(csv.split('\r\n').some(line => line.split(',')[3]?.match(/^-?\d/)));
     assert.match(csv, /,reference\r\n/);
-    f.change('wavelet-freezeXOnZoom', true);
+    f.change('wavelet-freezeXOnZoom', false);
     f.change('wavelet-basis', 'mexicanHat');
     assert.equal(widget.settings.viewMode, 'magnitude');
     assert.ok(f.get('wavelet-viewMode').options.find(option => option.value === 'phase').disabled);
     f.app.applyConfig(JSON.parse(JSON.stringify(f.app.getConfig())));
     assert.equal(f.app.widgets.widgets.get(widget.id).settings.channel, 1);
     assert.equal(f.app.widgets.widgets.get(widget.id).settings.basis, 'mexicanHat');
-    assert.equal(f.app.widgets.widgets.get(widget.id).settings.freezeXOnZoom, true);
+    assert.equal(f.app.widgets.widgets.get(widget.id).settings.freezeXOnZoom, false);
+    f.app.widgets.activate(widget.id);
+    assert.equal(f.get('wavelet-freezeXOnZoom').checked, false);
     assert.equal(f.app.widgets.widgets.get(widget.id).settings.showEdgeHatching, false);
 });

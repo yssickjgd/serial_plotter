@@ -24,7 +24,7 @@ const GLOBAL_DEFAULTS = {
 const WAVE_DEFAULTS = {
     connectionSource: 'primary', engineSource: null, plotViewMode: 'time', plotTraceMode: 'both',
     computeWindowPoints: 0,
-    plotTimeXUnit: 'samples', plotTimeXUnitExplicit: false, plotTimeFreezeXOnZoom: false, plotFreqXUnit: 'hz', xSignificantDigits: 0, ySignificantDigits: 0,
+    plotTimeXUnit: 'samples', plotTimeXUnitExplicit: false, plotTimeFreezeXOnZoom: true, plotFreqXUnit: 'hz', xSignificantDigits: 0, ySignificantDigits: 0,
     plotFreqXScale: 'log', plotFreqYScale: 'linear', plotFftWindow: 'hann', plotFftRemoveDc: true,
     plotFftStepEnabled: false, plotFftOverlap: 50,
     plotContent: 'samples', plotMagnitudeUnit: 'db', plotDbFactor: '10', plotPhaseUnwrap: true, plotPhaseUnit: 'radians',
@@ -145,7 +145,6 @@ function normalizeWidgetSettings(type, settings = {}, globals = GLOBAL_DEFAULTS,
         const result = pick(settings, WAVE_DEFAULTS);
         result.computeWindowPoints = widgetConfigUtils.parseComputeWindowPoints(result.computeWindowPoints, { clamp: restoring });
         result.plotFftOverlap = widgetConfigUtils.parseIntInRange(result.plotFftOverlap, 0, widgetLimits.maxFftOverlap, '分段重叠率');
-        if (restoring && settings.plotTimeFreezeXOnZoom === undefined) result.plotTimeFreezeXOnZoom = true;
         const { normalizeAxisNumberSettings } = typeof module !== 'undefined' ? require('./plotMath') : globalThis.SerialPlotter;
         Object.assign(result, normalizeAxisNumberSettings(settings));
         result.plotResponseTimePoints = settings.plotResponseTimePoints ?? settings.plotResponsePoints ?? WAVE_DEFAULTS.plotResponseTimePoints;

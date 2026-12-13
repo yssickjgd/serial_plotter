@@ -133,10 +133,11 @@ test('time zoom freeze is per widget and visible only in sampled time mode', asy
     const f = bootApplication(); t.after(() => f.app.dispose());
     const first = f.app.widgets.create({ type: 'wave' });
     const option = f.get('plot-time-freeze-x-on-zoom'), section = f.get('wrap-plot-time-axis');
-    assert.equal(option.checked, false);
+    assert.equal(option.checked, true);
+    assert.equal(first.view.timeFreezeXOnZoom, true);
     assert.equal(section.style.display, '');
-    f.change(option.id, true);
-    assert.equal(first.settings.plotTimeFreezeXOnZoom, true);
+    f.change(option.id, false);
+    assert.equal(first.settings.plotTimeFreezeXOnZoom, false);
     for (const mode of ['frequency', 'phase']) {
         f.change('plot-view-mode', mode);
         assert.equal(section.style.display, 'none');
@@ -150,12 +151,13 @@ test('time zoom freeze is per widget and visible only in sampled time mode', asy
     await f.app.engineView.apply();
     f.applyCommunicationSettings();
     const second = f.app.widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
-    assert.equal(option.checked, false);
+    assert.equal(option.checked, true);
+    assert.equal(second.view.timeFreezeXOnZoom, true);
     assert.equal(section.style.display, '');
     assert.equal(option.disabled, false);
     const saved = f.app.getConfig();
     const restored = bootApplication(saved); t.after(() => restored.app.dispose());
-    for (const [id, expected] of [[first.id, true], [second.id, false]]) {
+    for (const [id, expected] of [[first.id, false], [second.id, true]]) {
         restored.app.widgets.activate(id);
         assert.equal(restored.get(option.id).checked, expected);
         assert.equal(restored.app.widgets.widgets.get(id).settings.plotTimeFreezeXOnZoom, expected);
