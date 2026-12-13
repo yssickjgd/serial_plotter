@@ -127,7 +127,6 @@
             const row = this.records.get(widget);
             return this.mode === 'auto' && Boolean(row?.promoted && row.active && Number.isFinite(row.waitingSince));
         }
-        canBorrow(widget) { return (this.records.get(widget)?.lastDrawMs ?? 0) <= 5; }
 
         summary(now) {
             return Array.from(this.records.values(), row => {

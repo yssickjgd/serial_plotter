@@ -603,11 +603,7 @@ test('global waveforms receive aligned batches while painting is deferred and an
         for (const [id, callback] of deferred) f.rafs.set(id, callback);
     }
     await f.tick(10);
-    assert.equal(wave.view.completedDraws, before, 'a background chart waits for its next presentation slot');
-    const remaining = Math.ceil(wave.presentationDue - f.context.performance.now());
-    assert.ok(remaining > 0);
-    await f.tick(remaining);
-    assert.ok(wave.view.completedDraws > before);
+    assert.ok(wave.view.completedDraws > before, 'the background chart draws once the frame can run');
     assert.equal(widgets.active, other);
 });
 

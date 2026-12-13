@@ -151,7 +151,7 @@ test('wave trace style defaults to both and restores each widget selection acros
     assert.throws(() => require('../widgetConfig').validateWorkspaceConfig(config), /轨迹样式/);
 });
 
-test('workspace overview coalesces background drawing and STFT work while the selected widget stays responsive', async t => {
+test('background drawing and STFT work coalesce and can advance each frame alongside the selected widget', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const widgets = f.app.widgets;
     const byte = widgets.create({ type: 'byte' }), heat = widgets.create({ type: 'wavelet' });
@@ -166,11 +166,14 @@ test('workspace overview coalesces background drawing and STFT work while the se
     count(heat.view, 'updateWavelet', 'stft');
     count(wave.view, 'draw', 'wave');
     for (let i = 0; i < 12; i++) {
-        for (const widget of [byte, heat, wave]) widget.view.invalidateData();
+        for (const widget of [byte, heat, wave]) {
+            widget.view.invalidateData();
+            widget.view.invalidateData();
+        }
         await f.tick(10);
     }
-    assert.ok(counts.log >= 1 && counts.log <= 3, 'background log paints: ' + counts.log);
-    assert.ok(counts.stft >= 1 && counts.stft <= 3, 'background STFT dispatch opportunities: ' + counts.stft);
+    assert.ok(counts.log >= 8 && counts.log <= 12, 'background log paints: ' + counts.log);
+    assert.ok(counts.stft >= 8 && counts.stft <= 12, 'background STFT dispatch opportunities: ' + counts.stft);
     assert.ok(counts.wave >= 8, 'selected waveform paints: ' + counts.wave);
 });
 
@@ -203,8 +206,6 @@ test('unselected widgets share the drawing budget in queue order even when every
     workspace.activate(null);
     const drawn = [];
     widgets.presentationJobs.clear();
-    for (const view of views) view.presentationDue = 0;
-
     for (let frame = 0; frame < 9; frame++) {
         for (const view of views) widgets._queuePresentation(view, () => {
             drawn.push(view.id);
@@ -221,6 +222,46 @@ test('unselected widgets share the drawing budget in queue order even when every
     assert.equal(widgets._foregroundPresentation(), views[0]);
     workspace.activate(null);
     assert.equal(widgets._foregroundPresentation(), null);
+});
+
+test('a selected widget keeps the first frame slot and hands unused time to background jobs', async t => {
+    const f = bootApplication({ version: 3, global: {}, dataEngine: { mode: 'Data_Array' }, widgets: [] });
+    t.after(() => f.app.dispose());
+    const { widgets } = f.app;
+    const expensive = widgets.create({ type: 'wave' }), light = widgets.create({ type: 'wave' });
+    const foreground = widgets.create({ type: 'wave' });
+    await f.tick(100);
+    widgets.presentationJobs.clear();
+    const order = [];
+    const job = (widget, cost) => widgets._queuePresentation(widget, () => {
+        order.push(widget.id);
+        f.advanceClockWithoutTasks(cost);
+    });
+    const frame = () => {
+        widgets._cancelPresentation();
+        widgets._presentWidgets();
+    };
+
+    job(expensive, 6);
+    frame();
+    order.length = 0;
+    f.advanceClockWithoutTasks(10);
+
+    job(expensive, 6);
+    job(light, 1);
+    job(foreground, 17);
+    frame();
+    assert.deepEqual(order, [foreground.id], 'a foreground draw that uses the whole frame defers background work');
+    assert.equal(widgets.presentationJobs.size, 2);
+
+    job(foreground, 12);
+    frame();
+    assert.deepEqual(order, [foreground.id, foreground.id, light.id], 'short work can use the remaining budget first');
+
+    f.advanceClockWithoutTasks(4);
+    job(foreground, 1);
+    frame();
+    assert.deepEqual(order, [foreground.id, foreground.id, light.id, foreground.id, expensive.id]);
 });
 
 test('the newly focused widget paints before background work scheduled for the same frame', async t => {
@@ -262,9 +303,12 @@ test('automatic latency scheduling advances one ready background widget and serv
         target.intersecting = true;
         target.view.isPaused = false;
         target.view.latencyProgress = () => ({ live: true, status: 'current', tracks: [{ id: 0, ready: 2, painted }] });
-        target.presentationDue = f.context.performance.now() + 1250;
         widgets._queuePresentation(target, () => { throw Error('superseded paint'); });
-        widgets._queuePresentation(target, () => { painted = 2; draws.push(target.id); });
+        widgets._queuePresentation(target, () => {
+            painted = 2;
+            draws.push(target.id);
+            if (target === first) f.advanceClockWithoutTasks(9);
+        });
     }
     for (let i = 0; i < 2; i++) {
         f.advanceClockWithoutTasks(250);
@@ -272,17 +316,16 @@ test('automatic latency scheduling advances one ready background widget and serv
     }
     assert.ok(widgets.presentationLatency.isPromoted(first), JSON.stringify(widgets.presentationLatency.summary(f.context.performance.now())));
     assert.ok(widgets.presentationLatency.isPromoted(second));
-    ordinary.presentationDue = 0;
-    widgets._queuePresentation(ordinary, () => { f.advanceClockWithoutTasks(6); draws.push(ordinary.id); });
+    widgets._queuePresentation(ordinary, () => { f.advanceClockWithoutTasks(9); draws.push(ordinary.id); });
     widgets._queuePresentation(foreground, () => draws.push(foreground.id));
     widgets.focusPaintPending = foreground.id;
     widgets._presentWidgets();
     assert.deepEqual(draws, [foreground.id]);
     widgets._presentWidgets();
-    assert.deepEqual(draws, [foreground.id, first.id, ordinary.id]);
+    assert.deepEqual(draws, [foreground.id, first.id]);
     assert.ok(widgets.presentationJobs.has(second), 'only one background widget is advanced per frame');
     widgets._presentWidgets();
-    assert.equal(draws.at(-1), second.id);
+    assert.deepEqual(draws, [foreground.id, first.id, second.id, ordinary.id]);
 });
 
 test('byte logs keep following across the native scroll events from entering and leaving title focus', async t => {
