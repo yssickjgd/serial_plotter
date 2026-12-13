@@ -3129,15 +3129,16 @@ async function startSerialPlotterApplication() {
             workspace: { step: 10, zoom: 1, rects: {} }, referenceId: null };
     }
 
-    function addWorkspacePage(copy = false) {
-        const current = currentWorkspacePage(), page = newWorkspacePage();
-        if (copy) {
-            workspace.settleView();
-            const snapshot = snapshotWorkspacePage();
+    function addWorkspacePage(source = null) {
+        const page = newWorkspacePage();
+        if (source) {
+            const current = source === currentWorkspacePage();
+            if (current) workspace.settleView();
+            const snapshot = current ? snapshotWorkspacePage() : JSON.parse(JSON.stringify(source));
             const ids = new Map(), occupied = new Set([
                 ...widgets.widgets.keys(), ...[...inactiveWidgets()].map(widget => widget.id), ...connectionSources.keys()
             ]);
-            const copyName = current.name + ' 副本';
+            const copyName = source.name + ' 副本';
             page.name = copyName;
             for (let count = 2; pageState.pages.some(entry => entry.name === page.name); count++)
                 page.name = copyName + ' ' + count;
@@ -3150,17 +3151,33 @@ async function startSerialPlotterApplication() {
             page.workspace = { ...snapshot.workspace,
                 rects: Object.fromEntries(Object.entries(snapshot.workspace.rects).map(([id, rect]) => [ids.get(id), rect])) };
             page.referenceId = ids.get(snapshot.referenceId) ?? null;
-            if (ids.has(widgets.activeId)) pageSelections.set(page.id, ids.get(widgets.activeId));
-            for (const [id, newId] of ids) retainByteRecord(widgets.widgets.get(id), newId);
+            const selected = current ? widgets.activeId : pageSelections.get(source.id);
+            if (ids.has(selected)) pageSelections.set(page.id, ids.get(selected));
+            for (const [id, newId] of ids) {
+                const widget = widgets.widgets.get(id), record = inactiveByteRecords.get(id);
+                if (widget) retainByteRecord(widget, newId);
+                else if (record?.capture.retainSource(record.source)) inactiveByteRecords.set(newId, { ...record, id: newId });
+            }
         }
         pageState.version = 4;
-        pageState.pages.splice(pageState.pages.indexOf(current) + 1, 0, page);
+        if (source) pageState.pages.splice(pageState.pages.indexOf(source) + 1, 0, page);
+        else pageState.pages.push(page);
         switchWorkspacePage(page);
     }
 
     function closeWorkspacePage(page) {
-        if (page !== currentWorkspacePage()) return;
         const index = pageState.pages.indexOf(page);
+        if (index < 0) return;
+        if (page !== currentWorkspacePage()) {
+            pageState.pages.splice(index, 1);
+            pageSelections.delete(page.id);
+            for (const { id } of page.widgets) releaseInactiveByteRecord(id);
+            syncExportSources();
+            scheduleWorkspaceScopeCheck();
+            renderWorkspacePages({ focus: true });
+            void saveNow();
+            return;
+        }
         let target = pageState.pages[index + 1] ?? pageState.pages[index - 1];
         if (!target) {
             target = { ...newWorkspacePage(), name: '页面 1' };
@@ -3322,78 +3339,139 @@ async function startSerialPlotterApplication() {
         setSidebarOpen(side, open);
     });
     for (const side of ['left', 'right']) listen(el(`sidebar-close-${side}`), 'click', () => setSidebarOpen(side, false));
-    const pageTabs = el('workspace-page-tabs'), pageName = el('workspace-page-name');
-    let renamingPage = null;
+    const pageTabs = el('workspace-page-tabs'), pageAdd = el('workspace-page-add');
+    let pageRename = null;
+    function createWorkspacePageTab(id) {
+        const group = document.createElement('div'), name = document.createElement('span'), tab = document.createElement('button');
+        const findPage = () => pageState.pages.find(page => page.id === id);
+        group.id = 'workspace-page-entry-' + id;
+        group.className = 'workspace-page-tab';
+        group.setAttribute('role', 'presentation');
+        name.className = 'workspace-page-label';
+        tab.type = 'button';
+        tab.id = 'workspace-tab-' + id;
+        tab.setAttribute('role', 'tab');
+        tab.setAttribute('aria-controls', 'workspace-viewport');
+        tab.setAttribute('aria-keyshortcuts', 'F2');
+        tab.setAttribute('data-page-id', id);
+        tab.addEventListener('click', () => {
+            finishPageRename(true);
+            const page = findPage();
+            if (page) switchWorkspacePage(page);
+        });
+        tab.addEventListener('dblclick', () => {
+            const page = findPage();
+            if (page) startPageRename(page);
+        });
+        name.append(tab);
+        group.append(name);
+
+        for (const [action, label] of [['copy', '复制页面'], ['close', '关闭页面']]) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'workspace-page-icon';
+            button.setAttribute('data-page-action', action);
+            button.title = label;
+            if (action === 'close') button.textContent = '×';
+            button.addEventListener('click', () => {
+                finishPageRename(true);
+                const page = findPage();
+                if (!page) return;
+                if (action === 'copy') addWorkspacePage(page);
+                else {
+                    const count = page === currentWorkspacePage() ? widgets.widgets.size : page.widgets.length;
+                    actionConfirmation.request(page, label,
+                        '确定关闭页面“' + page.name + '”吗？该页的 ' + count + ' 个控件将一并关闭。',
+                        () => closeWorkspacePage(page), '确认关闭');
+                }
+            });
+            group.append(button);
+        }
+        return group;
+    }
+
+    function updateWorkspacePageTab(page, group) {
+        const tab = group.firstElementChild.firstElementChild;
+        if (tab.textContent !== page.name) tab.title = tab.textContent = page.name;
+        group.children[1].setAttribute('aria-label', '复制页面「' + page.name + '」');
+        group.children[2].setAttribute('aria-label', '关闭页面「' + page.name + '」');
+        return tab;
+    }
+
     function renderWorkspacePages({ focus = false } = {}) {
         const current = currentWorkspacePage();
+        const groups = pageState.pages.map(({ id }) => el('workspace-page-entry-' + id) ?? createWorkspacePageTab(id));
+        // Keep existing tab buttons in the DOM when switching so that both clicks in a double-click reach the same button.
+        if (groups.length !== pageTabs.children.length || groups.some((group, index) => group !== pageTabs.children[index]))
+            pageTabs.replaceChildren(...groups);
         let activeTab;
-        const tabs = pageState.pages.map(page => {
-            const tab = document.createElement('button'), selected = page === current;
-            tab.type = 'button';
-            tab.id = 'workspace-tab-' + page.id;
-            tab.setAttribute('role', 'tab');
-            tab.setAttribute('aria-controls', 'workspace-viewport');
+        pageState.pages.forEach((page, index) => {
+            const group = groups[index], selected = page === current;
+            const tab = updateWorkspacePageTab(page, group);
+            group.classList.toggle('is-active', selected);
             tab.setAttribute('aria-selected', String(selected));
             tab.setAttribute('tabindex', selected ? '0' : '-1');
-            tab.setAttribute('data-page-id', page.id);
-            tab.title = tab.textContent = page.name;
-            tab.addEventListener('pointerdown', event => {
-                if (renamingPage && event.button === 0) event.preventDefault();
-            });
-            tab.addEventListener('click', () => {
-                finishPageRename(true);
-                switchWorkspacePage(page);
-            });
             if (selected) activeTab = tab;
-            return tab;
         });
-        pageTabs.replaceChildren(...tabs);
         el('workspace-viewport').setAttribute('aria-labelledby', activeTab.id);
-        activeTab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        const activeGroup = activeTab.parentElement.parentElement;
+        const scrollTarget = activeGroup === groups.at(-1) ? pageAdd : activeTab;
+        scrollTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
         if (focus) activeTab.focus({ preventScroll: true });
     }
+
+    function startPageRename(page) {
+        if (pageRename?.page === page) return;
+        finishPageRename(true);
+        if (page !== currentWorkspacePage()) switchWorkspacePage(page);
+        const tab = el('workspace-tab-' + page.id), input = document.createElement('input');
+        input.id = 'workspace-page-name';
+        input.type = 'text';
+        input.setAttribute('aria-label', '页面名称');
+        input.setAttribute('autocomplete', 'off');
+        input.value = page.name;
+        pageRename = { page, tab, input };
+        input.addEventListener('blur', () => finishPageRename(true));
+        input.addEventListener('keydown', event => {
+            if (event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
+            event.preventDefault();
+            finishPageRename(event.key === 'Enter', true);
+        });
+        tab.parentElement.append(input);
+        input.focus(); input.select?.();
+    }
+
     function finishPageRename(save, focus = false) {
-        if (!renamingPage) return;
-        const page = renamingPage, value = pageName.value.trim();
-        renamingPage = null;
-        pageName.hidden = true;
-        const tab = el('workspace-tab-' + page.id);
+        if (!pageRename) return;
+        const { page, tab, input } = pageRename, value = input.value.trim();
+        pageRename = null;
+        input.remove();
         if (save && page === currentWorkspacePage() && value && value !== page.name) {
             page.name = value;
             pageState.version = 4;
-            tab.title = tab.textContent = value;
+            updateWorkspacePageTab(page, tab.parentElement.parentElement);
             syncExportSources();
             void saveNow();
         }
-        if (focus) tab?.focus({ preventScroll: true });
+        if (focus) tab.focus({ preventScroll: true });
     }
-    listen(el('workspace-page-add'), 'click', () => addWorkspacePage());
-    listen(el('workspace-page-copy'), 'click', () => addWorkspacePage(true));
-    listen(el('workspace-page-rename'), 'click', () => {
-        renamingPage = currentWorkspacePage();
-        pageName.hidden = false; pageName.value = renamingPage.name;
-        pageName.focus(); pageName.select?.();
-    });
-    listen(pageName, 'blur', () => finishPageRename(true));
-    listen(pageName, 'keydown', event => {
-        if (event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
-        event.preventDefault();
-        finishPageRename(event.key === 'Enter', true);
-    });
-    listen(el('workspace-page-close'), 'click', () => {
-        const page = currentWorkspacePage();
-        actionConfirmation.request(page, '关闭页面',
-            '确定关闭页面“' + page.name + '”吗？该页的 ' + widgets.widgets.size + ' 个控件将一并关闭。',
-            () => closeWorkspacePage(page), '确认关闭');
-    });
+
+    listen(pageAdd, 'click', () => { finishPageRename(true); addWorkspacePage(); });
+    listen(pageTabs.parentElement, 'pointerdown', event => {
+        if (pageRename && event.button === 0 && event.target?.closest?.('button')) event.preventDefault();
+    }, { capture: true });
     listen(pageTabs, 'keydown', event => {
-        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-        const tabs = [...pageTabs.children], index = tabs.indexOf(event.target);
+        const tabs = [...pageTabs.querySelectorAll('[role="tab"]')], index = tabs.indexOf(event.target);
         if (index < 0) return;
-        event.preventDefault();
-        const target = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
-            (index + (event.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length;
-        tabs[target].focus();
+        if (event.key === 'F2') {
+            event.preventDefault();
+            startPageRename(pageState.pages[index]);
+        } else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+            event.preventDefault();
+            const target = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+                (index + (event.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length;
+            tabs[target].focus();
+        }
     });
     const help = el('workspace-help'), helpToggle = el('workspace-help-toggle');
     const latencyPanel = el('workspace-latency'), latencyToggle = el('workspace-latency-toggle');

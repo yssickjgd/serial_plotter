@@ -2,6 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { bootApplication } = require('./helpers/widgetAppHarness');
 async function applyEngine(f) { const ready = f.app.engineView.apply(); await f.settle(); await ready; }
+const pageTab = (f, id) => f.get('workspace-tab-' + id);
+const pageAction = (f, action, id = f.app.getConfig().activePageId ?? 'page-1') =>
+    pageTab(f, id).parentElement.parentElement.querySelector('[data-page-action="' + action + '"]');
 
 test('workspace pages copy independently, confirm destructive actions, and restore on reload', async t => {
     const initial = require('../widgetConfig').migrateWorkspaceConfig({});
@@ -14,11 +17,11 @@ test('workspace pages copy independently, confirm destructive actions, and resto
     const activePage = () => f.app.getConfig().pages.find(page => page.id === f.app.getConfig().activePageId);
     const confirm = f.get('widget-delete-confirm');
     const capture = f.app.service;
-    f.click('workspace-page-rename');
+    pageTab(f, 'page-1').dispatchEvent({ type: 'dblclick' });
     const name = f.get('workspace-page-name');
     name.value = '串口波形';
     name.dispatchEvent({ type: 'keydown', key: 'Enter' });
-    f.click('workspace-page-copy');
+    pageAction(f, 'copy').click();
     assert.deepEqual(names(), ['串口波形', '串口波形 副本']);
     const copied = activePage();
     assert.notEqual(copied.widgets[0].id, 'wave-1');
@@ -33,7 +36,7 @@ test('workspace pages copy independently, confirm destructive actions, and resto
     f.click('widget-delete-confirm');
     assert.equal(activePage().workspace.rects[copied.widgets[0].id].x, 0);
     assert.equal(f.app.getConfig().pages[0].workspace.rects['wave-1'].x, 80);
-    f.click('workspace-page-close');
+    pageAction(f, 'close').click();
     assert.equal(confirm.textContent, '确认关闭');
     f.click('widget-delete-cancel');
     assert.equal(names().length, 2);
@@ -42,10 +45,10 @@ test('workspace pages copy independently, confirm destructive actions, and resto
     const restored = boot(t, saved);
     assert.equal(restored.app.getConfig().activePageId, copied.id);
     assert.equal(restored.app.widgets.widgets.get(copied.widgets[0].id).title, copied.widgets[0].title);
-    restored.click('workspace-page-close');
+    pageAction(restored, 'close').click();
     restored.click('widget-delete-confirm');
     assert.equal(restored.app.widgets.widgets.has('wave-1'), true);
-    restored.click('workspace-page-close');
+    pageAction(restored, 'close').click();
     restored.click('widget-delete-confirm');
     assert.equal(restored.app.widgets.widgets.size, 0);
     assert.equal(restored.app.getConfig().pages.length, 1);
@@ -73,10 +76,40 @@ test('switching pages keeps the shared raw parser, export choice and subsequent 
     f.get('workspace-page-tabs').querySelector('[data-page-id="page-1"]').click();
     assert.equal(widgets.widgets.get(monitor.id).source, record);
     assert.equal(record.refs, 1);
-    f.click('workspace-page-close');
+    pageAction(f, 'close').click();
     f.click('widget-delete-confirm');
     assert.equal(service.sources.has(record), false);
     assert.equal(service.history.endByte, firstEnd + 4);
+});
+
+test('compact tabs target their own pages and append new pages next to the add icon', t => {
+    const config = require('../widgetConfig').migrateWorkspaceConfig({});
+    Object.assign(config.widgets.find(widget => widget.id === 'byte-1').settings, { captureMode: 'hex', hexBoundary: 'idle-basic' });
+    const f = boot(t, config), rawSource = f.app.widgets.widgets.get('byte-1').source;
+    const tabs = f.get('workspace-page-tabs'), add = f.get('workspace-page-add');
+    assert.equal(tabs.parentElement.children[1], add);
+    assert.equal(tabs.parentElement.children.length, 2);
+    add.click();
+    const active = f.app.getConfig().activePageId;
+    assert.equal(active, 'page-2');
+    assert.equal(f.app.widgets.widgets.size, 0);
+    assert.deepEqual(pageTab(f, 'page-1').parentElement.parentElement.children.slice(1).map(button => button.dataset.pageAction),
+        ['copy', 'close']);
+    pageAction(f, 'copy', 'page-1').click();
+    let cfg = f.app.getConfig();
+    assert.deepEqual(Array.from(cfg.pages, page => page.id), ['page-1', 'page-3', 'page-2']);
+    assert.equal(cfg.activePageId, 'page-3');
+    assert.equal(f.app.widgets.widgets.size, 2);
+    assert.equal([...f.app.widgets.widgets.values()].find(widget => widget.type === 'byte').source, rawSource);
+    pageAction(f, 'close', 'page-1').click();
+    assert.match(f.get('widget-delete-message').textContent, /页面 1.*2 个控件/);
+    f.click('widget-delete-confirm');
+    cfg = f.app.getConfig();
+    assert.deepEqual(Array.from(cfg.pages, page => page.id), ['page-3', 'page-2']);
+    assert.equal(rawSource.refs, 1);
+    assert.equal(cfg.activePageId, 'page-3');
+    add.click();
+    assert.deepEqual(Array.from(f.app.getConfig().pages, page => page.id), ['page-3', 'page-2', 'page-4']);
 });
 
 test('global clear and resume reset inactive sampled viewports but preserve response settings', t => {

@@ -1100,20 +1100,35 @@ input.channel-name-input {
 .workspace-toolbar :is(button, select):focus-visible { outline: 2px solid #79b5e6; outline-offset: 1px; }
 .workspace-page-bar {
     display: flex; align-items: stretch; flex: 0 0 auto; min-width: 0; min-height: 30px;
-    border-bottom: 1px solid #384957; background: #18212b; color: #dce6ee; font: inherit;
+    overflow-x: auto; border-bottom: 1px solid #384957; background: #18212b; color: #dce6ee; font: inherit;
 }
-.workspace-page-tabs, .workspace-page-actions { display: flex; align-items: stretch; overflow-x: auto; }
-.workspace-page-tabs { flex: 1 1 auto; min-width: 32px; }
-.workspace-page-actions { flex: 0 1 auto; margin-left: auto; }
+.workspace-page-tabs, .workspace-page-tab { display: flex; flex: none; align-items: stretch; }
+.workspace-page-tab { border-right: 1px solid #384957; padding-right: 2px; }
+.workspace-page-tab.is-active { background: #25405a; box-shadow: inset 0 -2px #79b5e6; }
 .workspace-page-bar button {
-    flex: none; padding: 4px 9px; border: 0; border-right: 1px solid #384957; border-radius: 0;
-    background: transparent; color: inherit; white-space: nowrap; font: inherit; cursor: pointer;
+    flex: none; border: 0; border-radius: 0; background: transparent; color: inherit;
+    white-space: nowrap; font: inherit; cursor: pointer;
 }
-.workspace-page-tabs button { max-width: min(200px, 52vw); overflow: hidden; text-overflow: ellipsis; }
-.workspace-page-bar button:hover, .workspace-page-tabs [aria-selected="true"] { background: #25405a; }
-.workspace-page-tabs [aria-selected="true"] { box-shadow: inset 0 -2px #79b5e6; }
+.workspace-page-label { position: relative; display: flex; }
+.workspace-page-label button {
+    padding: 4px 7px; min-width: 68px; max-width: min(176px, 45vw);
+    overflow: hidden; text-overflow: ellipsis;
+}
+#workspace-page-name {
+    position: absolute; inset: 2px; width: calc(100% - 4px); box-sizing: border-box; border-radius: 2px;
+    border: 1px solid #79b5e6; padding: 0 4px; background: #101c28; color: #dce6ee; font: inherit;
+}
+.workspace-page-bar button:hover { background: #36516a; }
 .workspace-page-bar button:focus-visible { outline: 2px solid #9cd1ff; outline-offset: -2px; }
-#workspace-page-name { align-self: center; width: min(180px, 26vw); margin: 2px 5px; }
+.workspace-page-bar .workspace-page-icon { position: relative; width: 23px; padding: 0; font-size: 17px; line-height: 1; }
+.workspace-page-bar #workspace-page-add { width: 29px; font-size: 19px; }
+.workspace-page-icon[data-page-action="copy"]::before, .workspace-page-icon[data-page-action="copy"]::after {
+    content: ''; position: absolute; top: 50%; left: 50%; width: 7px; height: 8px; border: 1px solid currentColor;
+    border-radius: 1px; transform: translate(-3px, -3px);
+}
+.workspace-page-icon[data-page-action="copy"]::before {
+    border-right: 0; border-bottom: 0; transform: translate(-6px, -6px);
+}
 .workspace-viewport { flex: 1 1 0; min-height: 120px; min-width: 0; overflow: auto; background: #0c1117; }
 .workspace-surface {
     --workspace-step: 10px;
