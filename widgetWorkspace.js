@@ -29,12 +29,13 @@
 
     class WidgetWorkspace {
         constructor({ viewport, surface, step = 10, zoom = 1, onActivate = () => {}, onResize = () => {}, onZoomChange = () => {},
-            onLayoutChange = () => {}, onScrollChange = () => {}, onFocusChange = () => {}, onDelete = () => {}, onDrop = () => {},
+            onLayoutChange = () => {}, onScrollChange = () => {}, onFocusChange = () => {}, onDelete = () => {},
+            onDrop = () => {}, cancelWidgetDrop = () => false,
             document = root.document, window = root.window }) {
             if (!STEPS.includes(step)) throw new RangeError('Workspace step must be 10, 20 or 40');
             if (!validZoom(zoom)) throw new RangeError('Workspace zoom must be between 0.25 and 5');
             Object.assign(this, { viewport, surface, step, zoom, onActivate, onResize, onZoomChange, onLayoutChange,
-                onDelete, onDrop, onFocusChange, document, window });
+                onDelete, onDrop, onFocusChange, cancelWidgetDrop, document, window });
             this.entries = new Map();
             this.activeId = null;
             this.selectedIds = new Set();
@@ -601,6 +602,7 @@
             const bodyStyle = this.document.body.style;
             this.gesture = { ...details, pointerId: event.pointerId, x: event.clientX, y: event.clientY,
                 scrollLeft: this.viewport.scrollLeft, scrollTop: this.viewport.scrollTop,
+                anchor: details.direction === 'move' ? this._point(event) : null,
                 cursor: bodyStyle.cursor, userSelect: bodyStyle.userSelect };
             bodyStyle.cursor = details.marquee ? 'crosshair' : details.direction === 'move' || details.library ? 'grabbing' : details.direction + '-resize';
             bodyStyle.userSelect = 'none';
@@ -669,7 +671,7 @@
         _pointerUp(event) {
             if (event.pointerId !== this.gesture?.pointerId) return;
             if (this.gesture.library) this._libraryPreview(event);
-            this._finish(false);
+            this._finish(this.gesture.direction === 'move' && this.cancelWidgetDrop(event));
         }
 
         _finish(cancelled) {
@@ -691,6 +693,43 @@
                 try { g.handle.releasePointerCapture?.(g.pointerId); } catch { /* Capture may already be released. */ }
                 if (!cancelled) this.refresh();
             }
+        }
+
+        draggedWidgets(pointerId) {
+            const drag = this.gesture;
+            if (!drag || drag.pointerId !== pointerId || drag.direction !== 'move') return null;
+            const group = drag.group ?? [{ entry: drag.entry, rect: drag.rect }];
+            return { activeId: drag.entry.id, anchor: drag.anchor,
+                items: group.map(({ entry, rect }) => ({ id: entry.id, title: entry.title, rect,
+                    minimum: { width: entry.minWidth, height: entry.minHeight } })) };
+        }
+
+        widgetTransferRects(drag, event) {
+            const area = this.viewport.getBoundingClientRect();
+            if (event.clientX < area.left || event.clientX >= area.right ||
+                event.clientY < area.top || event.clientY >= area.bottom) return [];
+            const point = this._point(event), ids = new Set(drag.items.map(item => item.id));
+            const obstacles = [...this.entries.values()].filter(entry => !ids.has(entry.id)).map(entry => entry.rect);
+            return drag.items.map(({ id, rect, minimum }) => {
+                const limits = { ...minimum, width: Math.min(minimum.width, this._viewportWidth()) };
+                const desired = this._normalize({ ...rect, x: rect.x + point.x - drag.anchor.x,
+                    y: rect.y + point.y - drag.anchor.y }, limits);
+                let placed = desired;
+                if (obstacles.some(peer => overlaps(desired, peer))) {
+                    const width = ceil(Math.max(this._width(), desired.x + desired.width), this.step);
+                    const fallback = this._place(desired, obstacles, width);
+                    const bounds = { width, height: ceil(Math.max(desired.y, fallback.y) + desired.height, this.step) };
+                    placed = moveWorkspaceRect(fallback, desired.x - fallback.x, desired.y - fallback.y,
+                        bounds, limits, { obstacles, step: this.step });
+                }
+                obstacles.push(placed);
+                return { id, rect: placed };
+            });
+        }
+
+        selectWidgets(ids, activeId) {
+            this._select(ids);
+            this.activate(activeId);
         }
 
         beginLibraryDrag(type, event, size = {}) {
@@ -773,11 +812,14 @@
         }
 
         getRect(id) { const rect = this.entries.get(id)?.rect; return rect ? { ...rect } : null; }
-        serialize() {
+        serialize({ committed = false } = {}) {
+            const drag = committed ? this.gesture : null;
+            const original = drag?.entry ? new Map((drag.group ?? [{ entry: drag.entry, rect: drag.rect }])
+                .map(({ entry, rect }) => [entry.id, rect])) : null;
             const view = this._viewPlacement();
             const positioned = view.scrollLeft || view.scrollTop || view.origin.x || view.origin.y || view.fitted || view.centerPoint;
             return { step: this.step, zoom: this.zoom, ...(positioned ? { view } : {}),
-                rects: Object.fromEntries([...this.entries].map(([id, entry]) => [id, { ...entry.rect }])) };
+                rects: Object.fromEntries([...this.entries].map(([id, entry]) => [id, { ...(original?.get(id) ?? entry.rect) }])) };
         }
 
         restore(layout) {

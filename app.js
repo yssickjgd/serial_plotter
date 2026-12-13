@@ -89,6 +89,7 @@ async function startSerialPlotterApplication() {
         report(new Error('配置读取失败，自动保存已停止；导入有效配置后可重新保存：' + (error.message ?? String(error))));
     }
     let pageState = workspacePageState(initial), switchingPage = false, nextPageNumber = 2;
+    let widgetPageMove = null, widgetPageHover = null;
     const inactiveByteRecords = new Map(), pageSelections = new Map();
     const globals = { ...initial.global, channelNames: [...initial.global.channelNames] };
     const uiLayout = { ...initial.uiLayout };
@@ -1731,6 +1732,11 @@ async function startSerialPlotterApplication() {
         onFocusChange: id => widgets?.setPresentationFocus(id),
         onActivate: id => widgets?.activate(id), onResize: id => widgets?.resize(id),
         onDelete: id => widgets?.requestRemove(id), onDrop: ({ type, rect }) => widgets?.create({ type, rect }),
+        cancelWidgetDrop(event) {
+            if (widgetPageHover?.event.pointerId !== event.pointerId) return false;
+            clearWidgetPageHover();
+            return true;
+        },
         onLayoutChange: saveSoon, onScrollChange: saveSoon });
     widgets = new S.WidgetController({ document, service, globals, workspace, deleteConfirmation: actionConfirmation, getConnections: connectionChoices,
         getLinkedChannel: linkedRawChannel, getInactiveWidgets: inactiveWidgets,
@@ -3046,14 +3052,14 @@ async function startSerialPlotterApplication() {
 
     function snapshotWorkspacePage() {
         const page = currentWorkspacePage();
-        return { ...page, widgets: widgets.serialize(), workspace: workspace.serialize(), referenceId: tools.referenceId };
+        return { ...page, widgets: widgets.serialize(), workspace: workspace.serialize({ committed: true }), referenceId: tools.referenceId };
     }
 
     function getConfig() {
         saveExportProfile(); saveWidgetExportProfile();
         const active = snapshotWorkspacePage();
         const content = pageState.version === 4 ? {
-            version: 4, activePageId: active.id,
+            version: 4, activePageId: widgetPageMove?.originId ?? active.id,
             pages: pageState.pages.map(page => page.id === active.id ? active : JSON.parse(JSON.stringify(page)))
         } : { version: 3, widgets: active.widgets, workspace: active.workspace };
         return { ...content, global: { ...globals, channelNames: [...globals.channelNames], channelRecords: widgets.getChannelRegistry().toJSON() },
@@ -3091,7 +3097,7 @@ async function startSerialPlotterApplication() {
         workspace.activate(id); widgets.activate(id);
     }
 
-    function switchWorkspacePage(target, closeCurrent = false) {
+    function switchWorkspacePage(target, { closeCurrent = false, preview = false } = {}) {
         const current = currentWorkspacePage();
         if (current.id === target.id) return;
         actionConfirmation.cancel();
@@ -3118,8 +3124,8 @@ async function startSerialPlotterApplication() {
         syncExportSources();
         scheduleWorkspaceScopeCheck();
         renderLatencyPanel();
-        renderWorkspacePages({ focus: true });
-        void saveNow();
+        renderWorkspacePages({ focus: !preview, scroll: !preview });
+        if (!preview) void saveNow();
     }
 
     function newWorkspacePage() {
@@ -3184,7 +3190,7 @@ async function startSerialPlotterApplication() {
             pageState.pages.push(target);
         }
         pageState.version = 4;
-        switchWorkspacePage(target, true);
+        switchWorkspacePage(target, { closeCurrent: true });
     }
 
     function installWidgets(config) {
@@ -3214,6 +3220,7 @@ async function startSerialPlotterApplication() {
         return applyValidatedConfig(validateStoredConfig(input));
     }
     function applyValidatedConfig(config) {
+        finishWidgetPageMove(null, false);
         actionConfirmation.cancel();
         connectionView.close(false);
         dialogAlignment.drafts.clear();
@@ -3347,6 +3354,7 @@ async function startSerialPlotterApplication() {
         group.id = 'workspace-page-entry-' + id;
         group.className = 'workspace-page-tab';
         group.setAttribute('role', 'presentation');
+        group.setAttribute('data-workspace-page', id);
         name.className = 'workspace-page-label';
         tab.type = 'button';
         tab.id = 'workspace-tab-' + id;
@@ -3355,11 +3363,13 @@ async function startSerialPlotterApplication() {
         tab.setAttribute('aria-keyshortcuts', 'F2');
         tab.setAttribute('data-page-id', id);
         tab.addEventListener('click', () => {
+            if (widgetPageMove) return;
             finishPageRename(true);
             const page = findPage();
             if (page) switchWorkspacePage(page);
         });
         tab.addEventListener('dblclick', () => {
+            if (widgetPageMove) return;
             const page = findPage();
             if (page) startPageRename(page);
         });
@@ -3374,6 +3384,7 @@ async function startSerialPlotterApplication() {
             button.title = label;
             if (action === 'close') button.textContent = '×';
             button.addEventListener('click', () => {
+                if (widgetPageMove) return;
                 finishPageRename(true);
                 const page = findPage();
                 if (!page) return;
@@ -3398,7 +3409,7 @@ async function startSerialPlotterApplication() {
         return tab;
     }
 
-    function renderWorkspacePages({ focus = false } = {}) {
+    function renderWorkspacePages({ focus = false, scroll = true } = {}) {
         const current = currentWorkspacePage();
         const groups = pageState.pages.map(({ id }) => el('workspace-page-entry-' + id) ?? createWorkspacePageTab(id));
         // Keep existing tab buttons in the DOM when switching so that both clicks in a double-click reach the same button.
@@ -3416,7 +3427,7 @@ async function startSerialPlotterApplication() {
         el('workspace-viewport').setAttribute('aria-labelledby', activeTab.id);
         const activeGroup = activeTab.parentElement.parentElement;
         const scrollTarget = activeGroup === groups.at(-1) ? pageAdd : activeTab;
-        scrollTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        if (scroll) scrollTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
         if (focus) activeTab.focus({ preventScroll: true });
     }
 
@@ -3456,11 +3467,16 @@ async function startSerialPlotterApplication() {
         if (focus) tab.focus({ preventScroll: true });
     }
 
-    listen(pageAdd, 'click', () => { finishPageRename(true); addWorkspacePage(); });
+    listen(pageAdd, 'click', () => {
+        if (widgetPageMove) return;
+        finishPageRename(true);
+        addWorkspacePage();
+    });
     listen(pageTabs.parentElement, 'pointerdown', event => {
         if (pageRename && event.button === 0 && event.target?.closest?.('button')) event.preventDefault();
     }, { capture: true });
     listen(pageTabs, 'keydown', event => {
+        if (widgetPageMove) return;
         const tabs = [...pageTabs.querySelectorAll('[role="tab"]')], index = tabs.indexOf(event.target);
         if (index < 0) return;
         if (event.key === 'F2') {
@@ -3473,6 +3489,163 @@ async function startSerialPlotterApplication() {
             tabs[target].focus();
         }
     });
+    const widgetPageHoverMs = 1000;
+    function pageUnderPointer(event) {
+        const target = document.elementFromPoint?.(event.clientX, event.clientY) ?? event.target;
+        return target?.closest?.('[data-workspace-page]');
+    }
+
+    function clearWidgetPageHover() {
+        if (!widgetPageHover) return;
+        clearTimeout(widgetPageHover.timer);
+        widgetPageHover.tab.classList.remove('is-drop-target');
+        widgetPageHover = null;
+    }
+
+    function previewWidgetPageMove(event) {
+        const move = widgetPageMove;
+        move.lastPointer = event;
+        const positions = workspace.widgetTransferRects(move.drag, event);
+        if (!positions.length) for (const preview of move.previews.values()) preview.hidden = true;
+        for (const { id, rect } of positions) {
+            const preview = move.previews.get(id);
+            preview.hidden = false;
+            Object.assign(preview.style, { left: rect.x + 'px', top: rect.y + 'px',
+                width: rect.width + 'px', height: rect.height + 'px' });
+        }
+    }
+
+    function enterWidgetPageTarget(hover) {
+        if (widgetPageHover !== hover) return;
+        clearWidgetPageHover();
+        if (pageUnderPointer(hover.event) !== hover.tab) return;
+        const target = pageState.pages.find(page => page.id === hover.tab.dataset.workspacePage);
+        if (!target || target === currentWorkspacePage()) return;
+        if (!widgetPageMove) {
+            const drag = workspace.draggedWidgets(hover.event.pointerId);
+            if (!drag) return;
+            workspace.settleView();
+            const { cursor, userSelect } = document.body.style;
+            const previews = new Map(drag.items.map(({ id, title }) => {
+                const preview = document.createElement('div');
+                preview.className = 'widget-drop-preview workspace-transfer-preview';
+                preview.setAttribute('aria-hidden', 'true');
+                preview.textContent = title;
+                return [id, preview];
+            }));
+            widgetPageMove = { originId: currentWorkspacePage().id, pointerId: hover.event.pointerId,
+                drag, cursor, userSelect, previews };
+            Object.assign(document.body.style, { cursor: 'grabbing', userSelect: 'none' });
+            try { workspace.viewport.setPointerCapture?.(widgetPageMove.pointerId); }
+            catch { /* Document listeners still handle the pointer. */ }
+        }
+        switchWorkspacePage(target, { preview: true });
+        for (const preview of widgetPageMove.previews.values()) workspace.surface.appendChild(preview);
+        previewWidgetPageMove(hover.event);
+    }
+
+    function moveWidgetPagePointer(event) {
+        if (widgetPageMove ? widgetPageMove.pointerId !== event.pointerId : !workspace.draggedWidgets(event.pointerId)) return;
+        if (widgetPageMove) previewWidgetPageMove(event);
+        const tab = pageUnderPointer(event);
+        if (!tab || tab.dataset.workspacePage === pageState.activePageId) {
+            clearWidgetPageHover();
+            return;
+        }
+        if (widgetPageHover?.tab === tab) {
+            widgetPageHover.event = event;
+            return;
+        }
+        clearWidgetPageHover();
+        const hover = { tab, event, timer: setTimeout(() => enterWidgetPageTarget(hover), widgetPageHoverMs) };
+        widgetPageHover = hover;
+        tab.classList.add('is-drop-target');
+    }
+
+    function commitWidgetPageMove(move, positions) {
+        const origin = pageState.pages.find(page => page.id === move.originId);
+        const ids = new Set(positions.map(({ id }) => id));
+        if (origin === currentWorkspacePage()) {
+            const layout = workspace.serialize();
+            for (const { id, rect } of positions) layout.rects[id] = rect;
+            if (!workspace.restore(layout)) return;
+        } else {
+            switchingPage = true;
+            try {
+                for (const { id, rect } of positions) {
+                    const definition = origin.widgets.find(widget => widget.id === id);
+                    const record = inactiveByteRecords.get(id);
+                    const retainedSource = record?.capture.retainSource(record.source) ? record.source : null;
+                    try { widgets.create({ ...definition, rect }, { restoringPage: true, retainedSource }); }
+                    catch (error) {
+                        if (retainedSource && !widgets.widgets.has(id)) record.capture.releaseSource(retainedSource);
+                        throw error;
+                    }
+                }
+            } catch (error) {
+                for (const { id } of positions) if (widgets.widgets.has(id)) widgets.remove(id);
+                throw error;
+            } finally { switchingPage = false; }
+            for (const id of ids) {
+                delete origin.workspace.rects[id];
+                releaseInactiveByteRecord(id);
+            }
+            origin.widgets = origin.widgets.filter(widget => !ids.has(widget.id));
+            if (ids.has(origin.referenceId)) origin.referenceId = null;
+            if (ids.has(pageSelections.get(origin.id))) pageSelections.delete(origin.id);
+        }
+        workspace.selectWidgets(ids, move.drag.activeId);
+        tools.syncSources();
+        syncExportSources();
+        scheduleWorkspaceScopeCheck();
+        renderLatencyPanel();
+        renderWorkspacePages();
+        void saveNow();
+    }
+
+    function finishWidgetPageMove(event, returnToOrigin = true) {
+        clearWidgetPageHover();
+        const move = widgetPageMove;
+        if (!move) return;
+        const positions = event ? workspace.widgetTransferRects(move.drag, event) : [];
+        widgetPageMove = null;
+        for (const preview of move.previews.values()) preview.remove();
+        Object.assign(document.body.style, { cursor: move.cursor, userSelect: move.userSelect });
+        try { workspace.viewport.releasePointerCapture?.(move.pointerId); }
+        catch { /* The pointer capture may already have ended. */ }
+        if (positions.length) {
+            try { commitWidgetPageMove(move, positions); return; }
+            catch (error) { report(error); }
+        }
+        if (returnToOrigin) {
+            const origin = pageState.pages.find(page => page.id === move.originId);
+            if (origin && origin !== currentWorkspacePage()) switchWorkspacePage(origin, { preview: true });
+            if (origin) workspace.selectWidgets(move.drag.items.map(({ id }) => id), move.drag.activeId);
+        }
+    }
+
+    listen(document, 'pointermove', moveWidgetPagePointer);
+    listen(workspace.viewport, 'scroll', () => {
+        if (widgetPageMove?.lastPointer) previewWidgetPageMove(widgetPageMove.lastPointer);
+    }, { passive: true });
+    listen(document, 'pointerup', event => {
+        if (widgetPageMove?.pointerId === event.pointerId) finishWidgetPageMove(event);
+    });
+    const cancelWidgetMovePointer = event => {
+        if (widgetPageMove?.pointerId === event.pointerId) finishWidgetPageMove();
+        else if (widgetPageHover?.event.pointerId === event.pointerId) clearWidgetPageHover();
+    };
+    listen(document, 'pointercancel', cancelWidgetMovePointer);
+    listen(workspace.viewport, 'lostpointercapture', event => {
+        if (event.target === workspace.viewport) cancelWidgetMovePointer(event);
+    });
+    listen(document, 'keydown', event => {
+        if (event.key === 'Escape' && (widgetPageMove || widgetPageHover)) {
+            event.preventDefault();
+            finishWidgetPageMove();
+        }
+    });
+    listen(window, 'blur', () => finishWidgetPageMove());
     const help = el('workspace-help'), helpToggle = el('workspace-help-toggle');
     const latencyPanel = el('workspace-latency'), latencyToggle = el('workspace-latency-toggle');
     const latencyResizer = el('workspace-latency-resizer'), workspaceArea = el('monitor-workspace');
@@ -3842,6 +4015,7 @@ async function startSerialPlotterApplication() {
         if (disposed) return;
         endPanelResize(null, Boolean(panelDrag?.widths));
         if (saveTimer !== null) saveNow();
+        finishWidgetPageMove(null, false);
         disposed = true; if (saveTimer !== null) clearTimeout(saveTimer);
         actionConfirmation.cancel();
         clearTimeout(visibilityTimer);
@@ -3895,10 +4069,10 @@ async function startSerialPlotterApplication() {
         protocolSession, regularProtocolView, commandLibrary, commandRunner, commandView, getConfig, applyConfig, dispose, exportData, exportWidgetData, updateStats, python,
         dataEngine, engineView, workspaceChannels, workspaceStorage, saveNow, saveSoon, flushConfig };
     listen(window, 'pagehide', () => {
-        if (!disposed && !restoring && !storageBlocked) {
+        if (!disposed && !restoring && !storageBlocked && !widgetPageMove) {
             try {
                 globalThis.sessionStorage?.setItem(WORKSPACE_RELOAD_KEY,
-                    JSON.stringify({ pageId: pageState.activePageId, layout: workspace.serialize() }));
+                    JSON.stringify({ pageId: pageState.activePageId, layout: workspace.serialize({ committed: true }) }));
             }
             catch { /* Normal configuration autosave remains available. */ }
         }

@@ -112,6 +112,95 @@ test('compact tabs target their own pages and append new pages next to the add i
     assert.deepEqual(Array.from(f.app.getConfig().pages, page => page.id), ['page-3', 'page-2', 'page-4']);
 });
 
+test('a title drag must hover for one continuous second before previewing another page, and commits only on drop', async t => {
+    const f = boot(t);
+    const { workspace, widgets, service } = f.app;
+    const widget = widgets.create({ type: 'byte', title: '移动的控件',
+        settings: { captureMode: 'hex', hexBoundary: 'idle-basic' }, rect: { x: 80, y: 60, width: 320, height: 200 } });
+    const { id, source } = widget;
+    const original = () => JSON.parse(JSON.stringify(workspace.getRect(id)));
+    const before = original();
+    workspace.viewport.getBoundingClientRect = () => ({ left: 0, top: 100, right: 800, bottom: 700 });
+    f.click('workspace-page-add');
+    pageTab(f, 'page-1').click();
+    const over = (target, type = 'pointermove', clientX = 125, clientY = 55) =>
+        f.document.dispatchEvent({ type, pointerId: 5, clientX, clientY, target, button: 0 });
+    const start = () => widgets.widgets.get(id).handle.dispatchEvent({
+        type: 'pointerdown', button: 0, pointerId: 5, clientX: 100, clientY: 168
+    });
+    const selected = id => pageTab(f, id).getAttribute('aria-selected') === 'true';
+    start();
+    over(pageTab(f, 'page-2'));
+    await f.tick(500);
+    over(pageTab(f, 'page-2'), 'pointerup');
+    await f.tick(500);
+    assert.equal(selected('page-1'), true);
+    assert.deepEqual(original(), before);
+
+    start();
+    over(pageTab(f, 'page-2'));
+    await f.tick(600);
+    over(workspace.viewport, 'pointermove', 130, 170);
+    over(pageTab(f, 'page-2'));
+    await f.tick(999);
+    assert.equal(selected('page-1'), true);
+    await f.tick(1);
+    assert.equal(selected('page-2'), true);
+    assert.equal(f.app.getConfig().activePageId, 'page-1');
+    assert.equal(f.app.getConfig().pages[0].widgets[0].id, id);
+    f.document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(selected('page-1'), true);
+    assert.deepEqual(original(), before);
+    assert.equal(widgets.widgets.get(id).source, source);
+
+    start();
+    over(pageTab(f, 'page-2'));
+    await f.tick(1000);
+    over(workspace.viewport, 'pointermove', 350, 375);
+    assert.equal(workspace.surface.querySelectorAll('.workspace-transfer-preview').length, 1);
+    over(workspace.viewport, 'pointerup', 350, 375);
+    assert.equal(selected('page-2'), true);
+    assert.equal(workspace.surface.querySelectorAll('.workspace-transfer-preview').length, 0);
+    assert.equal(widgets.widgets.get(id).source, source);
+    assert.equal(f.app.service, service);
+    const config = f.app.getConfig();
+    assert.deepEqual(Array.from(config.pages, page => page.widgets.length), [0, 1]);
+    assert.equal(config.pages[1].workspace.rects[id].x, 330);
+    await f.app.flushConfig();
+    const restored = boot(t, JSON.parse(f.storage.get('serialplot_v3_config')));
+    assert.equal(restored.app.getConfig().activePageId, 'page-2');
+    assert.equal(restored.app.widgets.widgets.get(id).title, '移动的控件');
+});
+
+test('cross-page group moves preserve every widget and use the target page grid', async t => {
+    const f = boot(t);
+    const { workspace, widgets } = f.app;
+    const { id: first } = widgets.create({ type: 'wave', rect: { x: 80, y: 60, width: 320, height: 220 } });
+    const { id: second } = widgets.create({ type: 'wave', rect: { x: 480, y: 60, width: 320, height: 220 } });
+    f.click('workspace-page-add');
+    f.change('workspace-step', '20');
+    const { id: existing } = widgets.create({ type: 'wave', rect: { x: 20, y: 20, width: 300, height: 200 } });
+    const targetRect = JSON.parse(JSON.stringify(workspace.getRect(existing)));
+    pageTab(f, 'page-1').click();
+    workspace.viewport.getBoundingClientRect = () => ({ left: 0, top: 100, right: 900, bottom: 700 });
+    workspace.selectWidgets([first, second], first);
+    widgets.widgets.get(first).handle.dispatchEvent({
+        type: 'pointerdown', button: 0, pointerId: 8, clientX: 100, clientY: 168
+    });
+    f.document.dispatchEvent({ type: 'pointermove', pointerId: 8, clientX: 125, clientY: 55, target: pageTab(f, 'page-2') });
+    await f.tick(1000);
+    f.document.dispatchEvent({ type: 'pointermove', pointerId: 8, clientX: 345, clientY: 450, target: workspace.viewport });
+    assert.equal(workspace.surface.querySelectorAll('.workspace-transfer-preview').length, 2);
+    f.document.dispatchEvent({ type: 'pointerup', pointerId: 8, clientX: 345, clientY: 450, target: workspace.viewport });
+    const config = f.app.getConfig();
+    assert.equal(config.activePageId, 'page-2');
+    assert.equal(config.pages[0].widgets.length, 0);
+    assert.deepEqual([...widgets.widgets.keys()], [existing, first, second]);
+    assert.deepEqual(JSON.parse(JSON.stringify(workspace.getRect(existing))), targetRect);
+    assert.equal(workspace.getRect(first).x, 320);
+    assert.equal(workspace.getRect(second).x - workspace.getRect(first).x, 400);
+});
+
 test('global clear and resume reset inactive sampled viewports but preserve response settings', t => {
     const config = require('../widgetConfig').migrateWorkspaceConfig({});
     const axis = { displayCount: 10, autoFollow: false, startFraction: .25, yZoom: null };
