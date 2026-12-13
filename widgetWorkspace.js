@@ -258,12 +258,27 @@
             this.centerPoint = view?.centerPoint ? { ...view.centerPoint } : null;
             this.fitted = view?.fitted ?? false;
         }
+        _scrollMinimum({ zoom, origin, centerPoint, fitted }, axis, viewportSize) {
+            const scale = fitted ? 1 : Math.max(1, zoom), offset = fitted ? 0 : origin[axis];
+            const fill = (scale * 100) + '%', baseSize = viewportSize * scale + offset;
+            const base = offset ? 'calc(' + fill + ' + ' + offset + 'px)' : fill;
+            if (!centerPoint) return { size: baseSize, css: base };
+            const center = (centerPoint[axis] + (fitted ? 10 : 0)) * zoom;
+            return { size: Math.max(baseSize, viewportSize / 2 + center),
+                css: 'max(' + base + ', calc(50% + ' + center + 'px))' };
+        }
+        _scrollExtent() {
+            const { clientWidth, clientHeight } = this.viewport;
+            return {
+                width: Math.max(parseFloat(this.scaleLayer.style.width), this._scrollMinimum(this, 'x', clientWidth).size),
+                height: Math.max(parseFloat(this.scaleLayer.style.height), this._scrollMinimum(this, 'y', clientHeight).size)
+            };
+        }
         _restoreScroll(view) {
             // The window or widget list may have changed since focus began.
-            this.viewport.scrollLeft = clampScroll(view?.scrollLeft ?? 0,
-                parseFloat(this.scaleLayer.style.width), this.viewport.clientWidth);
-            this.viewport.scrollTop = clampScroll(view?.scrollTop ?? 0,
-                parseFloat(this.scaleLayer.style.height), this.viewport.clientHeight);
+            const { width, height } = this._scrollExtent();
+            this.viewport.scrollLeft = clampScroll(view?.scrollLeft ?? 0, width, this.viewport.clientWidth);
+            this.viewport.scrollTop = clampScroll(view?.scrollTop ?? 0, height, this.viewport.clientHeight);
         }
         _restoreView(view) {
             this.zoom = view.zoom;
@@ -410,7 +425,7 @@
             const delta = event.deltaX || event.deltaY || 0;
             if (!delta) return;
             const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.viewport.clientWidth : 1;
-            const max = Math.max(0, parseFloat(this.scaleLayer.style.width) - this.viewport.clientWidth);
+            const max = Math.max(0, this._scrollExtent().width - this.viewport.clientWidth);
             this.viewport.scrollLeft = Math.max(0, Math.min(max, this.viewport.scrollLeft + delta * scale));
             event.preventDefault();
             event.stopPropagation?.();
@@ -466,23 +481,30 @@
                 height: size.height ?? 300 }, { width: size.minWidth ?? 280, height: size.minHeight ?? 180 }, true), this._obstacles());
         }
 
-        _surfaceLayout({ zoom, origin, centerPoint, fitted }, extraBottom = 0, extraRight = 0) {
+        _surfaceLayout(view, extraBottom = 0, extraRight = 0) {
+            const { zoom, origin, centerPoint, fitted } = view;
             const { clientWidth, clientHeight } = this.viewport;
             const centeredRight = centerPoint ? centerPoint.x + (clientWidth / 2 - origin.x) / zoom : 0;
             const centeredBottom = centerPoint ? centerPoint.y + (clientHeight / 2 - origin.y) / zoom : 0;
             const obstacles = this._obstacles();
-            const right = Math.max(0, extraRight, centeredRight, ...obstacles.map(rect => rect.x + rect.width));
-            const bottom = Math.max(0, extraBottom, centeredBottom, ...obstacles.map(rect => rect.y + rect.height));
+            const right = Math.max(0, extraRight, ...obstacles.map(rect => rect.x + rect.width));
+            const bottom = Math.max(0, extraBottom, ...obstacles.map(rect => rect.y + rect.height));
             // Keep room to pan around the anchor when zooming in; do not round the empty viewport into scrollbars.
             const minimumScale = Math.min(1, zoom);
-            const surfaceWidth = Math.max(clientWidth / minimumScale, ceil(Math.max(this.step, right), this.step));
-            const surfaceHeight = Math.max((clientHeight || 0) / minimumScale, ceil(bottom, this.step));
-            return { surfaceWidth, surfaceHeight,
-                width: fitted ? Math.max(clientWidth, origin.x + (right + 10) * zoom) : origin.x + surfaceWidth * zoom,
-                height: fitted ? Math.max(clientHeight, origin.y + (bottom + 10) * zoom) : origin.y + surfaceHeight * zoom };
+            const gridWidth = ceil(Math.max(this.step, right), this.step), gridHeight = ceil(bottom, this.step);
+            const surfaceWidth = Math.max(clientWidth / minimumScale, gridWidth, ceil(centeredRight, this.step));
+            const surfaceHeight = Math.max((clientHeight || 0) / minimumScale, gridHeight, ceil(centeredBottom, this.step));
+            const contentWidth = origin.x + (fitted ? right + 10 : gridWidth) * zoom;
+            const contentHeight = origin.y + (fitted ? bottom + 10 : gridHeight) * zoom;
+            const minimumX = this._scrollMinimum(view, 'x', clientWidth);
+            const minimumY = this._scrollMinimum(view, 'y', clientHeight);
+            return { surfaceWidth, surfaceHeight, contentWidth, contentHeight,
+                width: Math.max(contentWidth, minimumX.size), height: Math.max(contentHeight, minimumY.size),
+                minWidth: minimumX.css, minHeight: minimumY.css };
         }
         _surfaceSize(extraBottom = 0, extraRight = 0) {
-            const { surfaceWidth, surfaceHeight, width, height } = this._surfaceLayout(this, extraBottom, extraRight);
+            const { surfaceWidth, surfaceHeight, contentWidth, contentHeight, minWidth, minHeight } =
+                this._surfaceLayout(this, extraBottom, extraRight);
             this.surface.style.width = surfaceWidth + 'px';
             this.surface.style.height = surfaceHeight + 'px';
             this.surface.style.setProperty?.('--workspace-step', this.step + 'px');
@@ -492,8 +514,9 @@
             // CSS zoom also scales positioning; origin is measured in screen pixels.
             this.surface.style.left = this.origin.x / this.zoom + 'px';
             this.surface.style.top = this.origin.y / this.zoom + 'px';
-            this.scaleLayer.style.width = width + 'px';
-            this.scaleLayer.style.height = height + 'px';
+            // Use CSS to fill the viewport at its true fractional size. Feeding the rounded
+            // client dimensions back into the scrollable layer can toggle both scrollbars on every resize.
+            Object.assign(this.scaleLayer.style, { width: contentWidth + 'px', height: contentHeight + 'px', minWidth, minHeight });
         }
 
         _apply(entry, rect) {

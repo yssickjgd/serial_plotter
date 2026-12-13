@@ -519,8 +519,30 @@ test('zooming in around a small panel preserves the pointer anchor without round
     assert.ok(Math.abs(f.viewport.scrollLeft - 40) < 1e-9);
     assert.ok(Math.abs(f.viewport.scrollTop - 30) < 1e-9);
     f.workspace.setZoom(1);
-    assert.equal(parseFloat(f.workspace.scaleLayer.style.width), 800);
-    assert.equal(parseFloat(f.workspace.scaleLayer.style.height), 600);
+    assert.deepEqual(f.workspace._scrollExtent(), { width: 800, height: 600 });
+});
+
+test('fitted workspace keeps viewport filling out of the measured scroll extent at fractional zoom', () => {
+    const f = fixture();
+    f.viewport.clientWidth = 1241;
+    f.viewport.clientHeight = 823;
+    f.add('a', { rect: { x: 0, y: 0, width: 640, height: 320 } });
+    f.add('b', { rect: { x: 660, y: 340, width: 640, height: 320 } });
+    const { workspace, viewport } = f;
+    workspace.restore({ ...workspace.serialize(), zoom: .94,
+        view: { origin: { x: 9.4, y: 9.4 }, centerPoint: { x: 650, y: 330 },
+            fitted: true, scrollLeft: 0, scrollTop: 0 } });
+    const layer = workspace.scaleLayer;
+    const dimensions = () => [layer.style.width, layer.style.height, layer.style.minWidth, layer.style.minHeight];
+    const before = dimensions();
+    assert.ok(Math.abs(parseFloat(before[0]) - 1240.8) < 1e-9);
+    assert.ok(Math.abs(parseFloat(before[1]) - 639.2) < 1e-9);
+    assert.match(before[2], /^max\(100%, calc\(50% \+ /);
+    assert.match(before[3], /^max\(100%, calc\(50% \+ /);
+    viewport.clientWidth -= 8;
+    viewport.clientHeight -= 8;
+    workspace.refresh();
+    assert.deepEqual(dimensions(), before);
 });
 
 test('Ctrl wheel eases about the pointer with one layout and resize notification at the end', () => {
@@ -701,7 +723,7 @@ test('zoom limits consume Ctrl wheels and scaled scroll extents restore with the
     assert.equal(f.workspace.restore({ ...saved, zoom: NaN }), false);
     for (let i = 0; i < 60; i++) f.viewport.fire('wheel', { ctrlKey: true, deltaY: 1 });
     assert.equal(f.workspace.zoom, 0.25);
-    assert.ok(parseFloat(f.workspace.scaleLayer.style.width) >= 800);
+    assert.ok(f.workspace._scrollExtent().width >= 800);
     assert.equal(f.workspace.restore({ step: 10, rects: saved.rects }), true);
     assert.equal(f.workspace.zoom, 1);
 });
@@ -884,8 +906,8 @@ test('right click recenters at the same zoom, clamps the origin and keeps the po
     assert.equal(f.viewport.scrollLeft, 2150);
     assert.equal(f.viewport.scrollTop, 1550);
     f.workspace.refresh();
-    assert.ok(parseFloat(f.workspace.scaleLayer.style.width) >= 2950);
-    assert.ok(parseFloat(f.workspace.scaleLayer.style.height) >= 2150);
+    assert.ok(f.workspace._scrollExtent().width >= 2950);
+    assert.ok(f.workspace._scrollExtent().height >= 2150);
     f.workspace.contextFitNext = false;
     f.viewport.scrollLeft = 0; f.viewport.scrollTop = 0;
     f.viewport.fire('contextmenu', { clientX: 110, clientY: 60 });
@@ -909,7 +931,7 @@ test('double clicking a title fits that widget by scaling the workspace and pres
     assert.equal(f.viewport.scrollLeft, 2975);
     assert.equal(f.viewport.scrollTop, 2200);
     f.workspace.refresh();
-    assert.ok(parseFloat(f.workspace.scaleLayer.style.height) >= 2800);
+    assert.ok(f.workspace._scrollExtent().height >= 2800);
     a.handle.fire('dblclick', { target: { closest: () => ({}) } });
     assert.equal(f.workspace.zoom, 2.5);
     assert.equal(a.element.classList.contains('workspace-panel-focused'), true);
@@ -1041,8 +1063,9 @@ test('leaving title focus restores within current scroll bounds after the viewpo
     assert.deepEqual(f.workspace.origin, { x: 0, y: 0 });
     assert.equal(f.viewport.scrollLeft, 0);
     assert.equal(f.viewport.scrollTop, 0);
-    assert.ok(f.viewport.scrollLeft <= parseFloat(f.workspace.scaleLayer.style.width) - f.viewport.clientWidth);
-    assert.ok(f.viewport.scrollTop <= parseFloat(f.workspace.scaleLayer.style.height) - f.viewport.clientHeight);
+    const extent = f.workspace._scrollExtent();
+    assert.ok(f.viewport.scrollLeft <= extent.width - f.viewport.clientWidth);
+    assert.ok(f.viewport.scrollTop <= extent.height - f.viewport.clientHeight);
     f.workspace.dispose();
 });
 
