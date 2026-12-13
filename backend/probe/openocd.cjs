@@ -70,6 +70,8 @@ async function openProbe(settings, options = {}) {
     let pending;
     let closing = false;
     let stderr = '';
+    let lastReadReplyAt = null;
+    let lastReadTimeout = null;
     let forceClose;
     let sequence = Promise.resolve();
     let closePromise;
@@ -104,8 +106,9 @@ async function openProbe(settings, options = {}) {
     child.on('error', error => {
         void stop(probeError('PROBE_DISCONNECTED', `Could not start OpenOCD: ${error.message}`, error));
     });
-    child.once('close', () => {
+    child.once('close', (exitCode, exitSignal) => {
         closing = true;
+        if (lastReadTimeout) Object.assign(lastReadTimeout, { exitCode, exitSignal });
         signal?.removeEventListener('abort', onAbort);
         clearTimeout(forceClose);
         pipe.close();
@@ -115,6 +118,7 @@ async function openProbe(settings, options = {}) {
     pipe.on('line', line => {
         if (!pending || !line.startsWith('PLOTTER ')) return;
         const response = line.slice('PLOTTER '.length);
+        if (!pending.ready) lastReadReplyAt = Date.now();
         if (response.startsWith('error ')) {
             const message = response.slice('error '.length);
             if (pending.ready) void stop(probeError('PROBE_ATTACH_FAILED', message));
@@ -125,10 +129,16 @@ async function openProbe(settings, options = {}) {
         }
     });
 
-    function request(command, timeoutMs) {
+    function request(command, timeoutMs, byteLength) {
         if (closing) return Promise.reject(probeError('PROBE_DISCONNECTED', 'OpenOCD probe disconnected.'));
+        const started = performance.now(), requestedAt = Date.now();
         return new Promise((resolve, reject) => {
             const timeout = setTimeout(() => {
+                if (command) lastReadTimeout = {
+                    requestedAt, timedOutAt: Date.now(), timeoutMs, elapsedMs: performance.now() - started,
+                    lastReadReplyAt, byteLength, pendingWriteBytes: child.stdin.writableLength,
+                    stderr: stderr.split(/\r?\n/).filter(line => /^(?:Error|Warn)\s*:/i.test(line.trim())).join('\n').slice(-1200)
+                };
                 void stop(probeError('PROBE_TIMEOUT', command ? 'OpenOCD memory read timed out.' : 'OpenOCD attach timed out.'));
             }, timeoutMs);
             pending = { resolve, reject, timeout, ready: !command };
@@ -148,6 +158,7 @@ async function openProbe(settings, options = {}) {
     return {
         info,
         close: () => stop(),
+        readTimeoutDiagnostics: () => lastReadTimeout,
         async read(address, byteLength) {
             if (!Number.isInteger(address) || address < 0 || !Number.isInteger(byteLength) ||
                 byteLength < 1 || byteLength > maxReadBytes || address + byteLength > 0x100000000) {
@@ -157,7 +168,7 @@ async function openProbe(settings, options = {}) {
             const command = `read 0x${address.toString(16)} ${size * 8} ${byteLength / size}`;
             const reading = sequence.then(async () => {
                 signal?.throwIfAborted();
-                const response = await request(command, readTimeoutMs);
+                const response = await request(command, readTimeoutMs, byteLength);
                 const values = response.startsWith('data ') ? response.slice(5).trim().split(/\s+/) : [];
                 const pattern = size === 4 ? /^0x[\da-f]{1,8}$/i : /^0x[\da-f]{1,2}$/i;
                 if (values.length !== byteLength / size || !values.every(value => pattern.test(value))) {

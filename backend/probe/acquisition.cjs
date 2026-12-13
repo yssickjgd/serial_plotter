@@ -266,7 +266,7 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
             resume = undefined;
         }
     }
-    let run, rate, channelCount, snapshotInfo, directWait;
+    let run, rate, channelCount, snapshotInfo, directWait, schedulerAtReadTimeout;
     try {
         signal.throwIfAborted();
         const maxBytes = integer(probe.info?.maxReadBytes ?? MEM_AP_BOUNDARY, 'probe block length', 1, 0xffffffff);
@@ -300,6 +300,8 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
             await run();
         } catch (error) {
             if (signal.aborted) return;
+            if (mode === 'direct' && error.code === 'PROBE_TIMEOUT')
+                schedulerAtReadTimeout = directWait?.mode ?? 'node-timer';
             stats.readErrors++;
             notify('error', error.message);
             await close();
@@ -308,7 +310,11 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
         }
     })().catch(error => process.emitWarning(error));
     return { close, setPaused,
-        captureDiagnostics: () => ({ ...stats, ...(mode === 'direct' && { scheduler: directWait?.mode ?? 'node-timer' }) }),
+        captureDiagnostics() {
+            const readTimeout = probe.readTimeoutDiagnostics?.();
+            return { ...stats, ...(mode === 'direct' && { scheduler: directWait?.mode ?? 'node-timer' }),
+                ...(readTimeout && { readTimeout: { ...readTimeout, scheduler: schedulerAtReadTimeout } }) };
+        },
         discardPending(cutoff) {
             revision++;
             syncObservationClock(cutoff);

@@ -263,11 +263,12 @@ class NodeBackend {
             this.log?.('浏览器连接已断开，保留会话和现有设备连接，等待重连');
         }
     }
-    recordConnection(type, { source, detail, closeCode } = {}) {
+    recordConnection(type, { source, detail, closeCode, elapsedMs } = {}) {
         this.connectionEvents.push({ type, timestamp: Date.now(),
             ...(source && { source: source.key, name: source.settings.name, mode: source.settings.mode }),
             ...(detail && { detail: String(detail.message ?? detail).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 1200) }),
-            ...(Number.isInteger(closeCode) && { closeCode }) });
+            ...(Number.isInteger(closeCode) && { closeCode }),
+            ...(Number.isFinite(elapsedMs) && { elapsedMs }) });
         if (this.connectionEvents.length > connectionEventLimit) this.connectionEvents.shift();
     }
     logSource(source, status, cause) {
@@ -530,7 +531,9 @@ class NodeBackend {
             queue: { size: this.owner?.depth ?? 0, highWater: this.highWater, overflows: this.overflows, feed: { ...this.feed } },
             replay: this.capture.replayDiagnostics?.(), waveletHistory: this.analysis.diagnostics?.() };
         if (cmd === 'capture-clear') {
-            const cutoff = Date.now();
+            const cutoff = Date.now(), started = performance.now();
+            const reason = ['reload', 'manual'].includes(header.reason) ? header.reason : 'unspecified';
+            this.recordConnection('capture-clear-start', { detail: reason });
             for (const source of this.sources.values()) {
                 source.captureAfter = cutoff;
                 source.handle?.discardPending?.(cutoff);
@@ -543,6 +546,7 @@ class NodeBackend {
             }
             await this.capture.clear();
             await this.analysis.clear?.();
+            this.recordConnection('capture-clear-complete', { detail: reason, elapsedMs: performance.now() - started });
             return {};
         }
         if (cmd === 'decode-array-batch') return this.decodeArrayBatch(header, payload);

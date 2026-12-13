@@ -413,15 +413,17 @@ async function checkStartupCaptureClear(t, navigationType) {
     class Socket {
         constructor() { queueMicrotask(() => { this.readyState = 1; this.onopen(); }); }
         send(data) {
-            const { id, cmd, cursors, resume } = JSON.parse(data);
+            const { id, cmd, cursors, resume, reason } = JSON.parse(data);
             commands.push(cmd);
             const reply = extra => this.onmessage({ data: JSON.stringify({ id, ok: true, ...extra }) });
             if (cmd === 'pair') {
                 assert.equal(resume, saved.session);
                 reply({ ...saved, captureReplay: { pending: true, ...(navigationType && { retention: true }), feed: true },
                     sources: [{ id: 'primary', stream: 'serial', state: 'connected', visible: true, arrayFormat: null }] });
-            } else if (cmd === 'capture-clear') acknowledgeClear = () => reply({});
-            else if (cmd === 'capture-replay') {
+            } else if (cmd === 'capture-clear') {
+                assert.equal(reason, 'reload');
+                acknowledgeClear = () => reply({});
+            } else if (cmd === 'capture-replay') {
                 const cursor = cursors.serial;
                 const header = { id, ok: true, lengths: [], gaps: [], floors: { serial: 42 }, heads: { serial: 41 },
                     cursors: { serial: 41 }, states: { serial: 'connected' }, live: true };

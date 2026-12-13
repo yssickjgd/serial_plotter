@@ -105,14 +105,31 @@ test('OpenOCD abort closes pending reads and releases the child', async () => {
     await probe.close();
 });
 
-test('OpenOCD read timeout closes the response stream', async () => {
+test('OpenOCD read timeout closes the response stream and retains timing and error output', async t => {
     const { openProbe } = backend();
     const probe = await openProbe(settings, {
-        findRuntime: async () => runtime, spawn: emulator('ready', 'return;'), readTimeoutMs: 25
+        findRuntime: async () => runtime, readTimeoutMs: 100,
+        spawn: emulator('ready', `
+            if (globalThis.receivedFirstRead) {
+                console.error('Warn : probe test stopped replying');
+                return;
+            }
+            globalThis.receivedFirstRead = true;
+        `)
     });
+    t.after(() => probe.close());
+    await probe.read(0x20000000, 8);
+    assert.equal(probe.readTimeoutDiagnostics(), null);
     await assert.rejects(probe.read(0x20000000, 8), { code: 'PROBE_TIMEOUT' });
     await assert.rejects(probe.read(0x20000000, 8), { code: 'PROBE_DISCONNECTED' });
     await probe.close();
+    const report = probe.readTimeoutDiagnostics();
+    assert.equal(report.byteLength, 8);
+    assert.equal(report.timeoutMs, 100);
+    assert.ok(report.lastReadReplyAt <= report.requestedAt && report.requestedAt < report.timedOutAt);
+    assert.ok(report.elapsedMs >= 95);
+    assert.match(report.stderr, /probe test stopped replying/);
+    assert.equal(report.exitCode, 0);
 });
 
 test('OpenOCD rejects an incompatible configured executable', async t => {

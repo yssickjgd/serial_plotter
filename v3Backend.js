@@ -326,7 +326,7 @@
                 if (freshCapture) {
                     const cutoff = Date.now();
                     // Clear retained packets before a source can receive the first replay response.
-                    await this.request({ cmd: 'capture-clear' });
+                    await this.request({ cmd: 'capture-clear', reason: 'reload' });
                     this.clearedAt = cutoff;
                     this.clearCaptureOnResume = false;
                     if (ws !== this.socket || ws.readyState !== 1) throw new Error('本地后端连接断开');
@@ -565,7 +565,7 @@
 
         clearCaptureHistory() {
             return this.captureRetention && this.state === 'bound'
-                ? this.request({ cmd: 'capture-clear' }) : Promise.resolve();
+                ? this.request({ cmd: 'capture-clear', reason: 'manual' }) : Promise.resolve();
         }
 
         supportsAnalysis(task) {

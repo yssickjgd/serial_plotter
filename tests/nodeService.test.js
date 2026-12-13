@@ -741,7 +741,13 @@ test('clearing capture rejects delayed PCM from before the cut and retains fresh
     drivers.get('serial').onBytes(Buffer.of(1));
     sendPcm(0, stamp);
 
-    assert.equal((await client.request({ cmd: 'capture-clear' })).ok, true);
+    assert.equal((await client.request({ cmd: 'capture-clear', reason: 'manual' })).ok, true);
+    const { connectionEvents } = await client.request({ cmd: 'capture-diagnostics' });
+    const [start, complete] = connectionEvents.slice(-2);
+    assert.deepEqual([start.type, complete.type], ['capture-clear-start', 'capture-clear-complete']);
+    assert.equal(start.detail, 'manual');
+    assert.equal(complete.detail, 'manual');
+    assert.ok(complete.timestamp >= start.timestamp && complete.elapsedMs >= 0);
     const capture = service.backend.capture;
     assert.equal(capture.diagnostics().streams[serial.stream].retainedFrames, 0);
     assert.equal(capture.diagnostics().streams[audio.stream].retainedFrames, 0);
