@@ -112,6 +112,49 @@ test('compact tabs target their own pages and append new pages next to the add i
     assert.deepEqual(Array.from(f.app.getConfig().pages, page => page.id), ['page-3', 'page-2', 'page-4']);
 });
 
+test('dragging workspace tabs reorders and saves pages without remounting the active widgets', async t => {
+    const f = boot(t);
+    f.click('workspace-page-add');
+    f.click('workspace-page-add');
+    pageTab(f, 'page-1').click();
+    const widget = f.app.widgets.widgets.get('wave-1');
+    const tabs = f.get('workspace-page-tabs');
+    const group = id => f.get('workspace-page-entry-' + id);
+    const order = () => Array.from(f.app.getConfig().pages, page => page.id);
+    const dataTransfer = { setData() {} };
+    const drag = (type, target, clientX = 0, relatedTarget = null) =>
+        target.dispatchEvent({ type, target, bubbles: true, dataTransfer, clientX, relatedTarget });
+    group('page-1').getBoundingClientRect = () => ({ left: 10, right: 120 });
+    const last = pageTab(f, 'page-3');
+
+    assert.equal(last.getAttribute('draggable'), 'true');
+    drag('dragstart', last);
+    drag('dragover', pageTab(f, 'page-1'), 30);
+    assert.equal(group('page-1').classList.contains('is-reorder-before'), true);
+    drag('dragleave', pageTab(f, 'page-1'), 30, f.get('workspace-viewport'));
+    assert.equal(group('page-1').classList.contains('is-reorder-before'), false);
+    drag('dragend', last);
+    assert.deepEqual(order(), ['page-1', 'page-2', 'page-3']);
+
+    drag('dragstart', last);
+    drag('drop', pageTab(f, 'page-1'), 30);
+    assert.deepEqual(order(), ['page-3', 'page-1', 'page-2']);
+    drag('dragstart', pageTab(f, 'page-1'));
+    drag('dragover', f.get('workspace-page-add'));
+    assert.equal(group('page-2').classList.contains('is-reorder-after'), true);
+    drag('drop', f.get('workspace-page-add'));
+    assert.equal(group('page-2').classList.contains('is-reorder-after'), false);
+    assert.deepEqual(order(), ['page-3', 'page-2', 'page-1']);
+    assert.deepEqual(Array.from(tabs.children, entry => entry.dataset.workspacePage), order());
+    assert.equal(f.app.getConfig().activePageId, 'page-1');
+    assert.equal(f.app.widgets.widgets.get('wave-1'), widget);
+
+    await f.app.flushConfig();
+    const restored = boot(t, JSON.parse(f.storage.get('serialplot_v3_config')));
+    assert.deepEqual(Array.from(restored.app.getConfig().pages, page => page.id), order());
+    assert.equal(restored.app.getConfig().activePageId, 'page-1');
+});
+
 test('a title drag must hover for one continuous second before previewing another page, and commits only on drop', async t => {
     const f = boot(t);
     const { workspace, widgets, service } = f.app;

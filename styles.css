@@ -1103,9 +1103,15 @@ input.channel-name-input {
     overflow-x: auto; border-bottom: 1px solid #384957; background: #18212b; color: #dce6ee; font: inherit;
 }
 .workspace-page-tabs, .workspace-page-tab { display: flex; flex: none; align-items: stretch; }
-.workspace-page-tab { border-right: 1px solid #384957; padding-right: 2px; }
+.workspace-page-tab { position: relative; border-right: 1px solid #384957; padding-right: 2px; }
 .workspace-page-tab.is-active { background: #25405a; box-shadow: inset 0 -2px #79b5e6; }
 .workspace-page-tab.is-drop-target { background: #36516a; box-shadow: inset 0 -2px #f4c369; }
+.workspace-page-tab:is(.is-reorder-before, .is-reorder-after)::after {
+    content: ''; position: absolute; inset-block: 2px; width: 3px;
+    background: #9cd1ff; pointer-events: none; z-index: 1;
+}
+.workspace-page-tab.is-reorder-before::after { left: 0; }
+.workspace-page-tab.is-reorder-after::after { right: 0; }
 .workspace-page-bar button {
     flex: none; border: 0; border-radius: 0; background: transparent; color: inherit;
     white-space: nowrap; font: inherit; cursor: pointer;
@@ -1115,6 +1121,7 @@ input.channel-name-input {
     padding: 4px 7px; min-width: 68px; max-width: min(176px, 45vw);
     overflow: hidden; text-overflow: ellipsis;
 }
+.workspace-page-label button[draggable="true"] { cursor: grab; }
 #workspace-page-name {
     position: absolute; inset: 2px; width: calc(100% - 4px); box-sizing: border-box; border-radius: 2px;
     border: 1px solid #79b5e6; padding: 0 4px; background: #101c28; color: #dce6ee; font: inherit;

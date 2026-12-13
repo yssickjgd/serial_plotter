@@ -3347,7 +3347,28 @@ async function startSerialPlotterApplication() {
     });
     for (const side of ['left', 'right']) listen(el(`sidebar-close-${side}`), 'click', () => setSidebarOpen(side, false));
     const pageTabs = el('workspace-page-tabs'), pageAdd = el('workspace-page-add');
-    let pageRename = null;
+    const pageBar = pageTabs.parentElement;
+    let pageRename = null, draggedPage = null, pageDrop = null;
+
+    function clearPageDrop() {
+        pageDrop?.group.classList.remove('is-reorder-before', 'is-reorder-after');
+        pageDrop = null;
+    }
+
+    function finishPageDrag() {
+        clearPageDrop();
+        draggedPage = null;
+    }
+
+    function pageDropTarget(event) {
+        const tabGroup = event.target.closest('[data-workspace-page]');
+        const group = tabGroup ?? pageTabs.children[pageTabs.children.length - 1];
+        if (!group || group.dataset.workspacePage === draggedPage.id) return null;
+        const { left, right } = group.getBoundingClientRect();
+        const after = !tabGroup || event.clientX >= (left + right) / 2;
+        return { group, after };
+    }
+
     function createWorkspacePageTab(id) {
         const group = document.createElement('div'), name = document.createElement('span'), tab = document.createElement('button');
         const findPage = () => pageState.pages.find(page => page.id === id);
@@ -3362,6 +3383,18 @@ async function startSerialPlotterApplication() {
         tab.setAttribute('aria-controls', 'workspace-viewport');
         tab.setAttribute('aria-keyshortcuts', 'F2');
         tab.setAttribute('data-page-id', id);
+        tab.addEventListener('dragstart', event => {
+            const page = findPage();
+            if (!page || pageState.pages.length < 2 || pageRename || widgetPageMove || widgetPageHover) {
+                event.preventDefault();
+                return;
+            }
+            finishPageDrag();
+            draggedPage = page;
+            event.dataTransfer.setData('application/x-serial-plotter-page', id);
+            event.dataTransfer.effectAllowed = 'move';
+        });
+        tab.addEventListener('dragend', finishPageDrag);
         tab.addEventListener('click', () => {
             if (widgetPageMove) return;
             finishPageRename(true);
@@ -3422,6 +3455,7 @@ async function startSerialPlotterApplication() {
             group.classList.toggle('is-active', selected);
             tab.setAttribute('aria-selected', String(selected));
             tab.setAttribute('tabindex', selected ? '0' : '-1');
+            tab.setAttribute('draggable', String(groups.length > 1));
             if (selected) activeTab = tab;
         });
         el('workspace-viewport').setAttribute('aria-labelledby', activeTab.id);
@@ -3472,9 +3506,47 @@ async function startSerialPlotterApplication() {
         finishPageRename(true);
         addWorkspacePage();
     });
-    listen(pageTabs.parentElement, 'pointerdown', event => {
+    listen(pageBar, 'pointerdown', event => {
         if (pageRename && event.button === 0 && event.target?.closest?.('button')) event.preventDefault();
     }, { capture: true });
+    function updatePageDrop(event) {
+        if (!draggedPage) return;
+        const target = pageDropTarget(event);
+        if (target) {
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'move';
+            if (target.group === pageDrop?.group && target.after === pageDrop.after) return;
+        }
+        clearPageDrop();
+        if (!target) return;
+        pageDrop = target;
+        target.group.classList.add(target.after ? 'is-reorder-after' : 'is-reorder-before');
+    }
+    listen(pageBar, 'dragenter', updatePageDrop);
+    listen(pageBar, 'dragover', updatePageDrop);
+    listen(pageBar, 'dragleave', event => {
+        if (!pageBar.contains(event.relatedTarget)) clearPageDrop();
+    });
+    listen(pageBar, 'drop', event => {
+        if (!draggedPage) return;
+        const { pages } = pageState, from = pages.indexOf(draggedPage);
+        const target = pageDropTarget(event);
+        finishPageDrag();
+        if (!target || from < 0) return;
+        event.preventDefault();
+        const targetIndex = pages.findIndex(page => page.id === target.group.dataset.workspacePage);
+        if (targetIndex < 0) return;
+        const boundary = targetIndex + Number(target.after);
+        const to = boundary - Number(from < boundary);
+        if (to === from) return;
+        const focused = document.activeElement;
+        const [page] = pages.splice(from, 1);
+        pages.splice(to, 0, page);
+        renderWorkspacePages({ scroll: false });
+        if (pageTabs.contains(focused)) focused.focus({ preventScroll: true });
+        syncExportSources();
+        void saveNow();
+    });
     listen(pageTabs, 'keydown', event => {
         if (widgetPageMove) return;
         const tabs = [...pageTabs.querySelectorAll('[role="tab"]')], index = tabs.indexOf(event.target);
@@ -3790,7 +3862,7 @@ async function startSerialPlotterApplication() {
     }, listen);
     let panelDrag = null;
     const latencyMinimum = () => parseFloat(window.getComputedStyle?.(latencyPanel)?.minHeight) || 116;
-    const workspaceChromeHeight = () => el('workspace-toolbar').offsetHeight + pageTabs.parentElement.offsetHeight +
+    const workspaceChromeHeight = () => el('workspace-toolbar').offsetHeight + pageBar.offsetHeight +
         (help.hidden ? 0 : help.offsetHeight);
     const minimumPlotHeight = 122;
     const minimumWorkspaceHeight = () => Math.max(150, workspaceChromeHeight() + minimumPlotHeight +
