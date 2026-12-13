@@ -2,12 +2,16 @@ const { performance } = require('node:perf_hooks');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createDirectWait } = require('./direct_wait.cjs');
 const { openSnapshotReader } = require('./snapshot.cjs');
+const { listUsbProbes } = require('./openocd-usb.cjs');
 
 const sleepFor = (ms, signal) => delay(ms, undefined, { signal });
 
 const SRAM = [{ start: 0x20000000, end: 0x40000000 }];
 const MEM_AP_BOUNDARY = 1024;
 const TERMINAL_READ_ERRORS = new Set(['PROBE_TIMEOUT', 'PROBE_DISCONNECTED', 'PROBE_READ_FAILED']);
+const RECONNECTABLE_READ_ERRORS = new Set(['PROBE_TIMEOUT', 'PROBE_DISCONNECTED']);
+const NON_RECONNECTABLE_OPEN_ERRORS = new Set(['PROBE_CONFIG', 'OPENOCD_CONFIG', 'PROBE_ATTACH_FAILED']);
+const RECONNECT_DELAYS = [250, 750, 1500];
 const MAX_CONSECUTIVE_READ_REJECTIONS = 8;
 const SCALARS = new Map([
     ['int8', [1, 'readInt8', 'readInt8']], ['uint8', [1, 'readUInt8', 'readUInt8']],
@@ -111,7 +115,7 @@ async function readDirectGroup(plan, memory, channelCount, wallNow, isCurrent) {
 }
 
 async function runDirect({ plan, channelCount, rate, memory, now, wallNow, sleep, signal, stats,
-    generation, pauseWait, pauseGeneration, publish }) {
+    generation, pauseWait, pauseGeneration, publish, recoverRead }) {
     let start = now();
     let firstSlot = 0;
     let clockGeneration = pauseGeneration();
@@ -150,7 +154,14 @@ async function runDirect({ plan, channelCount, rate, memory, now, wallNow, sleep
         let result;
         try { result = await readDirectGroup(plan, memory, channelCount, wallNow, () => revision === generation()); }
         catch (error) {
-            if (signal.aborted || TERMINAL_READ_ERRORS.has(error.code)) throw error;
+            if (signal.aborted) throw error;
+            if (TERMINAL_READ_ERRORS.has(error.code)) {
+                if (!await recoverRead(error)) throw error;
+                stats.readErrors++;
+                consecutiveReadRejections = 0;
+                discontinuity = true;
+                continue;
+            }
             if (clockGeneration === pauseGeneration()) {
                 consecutiveReadRejections = error.code === 'PROBE_READ_REJECTED' ? consecutiveReadRejections + 1 : 0;
                 if (consecutiveReadRejections >= MAX_CONSECUTIVE_READ_REJECTIONS) {
@@ -173,10 +184,10 @@ async function runDirect({ plan, channelCount, rate, memory, now, wallNow, sleep
     }
 }
 
-function memoryReader(probe, maxBytes, stats, signal) {
+function memoryReader(read, maxBytes, stats, signal) {
     const block = async (address, length) => {
         signal.throwIfAborted();
-        const bytes = await probe.read(address, length);
+        const bytes = await read(address, length);
         signal.throwIfAborted();
         if (!Buffer.isBuffer(bytes) || bytes.length !== length) throw new Error('Incomplete probe read');
         stats.receivedBytes += bytes.length;
@@ -201,7 +212,7 @@ function memoryReader(probe, maxBytes, stats, signal) {
 async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
     const {
         openProbe = (...args) => require('./openocd.cjs').openProbe(...args),
-        now = () => performance.now(), timeOrigin,
+        listProbeDevices = listUsbProbes, now = () => performance.now(), timeOrigin,
         sleep = sleepFor, signal: parentSignal
     } = options;
     const mode = settings.probeMode ?? 'direct';
@@ -216,7 +227,15 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
     const controller = new AbortController();
     const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
     signal.throwIfAborted();
-    const probe = await openProbe(settings, { signal });
+    const canReconnect = mode === 'direct' && settings.probeAdapter === 'st-link';
+    const listStLinks = async () => (await listProbeDevices({ signal })).filter(device => device.adapter === 'st-link');
+    let serial = canReconnect ? settings.probeSerial?.trim() : '';
+    if (canReconnect && !serial) {
+        const devices = await listStLinks();
+        if (devices.length === 1) serial = devices[0].serial;
+    }
+    const probeSettings = serial ? { ...settings, probeSerial: serial } : settings;
+    let probe = await openProbe(probeSettings, { signal });
     let observationOrigin = timeOrigin ?? Date.now() - now();
     const wallNow = () => observationOrigin + now();
     const syncObservationClock = (cutoff = Date.now()) => {
@@ -227,15 +246,21 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
         publishedGroups: 0, missedSlots: 0, overrunGroups: 0, invalidRecords: 0, epochResets: 0, firmwareMissedTriggers: 0 };
     let revision = 0;
     let pauseRevision = 0;
-    let closing;
+    let closing, closingProbe, recovery;
     let paused;
     let resume;
     function notify(event, message = null) {
         try { callbacks.onStatus?.(event, message); }
         catch (error) { process.emitWarning(error); }
     }
+    function closeProbe() {
+        return closingProbe ??= Promise.resolve().then(() => probe.close());
+    }
     function close() {
-        closing ??= Promise.resolve().then(() => probe.close()).finally(() => notify('disconnected'));
+        closing ??= Promise.resolve().then(async () => {
+            await recovery?.catch(() => {});
+            await closeProbe();
+        }).finally(() => notify('disconnected'));
         controller.abort();
         resume?.();
         return closing;
@@ -266,13 +291,62 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
             resume = undefined;
         }
     }
-    let run, rate, channelCount, snapshotInfo, directWait, schedulerAtReadTimeout;
+    let run, rate, channelCount, snapshotInfo, directWait, lastReadTimeout;
+    let recoveryAttempts = 0, recoveryAt = 0;
+    function rememberReadTimeout(error) {
+        if (error.code !== 'PROBE_TIMEOUT') return;
+        const timeout = probe.readTimeoutDiagnostics?.();
+        if (timeout) lastReadTimeout = { timeout,
+            scheduler: mode === 'direct' ? directWait?.mode ?? 'node-timer' : undefined };
+    }
+    async function reconnectProbe(error) {
+        rememberReadTimeout(error);
+        if (!serial || !RECONNECTABLE_READ_ERRORS.has(error.code)) return false;
+        if (stats.publishedGroups - recoveryAt >= directRate) recoveryAttempts = 0;
+        if (recoveryAttempts >= RECONNECT_DELAYS.length) return false;
+        notify('probe-reconnecting', error.message);
+        await closeProbe();
+        const runtime = probe.info?.runtime;
+        while (recoveryAttempts < RECONNECT_DELAYS.length) {
+            await sleep(RECONNECT_DELAYS[recoveryAttempts], signal);
+            signal.throwIfAborted();
+            const devices = await listStLinks();
+            signal.throwIfAborted();
+            if (!devices.some(device => device.serial?.toLowerCase() === serial.toLowerCase())) {
+                notify('probe-reconnect-error', '原 ST-Link 已不可用');
+                return false;
+            }
+            recoveryAttempts++;
+            try {
+                const next = await openProbe(probeSettings, { signal, ...(runtime && { findRuntime: async () => runtime }) });
+                if (signal.aborted) {
+                    await next.close();
+                    signal.throwIfAborted();
+                }
+                probe = next;
+                closingProbe = null;
+                recoveryAt = stats.publishedGroups;
+                syncObservationClock();
+                notify('probe-reconnected');
+                return true;
+            } catch (cause) {
+                signal.throwIfAborted();
+                notify('probe-reconnect-error', cause.message);
+                if (NON_RECONNECTABLE_OPEN_ERRORS.has(cause.code)) return false;
+            }
+        }
+        return false;
+    }
+    function recoverRead(error) {
+        recovery = reconnectProbe(error);
+        return recovery.finally(() => { recovery = null; });
+    }
     try {
         signal.throwIfAborted();
         const maxBytes = integer(probe.info?.maxReadBytes ?? MEM_AP_BOUNDARY, 'probe block length', 1, 0xffffffff);
-        const memory = memoryReader(probe, maxBytes, stats, signal);
+        const memory = memoryReader((address, length) => probe.read(address, length), maxBytes, stats, signal);
         const context = { memory, now, wallNow, sleep, signal, stats, generation: () => revision,
-            pauseWait: () => paused, pauseGeneration: () => pauseRevision, publish };
+            pauseWait: () => paused, pauseGeneration: () => pauseRevision, publish, recoverRead };
         if (mode === 'direct') {
             channelCount = variables.length;
             rate = directRate;
@@ -300,8 +374,7 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
             await run();
         } catch (error) {
             if (signal.aborted) return;
-            if (mode === 'direct' && error.code === 'PROBE_TIMEOUT')
-                schedulerAtReadTimeout = directWait?.mode ?? 'node-timer';
+            rememberReadTimeout(error);
             stats.readErrors++;
             notify('error', error.message);
             await close();
@@ -311,9 +384,8 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
     })().catch(error => process.emitWarning(error));
     return { close, setPaused,
         captureDiagnostics() {
-            const readTimeout = probe.readTimeoutDiagnostics?.();
             return { ...stats, ...(mode === 'direct' && { scheduler: directWait?.mode ?? 'node-timer' }),
-                ...(readTimeout && { readTimeout: { ...readTimeout, scheduler: schedulerAtReadTimeout } }) };
+                ...(lastReadTimeout && { readTimeout: { ...lastReadTimeout.timeout, scheduler: lastReadTimeout.scheduler } }) };
         },
         discardPending(cutoff) {
             revision++;

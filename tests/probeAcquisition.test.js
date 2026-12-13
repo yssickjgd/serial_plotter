@@ -161,6 +161,93 @@ test('direct capture drops rejected groups, recovers on success, and disconnects
     ]);
 });
 
+async function recoveringStLink(t, { attached = true, beforeReopen } = {}) {
+    const scheduler = clock(), batches = [], events = [], opens = [], closes = [];
+    const device = { adapter: 'st-link', serial: 'same-STLink' };
+    let lists = 0, reads = 0;
+    const handle = await open({
+        probeMode: 'direct', probeAdapter: 'st-link', probeVariables: [{ address: RAM, type: 'uint8' }]
+    }, {
+        onSamples: batch => batches.push(batch),
+        onStatus: event => events.push(event)
+    }, {
+        ...scheduler.options,
+        listProbeDevices: async () => ++lists === 1 || attached ? [device] : [{ ...device, serial: 'other-STLink' }],
+        openProbe: async settings => {
+            const order = opens.push(settings.probeSerial);
+            if (order > 1) await beforeReopen?.();
+            return {
+                info: { serial: settings.probeSerial },
+                read() {
+                    if (order === 1 && ++reads === 2)
+                        throw Object.assign(new Error('OpenOCD memory read timed out.'), { code: 'PROBE_TIMEOUT' });
+                    return Buffer.of(order);
+                },
+                close() { closes.push(order); }
+            };
+        }
+    });
+    t.after(() => handle.close());
+    await scheduler.wake();
+    await scheduler.wake();
+    return { scheduler, handle, batches, events, opens, closes };
+}
+
+test('an unexpected ST-Link timeout reopens the same device and marks the retained stream discontinuity', async t => {
+    const { scheduler, handle, batches, events, opens, closes } = await recoveringStLink(t);
+    assert.deepEqual(opens, ['same-STLink']);
+    assert.deepEqual(closes, [1]);
+    await scheduler.wake();
+    assert.deepEqual(opens, ['same-STLink', 'same-STLink']);
+    assert.deepEqual(events, ['connected', 'probe-reconnecting', 'probe-reconnected']);
+    assert.equal(batches.length, 2);
+    assert.equal(batches[1].values[0], 2);
+    assert.equal(batches[1].discontinuity, true);
+    assert.ok(batches[1].first > batches[0].first && batches[1].droppedFrames > 0);
+    assert.equal(handle.captureDiagnostics().readErrors, 1);
+    await handle.close();
+    assert.deepEqual(closes, [1, 2]);
+});
+
+test('ST-Link recovery will not open a different adapter or continue after a manual close', async t => {
+    await t.test('older probe is absent', async sub => {
+        const { scheduler, events, opens, closes } = await recoveringStLink(sub, { attached: false });
+        await scheduler.wake();
+        assert.deepEqual(opens, ['same-STLink']);
+        assert.deepEqual(closes, [1]);
+        assert.deepEqual(events, ['connected', 'probe-reconnecting', 'probe-reconnect-error', 'error', 'disconnected']);
+    });
+    await t.test('user cancels during retry delay', async sub => {
+        const { handle, opens, closes, events } = await recoveringStLink(sub);
+        await handle.close();
+        assert.deepEqual(opens, ['same-STLink']);
+        assert.deepEqual(closes, [1]);
+        assert.deepEqual(events, ['connected', 'probe-reconnecting', 'disconnected']);
+    });
+    await t.test('user cancels during an OpenOCD attach', async sub => {
+        const attach = Promise.withResolvers();
+        const { scheduler, handle, opens, closes, events } = await recoveringStLink(sub,
+            { beforeReopen: () => attach.promise });
+        await scheduler.wake();
+        assert.equal(opens.length, 2);
+        const closed = handle.close();
+        attach.resolve();
+        await closed;
+        assert.deepEqual(closes, [1, 2]);
+        assert.deepEqual(events, ['connected', 'probe-reconnecting', 'disconnected']);
+    });
+});
+
+test('ST-Link stops after three failed recovery attempts', async t => {
+    const { scheduler, events, opens, closes } = await recoveringStLink(t, {
+        beforeReopen() { throw new Error('reattach failed'); }
+    });
+    for (let attempt = 0; attempt < 3; attempt++) await scheduler.wake();
+    assert.deepEqual(opens, Array(4).fill('same-STLink'));
+    assert.deepEqual(closes, [1]);
+    assert.deepEqual(events, ['connected', 'probe-reconnecting', ...Array(3).fill('probe-reconnect-error'), 'error', 'disconnected']);
+});
+
 function ring(capacity, { epoch = 1, layout = 7 } = {}) {
     const memory = Buffer.alloc(HEAD_BYTES + FRAME_BYTES * capacity);
     memory.write('SPRB');

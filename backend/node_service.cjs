@@ -20,6 +20,9 @@ const queueByteLimit = 2 * 1048576;
 const captureBatchDelayMs = 8;
 const captureIdleWaitMs = 200;
 const connectionEventLimit = 256;
+const probeRecoveryLabels = new Map([
+    ['probe-reconnecting', '正在自动重连'], ['probe-reconnect-error', '自动重连失败'], ['probe-reconnected', '已自动重连']
+]);
 const mimeTypes = new Map([
     ['.html', 'text/html; charset=utf-8'], ['.js', 'text/javascript; charset=utf-8'],
     ['.mjs', 'text/javascript; charset=utf-8'], ['.css', 'text/css; charset=utf-8'],
@@ -291,6 +294,12 @@ class NodeBackend {
     }
     sourceState(source, event, cause) {
         if (this.sources.get(source.key) !== source) return;
+        const recoveryLabel = probeRecoveryLabels.get(event);
+        if (recoveryLabel) {
+            this.recordConnection('source-' + event, { source, detail: cause });
+            this.logSource(source, recoveryLabel, cause);
+            return;
+        }
         const previous = source.state;
         if (event !== 'peer-disconnected') source.state = event;
         this.capture.record(source, { event: 'source', state: event, error: cause ? String(cause.message || cause) : null });
