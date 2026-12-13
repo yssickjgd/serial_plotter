@@ -520,6 +520,12 @@ class CaptureService {
         return source;
     }
 
+    retainSource(source) {
+        if (!this.sources.has(source)) return false;
+        source.refs++;
+        return true;
+    }
+
     releaseSource(source) {
         if (!this.sources.has(source)) return;
         source.refs = Math.max(0, source.refs - 1);

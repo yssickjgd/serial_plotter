@@ -300,7 +300,17 @@
                 </section>
                 <div class="send-resizer" id="workspace-latency-resizer" role="separator" aria-orientation="horizontal"
                     aria-label="调整延迟诊断面板高度" aria-controls="workspace-latency" tabindex="0" hidden></div>
-                <div class="workspace-viewport" id="workspace-viewport">
+                <div class="workspace-page-bar" aria-label="工作区页面">
+                    <div class="workspace-page-tabs" id="workspace-page-tabs" role="tablist" aria-label="页面"></div>
+                    <input id="workspace-page-name" type="text" aria-label="页面名称" hidden />
+                    <div class="workspace-page-actions">
+                        <button id="workspace-page-add" type="button" aria-label="新增页面" title="新增页面">+</button>
+                        <button id="workspace-page-rename" type="button">重命名</button>
+                        <button id="workspace-page-copy" type="button">复制页面</button>
+                        <button id="workspace-page-close" type="button">关闭页面</button>
+                    </div>
+                </div>
+                <div class="workspace-viewport" id="workspace-viewport" role="tabpanel">
                     <div class="workspace-surface" id="workspace-surface">
                         <div id="workspace-empty" class="workspace-empty">从左侧“控件”拖入监视台，或点击“添加”。</div>
                         <!-- ── 波形绘图区 ── -->

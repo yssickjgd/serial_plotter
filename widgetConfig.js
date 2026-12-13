@@ -400,7 +400,55 @@ function normalizeChannelConfiguration(globals, symbolVersion) {
     globals.channelNames = globals.channelNames.map((name, index) => /^CH0*\d+$/.test(name) && Number(name.slice(2)) === index + 1 ? `CH${String(index + 1).padStart(5, '0')}` : name);
 }
 
+function normalizeWorkspaceLayout(input, ids) {
+    const workspace = copy(input ?? { step: 10, rects: {} });
+    if (workspace.zoom === undefined) workspace.zoom = 1;
+    if (!Number.isFinite(workspace.zoom) || workspace.zoom < 0.25 || workspace.zoom > 5)
+        throw new Error('工作区缩放比例需在 25%–500% 之间');
+    workspace.zoom = Math.round(workspace.zoom * 100) / 100;
+    if (workspace.view !== undefined && !widgetWorkspaceUtils().validWorkspaceView(workspace.view))
+        throw new Error('工作区视图位置无效');
+    if (![10, 20, 40].includes(workspace.step) || !workspace.rects || typeof workspace.rects !== 'object' || Array.isArray(workspace.rects))
+        throw new Error('工作区布局无效');
+    const rects = [];
+    for (const [id, rect] of Object.entries(workspace.rects)) {
+        if (!ids.has(id) || !rect || !['x', 'y', 'width', 'height'].every(key => Number.isFinite(rect[key]) && rect[key] <= 1e7) ||
+            rect.x < 0 || rect.y < 0 || rect.width < 100 || rect.height < 100) throw new Error('控件位置或尺寸无效');
+        if (rects.some(other => rect.x < other.x + other.width && rect.x + rect.width > other.x &&
+            rect.y < other.y + other.height && rect.y + rect.height > other.y)) throw new Error('控件布局不能重叠');
+        rects.push(rect);
+    }
+    return workspace;
+}
+
+function normalizeWorkspacePages(config) {
+    if (!Array.isArray(config.pages) || !config.pages.length) throw new Error('页面列表无效');
+    const pageIds = new Set();
+    for (const page of config.pages) {
+        if (!page || !isValidWidgetId(page.id) || pageIds.has(page.id) ||
+            typeof page.name !== 'string' || !page.name.trim() || !Array.isArray(page.widgets))
+            throw new Error('页面编号、名称或控件列表无效');
+        pageIds.add(page.id);
+    }
+    const { version, activePageId, pages, ...shared } = config;
+    if (!pageIds.has(activePageId)) throw new Error('当前页面无效');
+    const { workspace, widgets, ...normalized } = validateWorkspaceConfig({
+        ...shared, version: 3, widgets: pages.flatMap(page => page.widgets)
+    });
+    let start = 0;
+    const normalizedPages = pages.map(page => {
+        const items = widgets.slice(start, start + page.widgets.length);
+        start += items.length;
+        const ids = new Set(items.map(widget => widget.id)), referenceId = page.referenceId ?? null;
+        if (referenceId !== null && !ids.has(referenceId)) throw new Error('页面搜索引用了其他页面的控件');
+        return { id: page.id, name: page.name.trim(), widgets: items,
+            workspace: normalizeWorkspaceLayout(page.workspace, ids), referenceId };
+    });
+    return { ...normalized, version, activePageId, pages: normalizedPages };
+}
+
 function validateWorkspaceConfig(config) {
+    if (config?.version === 4) return normalizeWorkspacePages(config);
     if (!config || ![2, 3].includes(config.version) || !config.global || typeof config.global !== 'object' ||
         Array.isArray(config.global) || !Array.isArray(config.widgets))
         throw new Error('工作区配置版本或结构无效');
@@ -459,28 +507,13 @@ function validateWorkspaceConfig(config) {
         if (widget.settings?.engineSource !== undefined && widget.settings.engineSource !== null &&
             (typeof widget.settings.engineSource !== 'string' || widget.settings.engineSource.length > 512)) throw new Error('控件数据源无效');
         const sourceId = widget.settings?.connectionSource ?? 'primary', entry = connectionById.get(sourceId);
-        if (sourceId === 'workspace' ? !workspaceChannels.mappings.length : sourceId !== 'primary' && !entry)
+        if (sourceId === 'workspace' ? !workspaceChannels.mappings.length || ['byte', 'pose'].includes(widget.type) :
+            sourceId !== 'primary' && !entry)
             throw new Error('控件引用了不存在的接收来源');
         return { id: widget.id, type: widget.type, title: widget.title,
             settings: normalizeWidgetSettings(widget.type, widget.settings, entry ? serialSourceGlobals(globals, entry) : globals, true) };
     });
-    const workspace = copy(config.workspace ?? { step: 10, rects: {} });
-    if (workspace.zoom === undefined) workspace.zoom = 1;
-    if (!Number.isFinite(workspace.zoom) || workspace.zoom < 0.25 || workspace.zoom > 5)
-        throw new Error('工作区缩放比例需在 25%–500% 之间');
-    workspace.zoom = Math.round(workspace.zoom * 100) / 100;
-    if (workspace.view !== undefined && !widgetWorkspaceUtils().validWorkspaceView(workspace.view))
-        throw new Error('工作区视图位置无效');
-    if (![10, 20, 40].includes(workspace.step) || !workspace.rects || typeof workspace.rects !== 'object' || Array.isArray(workspace.rects))
-        throw new Error('工作区布局无效');
-    const rects = [];
-    for (const [id, rect] of Object.entries(workspace.rects)) {
-        if (!ids.has(id) || !rect || !['x', 'y', 'width', 'height'].every(key => Number.isFinite(rect[key]) && rect[key] <= 1e7) ||
-            rect.x < 0 || rect.y < 0 || rect.width < 100 || rect.height < 100) throw new Error('控件位置或尺寸无效');
-        if (rects.some(other => rect.x < other.x + other.width && rect.x + rect.width > other.x &&
-            rect.y < other.y + other.height && rect.y + rect.height > other.y)) throw new Error('控件布局不能重叠');
-        rects.push(rect);
-    }
+    const workspace = normalizeWorkspaceLayout(config.workspace, ids);
     if (config.tools !== undefined && (!config.tools || typeof config.tools !== 'object' || Array.isArray(config.tools)))
         throw new Error('工具设置无效');
     const tools = copy(config.tools ?? {});
@@ -587,7 +620,7 @@ function validateWorkspaceConfig(config) {
 }
 
 function migrateWorkspaceConfig(legacy, legacyLayout) {
-    if ([2, 3].includes(legacy?.version)) return validateWorkspaceConfig(legacy);
+    if ([2, 3, 4].includes(legacy?.version)) return validateWorkspaceConfig(legacy);
     if (legacy?.version !== undefined) throw new Error('工作区配置版本无效');
     if (legacy === null || legacy === undefined) return validateWorkspaceConfig({
         version: 2, global: GLOBAL_DEFAULTS, dataEngine: { mode: 'Raw_Data' },

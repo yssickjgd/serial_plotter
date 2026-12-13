@@ -3,6 +3,103 @@ const assert = require('node:assert/strict');
 const { bootApplication } = require('./helpers/widgetAppHarness');
 async function applyEngine(f) { const ready = f.app.engineView.apply(); await f.settle(); await ready; }
 
+test('workspace pages copy independently, confirm destructive actions, and restore on reload', async t => {
+    const initial = require('../widgetConfig').migrateWorkspaceConfig({});
+    initial.workspace.rects = {
+        'wave-1': { x: 80, y: 60, width: 640, height: 300 },
+        'byte-1': { x: 800, y: 60, width: 640, height: 300 }
+    };
+    const f = boot(t, initial);
+    const names = () => f.get('workspace-page-tabs').querySelectorAll('[data-page-id]').map(tab => tab.textContent);
+    const activePage = () => f.app.getConfig().pages.find(page => page.id === f.app.getConfig().activePageId);
+    const confirm = f.get('widget-delete-confirm');
+    const capture = f.app.service;
+    f.click('workspace-page-rename');
+    const name = f.get('workspace-page-name');
+    name.value = '串口波形';
+    name.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    f.click('workspace-page-copy');
+    assert.deepEqual(names(), ['串口波形', '串口波形 副本']);
+    const copied = activePage();
+    assert.notEqual(copied.widgets[0].id, 'wave-1');
+    assert.deepEqual(JSON.parse(JSON.stringify(copied.workspace.rects[copied.widgets[0].id])), initial.workspace.rects['wave-1']);
+    assert.equal(f.app.service, capture);
+    f.click('workspace-reset');
+    assert.equal(confirm.textContent, '确认恢复');
+    assert.match(f.get('widget-delete-message').textContent, /串口波形 副本/);
+    f.click('widget-delete-cancel');
+    assert.equal(activePage().workspace.rects[copied.widgets[0].id].x, 80);
+    f.click('workspace-reset');
+    f.click('widget-delete-confirm');
+    assert.equal(activePage().workspace.rects[copied.widgets[0].id].x, 0);
+    assert.equal(f.app.getConfig().pages[0].workspace.rects['wave-1'].x, 80);
+    f.click('workspace-page-close');
+    assert.equal(confirm.textContent, '确认关闭');
+    f.click('widget-delete-cancel');
+    assert.equal(names().length, 2);
+    await f.app.flushConfig();
+    const saved = JSON.parse(f.storage.get('serialplot_v3_config'));
+    const restored = boot(t, saved);
+    assert.equal(restored.app.getConfig().activePageId, copied.id);
+    assert.equal(restored.app.widgets.widgets.get(copied.widgets[0].id).title, copied.widgets[0].title);
+    restored.click('workspace-page-close');
+    restored.click('widget-delete-confirm');
+    assert.equal(restored.app.widgets.widgets.has('wave-1'), true);
+    restored.click('workspace-page-close');
+    restored.click('widget-delete-confirm');
+    assert.equal(restored.app.widgets.widgets.size, 0);
+    assert.equal(restored.app.getConfig().pages.length, 1);
+});
+
+test('switching pages keeps the shared raw parser, export choice and subsequent captured bytes', async t => {
+    const f = boot(t);
+    const { service, widgets } = f.app;
+    service.rebuildHistory = false;
+    const monitor = widgets.create({ type: 'byte', settings: { captureMode: 'hex', hexBoundary: 'idle-basic' } });
+    const record = monitor.source;
+    await record.ready;
+    const firstEnd = service.history.endByte;
+    service.receive(Uint8Array.of(0x31, 0x32));
+    assert.equal(service.history.endByte, firstEnd + 2);
+    const target = f.get('export-source');
+    target.value = monitor.id;
+    target.dispatchEvent({ type: 'change' });
+    f.click('workspace-page-add');
+    assert.equal(widgets.widgets.size, 0);
+    assert.equal(target.value, monitor.id);
+    assert.ok(service.sources.has(record));
+    service.receive(Uint8Array.of(0x33, 0x34));
+    assert.equal(service.history.endByte, firstEnd + 4);
+    f.get('workspace-page-tabs').querySelector('[data-page-id="page-1"]').click();
+    assert.equal(widgets.widgets.get(monitor.id).source, record);
+    assert.equal(record.refs, 1);
+    f.click('workspace-page-close');
+    f.click('widget-delete-confirm');
+    assert.equal(service.sources.has(record), false);
+    assert.equal(service.history.endByte, firstEnd + 4);
+});
+
+test('global clear and resume reset inactive sampled viewports but preserve response settings', t => {
+    const config = require('../widgetConfig').migrateWorkspaceConfig({});
+    const axis = { displayCount: 10, autoFollow: false, startFraction: .25, yZoom: null };
+    config.widgets[0].settings.viewport = { time: axis, frequency: axis };
+    config.widgets[0].settings.responseViewport = { time: axis, frequency: axis };
+    const f = boot(t, config);
+    f.click('workspace-page-add');
+    const inactiveWave = () => f.app.getConfig().pages[0].widgets[0].settings;
+    assert.equal(inactiveWave().viewport.time.autoFollow, false);
+    f.click('btn-clear');
+    assert.equal(inactiveWave().viewport, null);
+    assert.equal(inactiveWave().responseViewport.time.autoFollow, false);
+    f.app.applyConfig(config);
+    f.click('workspace-page-add');
+    f.click('btn-pause');
+    assert.equal(inactiveWave().viewport.time.autoFollow, false);
+    f.click('btn-pause');
+    assert.equal(inactiveWave().viewport, null);
+    assert.equal(inactiveWave().responseViewport.time.autoFollow, false);
+});
+
 test('panel dimensions and explicit collapse preferences survive save reload and JSON import', async t => {
     const f = boot(t);
     f.get('main-display').clientHeight = 1000;
@@ -103,13 +200,13 @@ test('workspace separator and sender separator adjust one height without resizin
     assert.equal(sender.style.height, '280px');
     assert.equal(f.app.getConfig().uiLayout.sendHeight, 200);
     move(-1000);
-    assert.equal(sender.style.height, '373px', 'reserve space for the workspace, search, and upper handle');
+    assert.equal(sender.style.height, '353px', 'reserve space for the workspace with its page bar, search, and upper handle');
     f.document.dispatchEvent({ type: 'pointerup', pointerId: 9 });
-    assert.equal(f.app.getConfig().uiLayout.sendHeight, 373);
+    assert.equal(f.app.getConfig().uiLayout.sendHeight, 353);
     assert.equal(search.style.height, undefined);
 
     press(lower, 'ArrowDown');
-    assert.equal(sender.style.height, '353px');
+    assert.equal(sender.style.height, '333px');
     press(upper, 'Home');
     assert.equal(sender.style.height, '160px');
     press(lower, 'ArrowUp');
@@ -167,7 +264,7 @@ test('the diagnostic separator keeps room for the mode controls and the plot', t
     move(0);
     assert.equal(panel.style.height, '116px');
     move(1000);
-    assert.equal(panel.style.height, '323px');
+    assert.equal(panel.style.height, '303px');
     f.document.dispatchEvent({ type: 'pointercancel', pointerId: 4 });
     assert.equal(panel.style.height, '210px');
     handle.dispatchEvent({ type: 'keydown', key: 'Home' });
@@ -177,10 +274,10 @@ test('the diagnostic separator keeps room for the mode controls and the plot', t
     f.click('workspace-latency-toggle');
     assert.equal(panel.style.height, '116px');
     handle.dispatchEvent({ type: 'keydown', key: 'End' });
-    assert.equal(panel.style.height, '323px');
+    assert.equal(panel.style.height, '303px');
     area.clientHeight = 180;
     f.window.dispatchEvent({ type: 'resize' });
-    assert.equal(area.style.minHeight, '293px');
+    assert.equal(area.style.minHeight, '313px');
     assert.equal(panel.style.height, '116px');
 });
 
@@ -1330,7 +1427,7 @@ test('the shared global sender resizes upward while reserving workspace space an
     f.document.dispatchEvent({ type: 'pointermove', pointerId: 9, clientY: 500 });
     assert.equal(sender.style.height, '300px');
     f.document.dispatchEvent({ type: 'pointermove', pointerId: 9, clientY: -1000 });
-    assert.equal(sender.style.height, '373px', 'reserve space for the workspace toolbar, visible help, and upper handle');
+    assert.equal(sender.style.height, '353px', 'reserve space for the workspace toolbar, page bar, visible help, and upper handle');
     f.document.dispatchEvent({ type: 'pointermove', pointerId: 9, clientY: 1000 });
     assert.equal(sender.style.height, '160px', 'retain room for the four-line input and panel controls');
     f.document.dispatchEvent({ type: 'pointermove', pointerId: 9, clientY: 400 });

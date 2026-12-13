@@ -5,13 +5,14 @@ const prioritizedPresentationInterval = 1000 / 24;
 
 class WidgetController {
     constructor({ document, service, globals, workspace, deleteConfirmation, onChange = () => {}, onRulesChange = () => {}, onActivate = () => {},
-        onBeforeChannelRenumber = () => {}, onChannelMetadataChange = () => {},
+        onBeforeChannelRenumber = () => {}, onChannelMetadataChange = () => {}, getInactiveWidgets = () => [],
         getConnections = () => [{ id: 'primary', name: '主连接', capture: service }],
         getWorkspaceCapture = () => null, getLinkedChannel = () => null, getSourcePlotTimeline = () => null,
         onTextPreparation = null, projectReceiveTime = null, latencySource = null, onLatencySample = null }) {
         this.document = document;
         this.service = service;
         this.getConnections = getConnections;
+        this.getInactiveWidgets = getInactiveWidgets;
         this.getWorkspaceCapture = getWorkspaceCapture;
         this.getLinkedChannel = getLinkedChannel;
         this.getSourcePlotTimeline = getSourcePlotTimeline;
@@ -346,12 +347,14 @@ class WidgetController {
         if (widget.type !== 'wave' || widget.settings.plotContent !== 'response') widget.view.setFrames(widget.source.frames);
     }
 
-    create({ id, type, title, settings = {}, rect } = {}) {
+    create({ id, type, title, settings = {}, rect } = {}, { restoringPage = false, retainedSource = null } = {}) {
         const definition = this.registry.get(type);
         if (!definition) throw new Error('控件类型未注册');
         let number = this.nextNumber;
         if (id === undefined) {
-            while (this.widgets.has(`${type}-${number}`)) number++;
+            const reserved = new Set([...this.getInactiveWidgets()].map(widget => widget.id));
+            while (this.widgets.has(`${type}-${number}`) || reserved.has(`${type}-${number}`) ||
+                this.getConnections().some(connection => connection.id === `${type}-${number}`)) number++;
             id = `${type}-${number}`;
         }
         if (!SerialPlotter.WidgetConfig.isValidWidgetId(id)) throw new Error('控件编号无效');
@@ -361,13 +364,15 @@ class WidgetController {
         const capture = this.captureFor(settings.connectionSource);
         if (!capture || settings.connectionSource === 'workspace' && !this._supportsWorkspace(type)) throw new Error('控件引用了不存在的接收来源');
         const local = this.globalsFor(capture);
-        const textRules = type === 'byte' && (settings.textEncoding !== undefined || settings.textBoundary !== undefined)
+        if (restoringPage && type === 'byte') settings = { ...settings, textEncoding: this.globals.textEncoding,
+            textBoundary: this.globals.textBoundary };
+        const textRules = !restoringPage && type === 'byte' && (settings.textEncoding !== undefined || settings.textBoundary !== undefined)
             ? { textEncoding: settings.textEncoding ?? this.globals.textEncoding,
                 textBoundary: settings.textBoundary ?? this.globals.textBoundary } : null;
         settings = SerialPlotter.WidgetConfig.normalizeWidgetSettings(type, settings,
             textRules ? { ...local, ...textRules } : local);
         if (textRules) this.updateTextRules(textRules);
-        this.nextNumber = number + 1;
+        if (!restoringPage) this.nextNumber = number + 1;
         const element = this.element(definition.template).content.firstElementChild.cloneNode(true);
         const refs = Object.fromEntries([...element.querySelectorAll('[data-role]')]
             .map(node => [node.dataset.role, node]));
@@ -379,7 +384,7 @@ class WidgetController {
         remove.className = 'widget-close'; remove.type = 'button'; remove.textContent = '×';
         remove.setAttribute('aria-label', `删除${title}`);
         handle.append(remove);
-        const source = this._acquire(capture, type, settings);
+        const source = retainedSource ?? this._acquire(capture, type, settings);
         const widget = { id, type, title, settings, element, handle, refs, capture, source, lastTab: null, disposed: false };
         widget.engineNotice = this.document.createElement('div'); widget.engineNotice.className = 'widget-engine-notice';
         widget.engineNotice.setAttribute('role', 'status'); widget.engineNotice.hidden = true;
@@ -480,7 +485,7 @@ class WidgetController {
         if (type === 'byte') {
             this._measureByteChrome(widget);
             if (typeof ResizeObserver === 'function') {
-                widget.chromeObserver = new ResizeObserver(() => this._measureByteChrome(widget));
+                widget.chromeObserver = new ResizeObserver(() => this._measureByteChrome(widget, true));
                 widget.chromeObserver.observe(refs['monitor-header']);
                 widget.chromeObserver.observe(refs['monitor-stats']);
             }
@@ -921,7 +926,8 @@ class WidgetController {
         const { channelNames, channelColors } = globals;
         Object.assign(local, { channelsCount: globals.channelsCount, channelDefinitions: globals.channelDefinitions,
             channelNames, channelColors, channelRecords: globals.channelRecords });
-        for (const widget of this.widgets.values()) if (widget.capture === capture) {
+        for (const widget of [...this.widgets.values(), ...this.getInactiveWidgets()]) {
+            if ((widget.capture ?? this.captureFor(widget.settings.connectionSource)) !== capture) continue;
             if (widget.type === 'wave') for (const key of ['channels', 'responseChannels'])
                 widget.settings[key] = Array.from(reorder(widget.settings[key]), (channel, index) => ({ visible: false, ...channel,
                     index, name: channelNames[index], color: channelColors[index] }));
@@ -1526,14 +1532,15 @@ class WidgetController {
         widget.viewportFrame = null;
     }
 
-    _measureByteChrome(widget) {
+    _measureByteChrome(widget, defer = false) {
         if (widget.disposed || widget.type !== 'byte') return;
         const entry = this.workspace.entries.get(widget.id);
         if (!entry) return;
         const minHeight = widget.refs['monitor-header'].offsetHeight + widget.refs['monitor-stats'].offsetHeight + 92 + 12;
         if (entry.minHeight === minHeight) return;
         entry.minHeight = minHeight;
-        this.workspace.refresh();
+        if (defer) this.workspace.scheduleRefresh();
+        else this.workspace.refresh();
     }
     resize(id) {
         const widget = this.widgets.get(id);
@@ -1627,7 +1634,7 @@ class WidgetController {
         widget.disposed = true; widget.visibility?.disconnect(); widget.chromeObserver?.disconnect(); widget.view.dispose(); widget.responseFrames?.dispose();
         widget.capture.releaseSource(widget.source);
         delete widget.inspectorScroll;
-        this.widgets.delete(id); this.workspace.remove(id);
+        this.widgets.delete(id); this.presentationJobs.delete(id); this.workspace.remove(id);
         this.presentationLatency.remove(widget);
         if (this.activeId === id) this.activate(null);
         this.element('workspace-empty').hidden = this.widgets.size > 0;

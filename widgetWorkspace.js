@@ -151,7 +151,7 @@
             this._listen(window, 'resize', () => this.refresh());
             const Observer = window?.ResizeObserver ?? root.ResizeObserver;
             if (Observer) {
-                this.observer = new Observer(() => { if (!this.gesture) this.refresh(); });
+                this.observer = new Observer(() => { if (!this.gesture) this.scheduleRefresh(); });
                 this.observer.observe(viewport);
             }
             this._surfaceSize();
@@ -755,6 +755,23 @@
             return true;
         }
 
+        scheduleRefresh() {
+            if (this.disposed || this.resizeFrame != null) return;
+            if (typeof this.window?.requestAnimationFrame !== 'function') {
+                this.refresh();
+                return;
+            }
+            this.resizeFrame = this.window.requestAnimationFrame(() => {
+                this.resizeFrame = null;
+                this.refresh();
+            });
+        }
+
+        settleView() {
+            this._finishZoomAnimation();
+            this._finish(true);
+        }
+
         getRect(id) { const rect = this.entries.get(id)?.rect; return rect ? { ...rect } : null; }
         serialize() {
             const view = this._viewPlacement();
@@ -838,6 +855,7 @@
             this._finish(true);
             this.disposed = true;
             this.observer?.disconnect();
+            if (this.resizeFrame != null) this.window.cancelAnimationFrame(this.resizeFrame);
             for (const cleanup of this.cleanups) cleanup();
             for (const id of [...this.entries.keys()]) this.remove(id);
         }

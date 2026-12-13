@@ -46,6 +46,28 @@ test('interface layout defaults migrate and custom panel preferences roundtrip w
     }
 });
 
+test('page configuration validates shared sources and each page layout before import', () => {
+    const single = migrateWorkspaceConfig({});
+    const first = { id: 'page-1', name: '串口', widgets: [single.widgets[0]], workspace: {
+        ...single.workspace, rects: { 'wave-1': { x: 0, y: 0, width: 640, height: 300 } }
+    }, referenceId: 'wave-1' };
+    const second = { id: 'page-2', name: '音频', widgets: [single.widgets[1]], workspace: {
+        ...single.workspace, zoom: 1.5, rects: { 'byte-1': { x: 0, y: 0, width: 640, height: 300 } }
+    }, referenceId: null };
+    const { widgets, workspace, ...shared } = single;
+    const input = { ...shared, version: 4, activePageId: second.id, pages: [first, second] };
+    const saved = migrateWorkspaceConfig(input);
+    assert.deepEqual(migrateWorkspaceConfig(JSON.parse(JSON.stringify(saved))), saved);
+    assert.equal(saved.activePageId, second.id);
+    assert.deepEqual(saved.pages.map(page => [page.name, page.widgets[0].id, page.workspace.zoom]), [
+        ['串口', 'wave-1', 1], ['音频', 'byte-1', 1.5]
+    ]);
+    assert.deepEqual(saved.global, single.global);
+    assert.throws(() => validateWorkspaceConfig({ ...input, activePageId: 'page-3' }), /当前页面/);
+    assert.throws(() => validateWorkspaceConfig({ ...input, pages: [first, { ...second, widgets: first.widgets }] }), /控件编号/);
+    assert.throws(() => validateWorkspaceConfig({ ...input, pages: [first, { ...second, workspace: first.workspace }] }), /控件位置/);
+});
+
 test('command sending defaults migrate and nested commands roundtrip without weakening import validation', () => {
     const config = migrateWorkspaceConfig(null);
     assert.deepEqual(config.send.commands, []);

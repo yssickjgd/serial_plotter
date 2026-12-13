@@ -88,6 +88,8 @@ async function startSerialPlotterApplication() {
         initial = S.WidgetConfig.migrateWorkspaceConfig(null);
         report(new Error('配置读取失败，自动保存已停止；导入有效配置后可重新保存：' + (error.message ?? String(error))));
     }
+    let pageState = workspacePageState(initial), switchingPage = false, nextPageNumber = 2;
+    const inactiveByteRecords = new Map(), pageSelections = new Map();
     const globals = { ...initial.global, channelNames: [...initial.global.channelNames] };
     const uiLayout = { ...initial.uiLayout };
     const visibilityGraceMs = 5000, visibilityPauses = [];
@@ -111,7 +113,7 @@ async function startSerialPlotterApplication() {
         } catch (error) { if (!disposed && revision === configRevision) report(error); return null; }
     }
     function saveSoon() {
-        if (disposed || restoring || storageBlocked) return;
+        if (disposed || restoring || switchingPage || storageBlocked) return;
         configRevision++;
         if (saveTimer !== null) clearTimeout(saveTimer);
         saveTimer = setTimeout(saveNow, 150);
@@ -280,7 +282,13 @@ async function startSerialPlotterApplication() {
     }
     function scheduleWorkspaceReplay() { replayWorkspace = true; scheduleSourceUi(); }
     function workspaceAlignmentScope() {
-        return workspaceChannels.requiredColumns(widgets?.widgets.values() ?? [], historySources, historyChannels);
+        return workspaceChannels.requiredColumns(workspaceAlignmentWidgets(), historySources, historyChannels);
+    }
+    function* workspaceAlignmentWidgets() {
+        if (!widgets) return;
+        yield* widgets.widgets.values();
+        for (const widget of inactiveWidgets()) if (widget.settings.connectionSource === 'workspace')
+            yield { type: widget.type, settings: widget.settings, capture: workspaceChannels };
     }
     function workspaceAlignmentInputs(scope = workspaceAlignmentScope()) {
         return allConnections().flatMap(connection => {
@@ -912,7 +920,8 @@ async function startSerialPlotterApplication() {
     }
     function canRemoveConnectionSource(source) {
         if (connectionSources.get(source.settings.id) !== source || source.connected || source.pending || connectionBusy) return false;
-        if ([...widgets.widgets.values()].some(widget => widget.capture === source.capture)) {
+        if ([...widgets.widgets.values(), ...inactiveWidgets()].some(widget =>
+            (widget.capture ?? widgets.captureFor(widget.settings.connectionSource)) === source.capture)) {
             source.error = '仍有控件使用该来源，请先更改控件的接收来源。';
             connectionView.refresh(source);
             return false;
@@ -1258,7 +1267,8 @@ async function startSerialPlotterApplication() {
     }
 
     function prepareWorkspaceMappings(mappings, legacy = []) {
-        if (!mappings.length && [...widgets.widgets.values()].some(widget => widget.capture === workspaceChannels))
+        if (!mappings.length && [...widgets.widgets.values(), ...inactiveWidgets()].some(widget =>
+            widget.settings.connectionSource === 'workspace'))
             throw new Error('仍有控件使用全局通道，请先更改其接收来源');
         const plan = S.planWorkspaceChannels(workspaceChannels.settings, mappings, legacy);
         const names = new Set();
@@ -1701,7 +1711,7 @@ async function startSerialPlotterApplication() {
     });
     listen(el('monitor-workspace'), 'contextmenu', event => event.preventDefault());
     const workspace = new S.WidgetWorkspace({ document, window, viewport: el('workspace-viewport'), surface: el('workspace-surface'),
-        step: initial.workspace.step, zoom: initial.workspace.zoom,
+        step: currentWorkspacePage().workspace.step, zoom: currentWorkspacePage().workspace.zoom,
         onZoomChange: zoom => {
             el('workspace-zoom-percent').value = String(Math.round(zoom * 100));
             for (const widget of widgets?.widgets.values() ?? []) {
@@ -1723,7 +1733,7 @@ async function startSerialPlotterApplication() {
         onDelete: id => widgets?.requestRemove(id), onDrop: ({ type, rect }) => widgets?.create({ type, rect }),
         onLayoutChange: saveSoon, onScrollChange: saveSoon });
     widgets = new S.WidgetController({ document, service, globals, workspace, deleteConfirmation: actionConfirmation, getConnections: connectionChoices,
-        getLinkedChannel: linkedRawChannel,
+        getLinkedChannel: linkedRawChannel, getInactiveWidgets: inactiveWidgets,
         getWorkspaceCapture: () => workspaceChannels, projectReceiveTime: projectVisibleReceiveTime, getSourcePlotTimeline: source => sourcePlotTimelines.get(source),
         latencySource(widget) {
             const id = widget.settings.connectionSource;
@@ -1743,7 +1753,7 @@ async function startSerialPlotterApplication() {
             fraction === null || !total ? null : '正在准备字节流文本 · ' + widget.title, fraction,
             total ? bytesLabel(done) + ' / ' + bytesLabel(total) : ''),
         onChange({ widget, shownChannels = [] } = {}) {
-            if (!widgets || disposed) return;
+            if (!widgets || disposed || switchingPage) return;
             tools?.syncSources(); syncExportSources(); showProgress(null, null); saveSoon();
             if (!restoring && widget?.capture === workspaceChannels && widget.settings.plotContent !== 'response') {
                 for (const channel of shownChannels) {
@@ -1753,7 +1763,11 @@ async function startSerialPlotterApplication() {
             startWorkspaceWidgetBindings();
             scheduleWorkspaceScopeCheck();
         },
-        onRulesChange() { tools?.invalidate(); rates.clear(); syncExportSources(); },
+        onRulesChange() {
+            if (switchingPage || restoring) return;
+            refreshInactiveByteRecords();
+            tools?.invalidate(); rates.clear(); syncExportSources();
+        },
         onChannelMetadataChange(index, patch, capture) {
             engineView?.channels.updateMetadata(index, patch, capture);
             if (capture === workspaceChannels) {
@@ -1774,7 +1788,7 @@ async function startSerialPlotterApplication() {
             if (tools?.selectedChannels && widgets.active?.capture === capture) tools.selectedChannels = new Set([...tools.selectedChannels]
                 .filter(index => numberMap.has(index + 1)).map(index => numberMap.get(index + 1) - 1));
         },
-        onActivate() { tools?.syncSources(); syncExportSources(); }
+        onActivate() { if (!switchingPage) { tools?.syncSources(); syncExportSources(); } }
     });
     engineView = new S.DataEngineView({ document, engine: dataEngine, controller: widgets, onChange: saveSoon,
         getPendingSourceSettings: pendingSourceSettings, checkDraftNames: checkDraftMappingNames,
@@ -1903,15 +1917,19 @@ async function startSerialPlotterApplication() {
             const id = settings.id === 'primary' ? 'base' : settings.id;
             return { id, title: settings.name + ' · 原始记录', source: capture.baseSource, capture, aliases: [id], associated: [] };
         });
-        for (const widget of widgets.widgets.values()) {
-            if (widget.type !== 'byte' || widget.source.kind !== 'raw') continue;
-            let item = items.find(entry => entry.source === widget.source);
-            if (!item) {
-                item = { id: widget.id, title: '指定字节流的记录 · ' + widget.title, source: widget.source,
-                    aliases: [], associated: [], capture: widget.capture };
-                items.push(item);
+        for (const page of pageState.pages) {
+            const records = page.id === pageState.activePageId ? widgets.widgets.values() :
+                page.widgets.map(widget => inactiveByteRecords.get(widget.id)).filter(Boolean);
+            for (const { id, title, source, capture } of records) {
+                if (source.kind !== 'raw') continue;
+                const label = pageState.version === 4 ? page.name + ' / ' + title : title;
+                let item = items.find(entry => entry.source === source);
+                if (!item) {
+                    item = { id, title: '指定字节流的记录 · ' + label, source, aliases: [], associated: [], capture };
+                    items.push(item);
+                }
+                item.aliases.push(id); item.associated.push(label);
             }
-            item.aliases.push(widget.id); item.associated.push(widget.title);
         }
         return items;
     }
@@ -2759,6 +2777,7 @@ async function startSerialPlotterApplication() {
         widgets.setPaused(paused);
         syncExportAvailability();
         if (!paused) {
+            resetInactiveCaptureViews();
             historySources.clear();
             historyChannels.clear();
             if (historyScopeWaiter && alignmentReplay?.scoped && !alignmentReplay.visibilityHistory.size) cancelAlignmentReplay();
@@ -2800,6 +2819,7 @@ async function startSerialPlotterApplication() {
         probeStats.clear();
         probeStatsRequest = null;
         widgets.clearCaptureViews();
+        resetInactiveCaptureViews();
         previousStats = { time: performance.now(), rx: 0, tx: 0, epoch: service.epoch };
         cancelAlignmentReplay(); showProgress();
         setTaskProgress('export');
@@ -2962,10 +2982,82 @@ async function startSerialPlotterApplication() {
         for (const id of draws.keys()) if (!widgets.widgets.has(id)) draws.delete(id);
         previousStats = { time: now, rx: service.stats.rxBytes, tx: service.stats.txBytes, epoch: service.epoch }; syncExportAvailability();
     }
+    function workspacePageState(config) {
+        if (config.version === 4) return {
+            version: 4, activePageId: config.activePageId, pages: config.pages
+        };
+        const { widgets, workspace, tools } = config;
+        // Keep exporting the single-page format until the first page edit.
+        return { version: 3, activePageId: 'page-1', pages: [{
+            id: 'page-1', name: '页面 1', widgets, workspace, referenceId: tools.referenceId ?? null
+        }] };
+    }
+
+    function currentWorkspacePage() {
+        return pageState.pages.find(page => page.id === pageState.activePageId);
+    }
+
+    function* inactiveWidgets() {
+        for (const page of pageState.pages) if (page.id !== pageState.activePageId) yield* page.widgets;
+    }
+
+    function resetInactiveCaptureViews() {
+        let changed = false;
+        for (const { type, settings } of inactiveWidgets()) if (type === 'wave' && settings.viewport) {
+            settings.viewport = null;
+            changed = true;
+        }
+        if (changed) saveSoon();
+    }
+
+    function rawRecordSettings(settings) {
+        return { ...settings, textEncoding: globals.textEncoding, textBoundary: globals.textBoundary };
+    }
+
+    function releaseInactiveByteRecord(id) {
+        const record = inactiveByteRecords.get(id);
+        if (!record) return;
+        inactiveByteRecords.delete(id);
+        record.capture.releaseSource(record.source);
+    }
+
+    function refreshInactiveByteRecords() {
+        for (const definition of inactiveWidgets()) {
+            if (definition.type !== 'byte') continue;
+            const { id, title } = definition, settings = definition.settings = rawRecordSettings(definition.settings);
+            if (!['hex', 'text'].includes(settings.captureMode)) continue;
+            const capture = widgets.captureFor(settings.connectionSource);
+            if (!capture) continue;
+            const current = inactiveByteRecords.get(id);
+            const textRules = settings.captureMode === 'text' ? [settings.textEncoding, settings.textBoundary].join(':') : '';
+            if (current?.capture === capture && current.textRules === textRules) continue;
+            const source = capture.acquireSource(settings);
+            releaseInactiveByteRecord(id);
+            inactiveByteRecords.set(id, { id, title, capture, source, textRules });
+        }
+    }
+
+    function retainByteRecord(widget, id = widget.id) {
+        const { capture, source, title, settings } = widget;
+        if (widget.type !== 'byte' || source.kind !== 'raw' || !capture.retainSource(source)) return;
+        const textRules = settings.captureMode === 'text' ? [globals.textEncoding, globals.textBoundary].join(':') : '';
+        inactiveByteRecords.set(id, { id, title, capture, source, textRules });
+    }
+
+    function snapshotWorkspacePage() {
+        const page = currentWorkspacePage();
+        return { ...page, widgets: widgets.serialize(), workspace: workspace.serialize(), referenceId: tools.referenceId };
+    }
+
     function getConfig() {
         saveExportProfile(); saveWidgetExportProfile();
-        return { version: 3, global: { ...globals, channelNames: [...globals.channelNames], channelRecords: widgets.getChannelRegistry().toJSON() }, widgets: widgets.serialize(),
-            workspace: workspace.serialize(), nextNumber: widgets.nextNumber,
+        const active = snapshotWorkspacePage();
+        const content = pageState.version === 4 ? {
+            version: 4, activePageId: active.id,
+            pages: pageState.pages.map(page => page.id === active.id ? active : JSON.parse(JSON.stringify(page)))
+        } : { version: 3, widgets: active.widgets, workspace: active.workspace };
+        return { ...content, global: { ...globals, channelNames: [...globals.channelNames], channelRecords: widgets.getChannelRegistry().toJSON() },
+            nextNumber: widgets.nextNumber,
             uiLayout: { ...uiLayout, latencyColumnWidths: uiLayout.latencyColumnWidths?.slice() ?? null },
             dataEngine: dataEngine.serialize(), workspaceChannels: workspaceChannels.settings, serialSources: { nextNumber: nextConnectionSourceNumber, bindings: portBindings.snapshot(),
                 ...connectionView.navigationSettings(),
@@ -2976,11 +3068,108 @@ async function startSerialPlotterApplication() {
                         channelDefinitions: channelDefinitions.map(definition => ({ ...definition })),
                         channelRecords: widgets.getChannelRegistry(capture).toJSON(), rebuildHistory, engine: engine.serialize() };
                 }) },
-            tools: { ...tools.serialize(), exportSourceId: exportRecordSourceId, exportRecordSourceId, exportFormat, widgetExport,
+            tools: { ...(pageState.version === 3 ? tools.serialize() : {}), exportSourceId: exportRecordSourceId, exportRecordSourceId, exportFormat, widgetExport,
                 exportProfiles: JSON.parse(JSON.stringify(exportProfiles)) },
             send: { mode: el('send-mode').value, interval: el('send-interval').value, unit: el('send-interval-unit').value,
                 tab: sendTab, connectionSource: sendConnectionId, protocol: regularProtocolView.getDraft(), commands: commandLibrary.serialize() } };
     }
+    function mountWorkspacePage(page) {
+        const { workspace: layout } = page;
+        workspace.setZoom(layout.zoom);
+        workspace.setStep(layout.step);
+        for (const definition of page.widgets) {
+            const retained = inactiveByteRecords.get(definition.id);
+            widgets.create({ ...definition, rect: Object.hasOwn(layout.rects, definition.id) ? layout.rects[definition.id] : undefined },
+                { restoringPage: pageState.version === 4, retainedSource: retained?.source });
+            inactiveByteRecords.delete(definition.id);
+        }
+        const rects = Object.fromEntries(page.widgets.map(({ id }) => [id, workspace.getRect(id)]));
+        workspace.restore({ ...layout, rects });
+        el('workspace-step').value = String(layout.step);
+        const selected = pageSelections.get(page.id) ?? page.referenceId;
+        const id = pageState.version === 4 && widgets.widgets.has(selected) ? selected : null;
+        workspace.activate(id); widgets.activate(id);
+    }
+
+    function switchWorkspacePage(target, closeCurrent = false) {
+        const current = currentWorkspacePage();
+        if (current.id === target.id) return;
+        actionConfirmation.cancel();
+        finishPageRename(false);
+        workspace.settleView();
+        tools.invalidate();
+        saveExportProfile(); saveWidgetExportProfile();
+        switchingPage = true;
+        try {
+            const index = pageState.pages.indexOf(current);
+            if (closeCurrent) {
+                pageState.pages.splice(index, 1);
+                pageSelections.delete(current.id);
+            } else {
+                pageSelections.set(current.id, widgets.activeId);
+                pageState.pages[index] = snapshotWorkspacePage();
+                for (const widget of widgets.widgets.values()) retainByteRecord(widget);
+            }
+            for (const id of [...widgets.widgets.keys()]) widgets.remove(id);
+            pageState.activePageId = target.id;
+            mountWorkspacePage(target);
+        } finally { switchingPage = false; }
+        tools.syncSources({ referenceId: target.referenceId });
+        syncExportSources();
+        scheduleWorkspaceScopeCheck();
+        renderLatencyPanel();
+        renderWorkspacePages({ focus: true });
+        void saveNow();
+    }
+
+    function newWorkspacePage() {
+        while (pageState.pages.some(page => page.id === 'page-' + nextPageNumber)) nextPageNumber++;
+        const number = nextPageNumber++;
+        return { id: 'page-' + number, name: '页面 ' + number, widgets: [],
+            workspace: { step: 10, zoom: 1, rects: {} }, referenceId: null };
+    }
+
+    function addWorkspacePage(copy = false) {
+        const current = currentWorkspacePage(), page = newWorkspacePage();
+        if (copy) {
+            workspace.settleView();
+            const snapshot = snapshotWorkspacePage();
+            const ids = new Map(), occupied = new Set([
+                ...widgets.widgets.keys(), ...[...inactiveWidgets()].map(widget => widget.id), ...connectionSources.keys()
+            ]);
+            const copyName = current.name + ' 副本';
+            page.name = copyName;
+            for (let count = 2; pageState.pages.some(entry => entry.name === page.name); count++)
+                page.name = copyName + ' ' + count;
+            page.widgets = snapshot.widgets.map(widget => {
+                let id;
+                do { id = widget.type + '-' + widgets.nextNumber++; } while (occupied.has(id));
+                ids.set(widget.id, id);
+                return { ...widget, id };
+            });
+            page.workspace = { ...snapshot.workspace,
+                rects: Object.fromEntries(Object.entries(snapshot.workspace.rects).map(([id, rect]) => [ids.get(id), rect])) };
+            page.referenceId = ids.get(snapshot.referenceId) ?? null;
+            if (ids.has(widgets.activeId)) pageSelections.set(page.id, ids.get(widgets.activeId));
+            for (const [id, newId] of ids) retainByteRecord(widgets.widgets.get(id), newId);
+        }
+        pageState.version = 4;
+        pageState.pages.splice(pageState.pages.indexOf(current) + 1, 0, page);
+        switchWorkspacePage(page);
+    }
+
+    function closeWorkspacePage(page) {
+        if (page !== currentWorkspacePage()) return;
+        const index = pageState.pages.indexOf(page);
+        let target = pageState.pages[index + 1] ?? pageState.pages[index - 1];
+        if (!target) {
+            target = { ...newWorkspacePage(), name: '页面 1' };
+            pageState.pages.push(target);
+        }
+        pageState.version = 4;
+        switchWorkspacePage(target, true);
+    }
+
     function installWidgets(config) {
         installConnectionSources(config.serialSources);
         scheduleWorkspaceReplay();
@@ -2990,20 +3179,19 @@ async function startSerialPlotterApplication() {
         exportFormat = bufferFormat(config.tools.exportFormat);
         exportRecordSourceId = bufferSourceId(config.tools.exportRecordSourceId); exportRecordSource = null;
         widgetExport = config.tools.widgetExport; restoreWidgetExportProfile();
-        workspace.setZoom(config.workspace.zoom);
-        workspace.setStep(config.workspace.step);
-        for (const widget of config.widgets) widgets.create(widget);
+        applyUiLayout(config.uiLayout);
+        refreshInactiveByteRecords();
+        mountWorkspacePage(currentWorkspacePage());
+        tools.syncSources({ referenceId: currentWorkspacePage().referenceId });
         widgets.nextNumber = Math.max(config.nextNumber, widgets.nextNumber);
-        el('workspace-step').value = String(config.workspace.step);
-        tools.syncSources(config.tools);
         el('send-mode').value = config.send.mode; sendController.previousMode = config.send.mode;
         regularProtocolView.setValue(config.send.protocol ?? {}); syncProtocolSend();
         el('send-interval').value = config.send.interval; el('send-interval-unit').value = config.send.unit;
         commandLibrary.replace(config.send.commands); commandView.selectedId = null; commandView.render();
         commandView.error.hidden = true; commandView.status.textContent = '拖动排序，名称直接修改';
         setSendTab(config.send.tab, false);
-        widgets.activate(null); workspace.activate(null); applyGlobalFields(); applyUiLayout(config.uiLayout);
-        workspace.restore(config.workspace); syncExportSources();
+        applyGlobalFields();
+        renderWorkspacePages(); syncExportSources();
     }
     function applyConfig(input) {
         return applyValidatedConfig(validateStoredConfig(input));
@@ -3026,7 +3214,11 @@ async function startSerialPlotterApplication() {
                 void source.adapter.disconnect();
             tools.invalidate();
             sendController.stop(); commandRunner.stop();
+            for (const id of inactiveByteRecords.keys()) releaseInactiveByteRecord(id);
             for (const id of [...widgets.widgets.keys()]) widgets.remove(id);
+            pageSelections.clear();
+            finishPageRename(false);
+            pageState = workspacePageState(config);
             Object.assign(globals, config.global); service.rebuildHistory = globals.rebuildHistory;
             workspaceScope = null;
             workspaceKnownColumns.clear();
@@ -3130,6 +3322,79 @@ async function startSerialPlotterApplication() {
         setSidebarOpen(side, open);
     });
     for (const side of ['left', 'right']) listen(el(`sidebar-close-${side}`), 'click', () => setSidebarOpen(side, false));
+    const pageTabs = el('workspace-page-tabs'), pageName = el('workspace-page-name');
+    let renamingPage = null;
+    function renderWorkspacePages({ focus = false } = {}) {
+        const current = currentWorkspacePage();
+        let activeTab;
+        const tabs = pageState.pages.map(page => {
+            const tab = document.createElement('button'), selected = page === current;
+            tab.type = 'button';
+            tab.id = 'workspace-tab-' + page.id;
+            tab.setAttribute('role', 'tab');
+            tab.setAttribute('aria-controls', 'workspace-viewport');
+            tab.setAttribute('aria-selected', String(selected));
+            tab.setAttribute('tabindex', selected ? '0' : '-1');
+            tab.setAttribute('data-page-id', page.id);
+            tab.title = tab.textContent = page.name;
+            tab.addEventListener('pointerdown', event => {
+                if (renamingPage && event.button === 0) event.preventDefault();
+            });
+            tab.addEventListener('click', () => {
+                finishPageRename(true);
+                switchWorkspacePage(page);
+            });
+            if (selected) activeTab = tab;
+            return tab;
+        });
+        pageTabs.replaceChildren(...tabs);
+        el('workspace-viewport').setAttribute('aria-labelledby', activeTab.id);
+        activeTab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        if (focus) activeTab.focus({ preventScroll: true });
+    }
+    function finishPageRename(save, focus = false) {
+        if (!renamingPage) return;
+        const page = renamingPage, value = pageName.value.trim();
+        renamingPage = null;
+        pageName.hidden = true;
+        const tab = el('workspace-tab-' + page.id);
+        if (save && page === currentWorkspacePage() && value && value !== page.name) {
+            page.name = value;
+            pageState.version = 4;
+            tab.title = tab.textContent = value;
+            syncExportSources();
+            void saveNow();
+        }
+        if (focus) tab?.focus({ preventScroll: true });
+    }
+    listen(el('workspace-page-add'), 'click', () => addWorkspacePage());
+    listen(el('workspace-page-copy'), 'click', () => addWorkspacePage(true));
+    listen(el('workspace-page-rename'), 'click', () => {
+        renamingPage = currentWorkspacePage();
+        pageName.hidden = false; pageName.value = renamingPage.name;
+        pageName.focus(); pageName.select?.();
+    });
+    listen(pageName, 'blur', () => finishPageRename(true));
+    listen(pageName, 'keydown', event => {
+        if (event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
+        event.preventDefault();
+        finishPageRename(event.key === 'Enter', true);
+    });
+    listen(el('workspace-page-close'), 'click', () => {
+        const page = currentWorkspacePage();
+        actionConfirmation.request(page, '关闭页面',
+            '确定关闭页面“' + page.name + '”吗？该页的 ' + widgets.widgets.size + ' 个控件将一并关闭。',
+            () => closeWorkspacePage(page), '确认关闭');
+    });
+    listen(pageTabs, 'keydown', event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        const tabs = [...pageTabs.children], index = tabs.indexOf(event.target);
+        if (index < 0) return;
+        event.preventDefault();
+        const target = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+            (index + (event.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length;
+        tabs[target].focus();
+    });
     const help = el('workspace-help'), helpToggle = el('workspace-help-toggle');
     const latencyPanel = el('workspace-latency'), latencyToggle = el('workspace-latency-toggle');
     const latencyResizer = el('workspace-latency-resizer'), workspaceArea = el('monitor-workspace');
@@ -3260,8 +3525,12 @@ async function startSerialPlotterApplication() {
     listen(helpToggle, 'click', () => setWorkspaceHelp(help.hidden));
     listen(el('workspace-help-dismiss'), 'click', () => setWorkspaceHelp(false));
     listen(el('workspace-step'), 'change', () => { workspace.setStep(Number(el('workspace-step').value)); saveSoon(); });
-    listen(el('workspace-reset'), 'click', () => actionConfirmation.request(workspace, '恢复布局',
-        '确定恢复布局吗？这会重新排列控件并重设其大小。', () => workspace.reset(), '确认恢复'));
+    listen(el('workspace-reset'), 'click', () => {
+        const page = currentWorkspacePage();
+        actionConfirmation.request(page, '恢复布局',
+            '确定恢复页面“' + page.name + '”的布局吗？这会重新排列控件并重设其大小。',
+            () => { if (currentWorkspacePage() === page) workspace.reset(); }, '确认恢复');
+    });
     listen(el('workspace-zoom-reset'), 'click', () => workspace.animateZoom(1));
     S.bindSettingField(el('workspace-zoom-percent'), () => {
         const value = Number(el('workspace-zoom-percent').value);
@@ -3270,12 +3539,13 @@ async function startSerialPlotterApplication() {
     }, listen);
     let panelDrag = null;
     const latencyMinimum = () => parseFloat(window.getComputedStyle?.(latencyPanel)?.minHeight) || 116;
-    const workspaceChromeHeight = () => el('workspace-toolbar').offsetHeight + (help.hidden ? 0 : help.offsetHeight);
+    const workspaceChromeHeight = () => el('workspace-toolbar').offsetHeight + pageTabs.parentElement.offsetHeight +
+        (help.hidden ? 0 : help.offsetHeight);
     const minimumPlotHeight = 122;
     const minimumWorkspaceHeight = () => Math.max(150, workspaceChromeHeight() + minimumPlotHeight +
         (latencyPanel.hidden ? 0 : latencyMinimum() + latencyResizer.offsetHeight));
     function resizeViews(preferredLatencyHeight = latencyHeight) {
-        workspaceArea.style.minHeight = latencyPanel.hidden ? '' : minimumWorkspaceHeight() + 'px';
+        workspaceArea.style.minHeight = minimumWorkspaceHeight() + 'px';
         if (!latencyPanel.hidden) {
             const minimum = latencyMinimum();
             const maximum = Math.max(minimum, workspaceArea.clientHeight - workspaceChromeHeight() -
@@ -3506,19 +3776,24 @@ async function startSerialPlotterApplication() {
         python?.socket?.close();
         connectionView.dispose();
         for (const source of connectionSources.values()) dropConnectionSource(source);
+        for (const id of inactiveByteRecords.keys()) releaseInactiveByteRecord(id);
         service.dispose();
         for (const cleanup of cleanups.splice(0)) cleanup();
         for (const adapter of new Set([serialAdapter, primarySource.adapter])) releaseTransport(adapter);
         return workspaceStorage.dispose();
     }
-    function recoverWorkspaceView(layout) {
+    function recoverWorkspaceView(page) {
+        const layout = page.workspace;
         // A reload can finish before the debounced IndexedDB transaction commits.
         let pending;
         try {
             const raw = globalThis.sessionStorage?.getItem(WORKSPACE_RELOAD_KEY);
             if (!raw) return false;
             globalThis.sessionStorage.removeItem(WORKSPACE_RELOAD_KEY);
-            pending = JSON.parse(raw);
+            const saved = JSON.parse(raw);
+            if (saved.pageId !== undefined && saved.pageId !== page.id || saved.pageId === undefined && pageState.version === 4)
+                return false;
+            pending = saved.layout ?? saved;
         } catch { return false; }
         if (storageBlocked || !pending?.rects || pending.step !== layout.step ||
             !Number.isFinite(pending.zoom) || pending.zoom < 0.25 || pending.zoom > 5 ||
@@ -3534,7 +3809,7 @@ async function startSerialPlotterApplication() {
         else layout.view = pending.view;
         return true;
     }
-    const recoveredView = recoverWorkspaceView(initial.workspace);
+    const recoveredView = recoverWorkspaceView(currentWorkspacePage());
     installWidgets(initial); restoring = false; setTaskProgress('config-restore'); updateStats();
     if (recoveredView) saveSoon();
     const statsTimer = setInterval(updateStats, 1000);
@@ -3543,7 +3818,10 @@ async function startSerialPlotterApplication() {
         dataEngine, engineView, workspaceChannels, workspaceStorage, saveNow, saveSoon, flushConfig };
     listen(window, 'pagehide', () => {
         if (!disposed && !restoring && !storageBlocked) {
-            try { globalThis.sessionStorage?.setItem(WORKSPACE_RELOAD_KEY, JSON.stringify(workspace.serialize())); }
+            try {
+                globalThis.sessionStorage?.setItem(WORKSPACE_RELOAD_KEY,
+                    JSON.stringify({ pageId: pageState.activePageId, layout: workspace.serialize() }));
+            }
             catch { /* Normal configuration autosave remains available. */ }
         }
         return dispose();

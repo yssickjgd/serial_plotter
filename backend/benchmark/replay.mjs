@@ -107,7 +107,13 @@ const durationLimit = liveCapture ? 1800 : 120;
 if (!Number.isFinite(seconds) || seconds < 1 || seconds > durationLimit)
     throw new Error(`--seconds must be 1–${durationLimit} seconds`);
 const sourceBlocks = Math.floor((warmup + seconds) * pcmRate / pcmBlock);
-const rawWorkspace = cli.config ? JSON.parse(readFileSync(path.resolve(cli.config), 'utf8').replace(/^\uFEFF/, '')) : makeWorkspace();
+let rawWorkspace = cli.config ? JSON.parse(readFileSync(path.resolve(cli.config), 'utf8').replace(/^\uFEFF/, '')) : makeWorkspace();
+if (rawWorkspace?.version === 4) {
+    const { pages, activePageId, ...shared } = WidgetConfig.validateWorkspaceConfig(rawWorkspace);
+    const page = pages.find(({ id }) => id === activePageId);
+    rawWorkspace = { ...shared, version: 3, widgets: page.widgets, workspace: page.workspace,
+        tools: { ...shared.tools, referenceId: page.referenceId } };
+}
 if (cli.config) {
     rawWorkspace.global.plotWindowSeconds = '5';
     const wavelet = rawWorkspace.widgets.find(widget => widget.id === waveletId);
