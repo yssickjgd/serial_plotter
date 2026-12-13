@@ -379,11 +379,17 @@ class WidgetController {
         refs[element.dataset.role] = element;
         for (const [role, node] of Object.entries(refs)) node.id = `${id}-${role}`;
         const handle = refs['waveform-drag-handle'] ?? refs['pose-header'] ?? refs['analysis-header'] ?? refs['monitor-header'];
-        handle.querySelector('span').textContent = title;
-        const remove = this.document.createElement('button');
+        const heading = handle.querySelector('span');
+        heading.title = heading.textContent = title;
+        const actions = this.document.createElement('div');
+        actions.className = 'widget-header-actions';
+        const copy = this.document.createElement('button'), remove = this.document.createElement('button');
+        copy.className = 'widget-copy'; copy.type = 'button'; copy.title = '复制控件';
+        copy.setAttribute('aria-label', '复制控件');
         remove.className = 'widget-close'; remove.type = 'button'; remove.textContent = '×';
         remove.setAttribute('aria-label', `删除${title}`);
-        handle.append(remove);
+        actions.append(copy, remove);
+        handle.append(actions);
         const source = retainedSource ?? this._acquire(capture, type, settings);
         const widget = { id, type, title, settings, element, handle, refs, capture, source, lastTab: null, disposed: false };
         widget.engineNotice = this.document.createElement('div'); widget.engineNotice.className = 'widget-engine-notice';
@@ -490,7 +496,8 @@ class WidgetController {
                 widget.chromeObserver.observe(refs['monitor-stats']);
             }
         }
-        this._listen(remove, 'click', event => { event.stopPropagation(); this.requestRemove(id); }, widget.cleanups ??= []);
+        this._listen(copy, 'click', event => { event.stopPropagation(); this.duplicate(id); }, widget.cleanups ??= []);
+        this._listen(remove, 'click', event => { event.stopPropagation(); this.requestRemove(id); }, widget.cleanups);
         this.applySettings(widget);
         widget.intersecting = true;
         this._refreshWidgetVisibility(widget);
@@ -1218,7 +1225,8 @@ class WidgetController {
         if (!title) { field.value = widget.title; return; }
         if (title === widget.title) return;
         widget.title = title;
-        widget.handle.querySelector('span').textContent = title;
+        const heading = widget.handle.querySelector('span');
+        heading.title = heading.textContent = title;
         this.element('active-monitor-caption').textContent = title;
         const entry = this.workspace.entries.get(widget.id);
         if (entry) { entry.title = title; entry.handle.setAttribute('aria-label', `${title}: arrow keys move, Shift + arrows resize, Delete removes`); }
@@ -1620,6 +1628,22 @@ class WidgetController {
         }
         this.activate(this.activeId);
     }
+    duplicate(id) {
+        const widget = this.widgets.get(id);
+        if (this.disposed || !widget) return null;
+        const { type, title, settings } = this._serializeWidget(widget);
+        const baseTitle = title + ' 副本';
+        const titles = new Set([...this.widgets.values()].map(entry => entry.title));
+        let copyTitle = baseTitle;
+        for (let number = 2; titles.has(copyTitle); number++) copyTitle = baseTitle + ' ' + number;
+        if (this.workspace.focusState) this.workspace.fitWidget(this.workspace.focusState.id);
+        const copy = this.create({ type, title: copyTitle, settings, rect: this.workspace.getRect(id) });
+        this.workspace.selectWidgets([copy.id], copy.id);
+        copy.handle.focus({ preventScroll: true });
+        copy.handle.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        return copy;
+    }
+
     requestRemove(id) {
         const widget = this.widgets.get(id);
         if (this.disposed || !widget) return false;
@@ -1640,14 +1664,16 @@ class WidgetController {
         this.element('workspace-empty').hidden = this.widgets.size > 0;
         this.onRulesChange(widget); this.onChange();
     }
+    _serializeWidget(widget) {
+        const { id, type, title, settings } = widget;
+        if (type === 'wave' && widget.view && widget.view.frames.length)
+            settings[settings.plotContent === 'response' ? 'responseViewport' : 'viewport'] =
+                widget.pendingViewport ?? SerialPlotter.WidgetViewport.captureWidgetViewport(widget.view);
+        return { id, type, title, settings: JSON.parse(JSON.stringify(settings)) };
+    }
+
     serialize() {
-        return [...this.widgets.values()].map(widget => {
-            const { id, type, title, settings } = widget;
-            if (type === 'wave' && widget.view && widget.view.frames.length)
-                settings[settings.plotContent === 'response' ? 'responseViewport' : 'viewport'] =
-                    widget.pendingViewport ?? SerialPlotter.WidgetViewport.captureWidgetViewport(widget.view);
-            return { id, type, title, settings: JSON.parse(JSON.stringify(settings)) };
-        });
+        return [...this.widgets.values()].map(widget => this._serializeWidget(widget));
     }
     dispose() {
         this.disposed = true;

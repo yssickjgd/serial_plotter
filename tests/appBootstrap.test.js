@@ -155,6 +155,46 @@ test('dragging workspace tabs reorders and saves pages without remounting the ac
     assert.equal(restored.app.getConfig().activePageId, 'page-1');
 });
 
+test('the widget header copies its own widget in place with independent settings and a shared source', async t => {
+    const f = boot(t);
+    f.click('workspace-page-add');
+    const { widgets, workspace } = f.app;
+    const original = widgets.create({ type: 'byte', title: '串口记录',
+        settings: { captureMode: 'hex', hexBoundary: 'idle-basic' }, rect: { x: 80, y: 60, width: 410, height: 230 } });
+    const { id, source } = original;
+    const rect = workspace.getRect(id);
+    const other = widgets.create({ type: 'wave' });
+    assert.equal(widgets.active, other);
+    const action = original.handle.querySelector('.widget-copy');
+    assert.deepEqual(Array.from(action.parentElement.children, button => button.className), ['widget-copy', 'widget-close']);
+    action.click();
+
+    const copy = widgets.active;
+    assert.notEqual(copy.id, id);
+    assert.equal(copy.title, '串口记录 副本');
+    assert.equal(copy.type, 'byte');
+    assert.equal(copy.source, source);
+    assert.equal(source.refs, 2);
+    assert.deepEqual(copy.settings, original.settings);
+    assert.notEqual(copy.settings.monitorDisplay, original.settings.monitorDisplay);
+    assert.deepEqual(workspace.getRect(id), rect);
+    const placed = workspace.getRect(copy.id);
+    assert.deepEqual([placed.width, placed.height], [rect.width, rect.height]);
+    assert.ok(placed.x + placed.width <= rect.x || rect.x + rect.width <= placed.x ||
+        placed.y + placed.height <= rect.y || rect.y + rect.height <= placed.y);
+
+    await f.app.flushConfig();
+    const restored = boot(t, JSON.parse(f.storage.get('serialplot_v3_config')));
+    assert.equal(restored.app.getConfig().activePageId, 'page-2');
+    assert.equal(restored.app.widgets.widgets.get(copy.id).title, copy.title);
+    assert.deepEqual(JSON.parse(JSON.stringify(restored.app.workspace.getRect(copy.id))), JSON.parse(JSON.stringify(placed)));
+    copy.handle.querySelector('.widget-close').click();
+    f.click('widget-delete-confirm');
+    assert.equal(widgets.widgets.has(copy.id), false);
+    assert.equal(widgets.widgets.get(id).source, source);
+    assert.equal(source.refs, 1);
+});
+
 test('a title drag must hover for one continuous second before previewing another page, and commits only on drop', async t => {
     const f = boot(t);
     const { workspace, widgets, service } = f.app;
