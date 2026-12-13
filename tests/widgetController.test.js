@@ -174,6 +174,26 @@ test('workspace overview coalesces background drawing and STFT work while the se
     assert.ok(counts.wave >= 8, 'selected waveform paints: ' + counts.wave);
 });
 
+test('unselected widgets can use successive animation frames when the drawing budget allows', async t => {
+    const f = bootApplication({ version: 3, global: {}, dataEngine: { mode: 'Data_Array' }, widgets: [] });
+    t.after(() => f.app.dispose());
+    const { workspace, widgets } = f.app;
+    const views = Array.from({ length: 3 }, () => widgets.create({ type: 'wave' }));
+    await f.tick(100);
+    workspace.activate(null);
+    widgets.presentationJobs.clear();
+
+    const counts = [0, 0, 0];
+    for (let frame = 0; frame < 8; frame++) {
+        views.forEach((view, i) => widgets._queuePresentation(view, () => {
+            counts[i]++;
+            f.advanceClockWithoutTasks(1);
+        }));
+        await f.tick(13);
+    }
+    assert.deepEqual(counts, [8, 8, 8]);
+});
+
 test('unselected widgets share the drawing budget in queue order even when every draw fills a frame', async t => {
     const f = bootApplication({ version: 3, global: {}, dataEngine: { mode: 'Data_Array' }, widgets: [] });
     t.after(() => f.app.dispose());
@@ -188,11 +208,11 @@ test('unselected widgets share the drawing budget in queue order even when every
     for (let frame = 0; frame < 9; frame++) {
         for (const view of views) widgets._queuePresentation(view, () => {
             drawn.push(view.id);
-            f.advanceClockWithoutTasks(6);
+            f.advanceClockWithoutTasks(9);
         });
         widgets._cancelPresentation();
         widgets._presentWidgets();
-        f.advanceClockWithoutTasks(100);
+        f.advanceClockWithoutTasks(7);
     }
     const order = views.map(view => view.id);
     assert.deepEqual(drawn, [...order, ...order, ...order]);

@@ -182,9 +182,11 @@ class WidgetController {
     _schedulePresentation() {
         if (this.disposed || this.presentationFrame !== null || !this.presentationJobs.size) return;
         const now = performance.now(), foreground = this._foregroundPresentation();
-        let due = Infinity;
-        for (const widget of this.presentationJobs.keys())
-            due = Math.min(due, widget === foreground ? now : this._presentationDue(widget));
+        let due = now;
+        if (foreground && !this.presentationJobs.has(foreground)) {
+            due = Infinity;
+            for (const widget of this.presentationJobs.keys()) due = Math.min(due, this._presentationDue(widget));
+        }
         if (this.presentationTimer !== null && this.presentationTimerDue <= due) return;
         clearTimeout(this.presentationTimer);
         this.presentationTimer = null;
@@ -195,10 +197,10 @@ class WidgetController {
                 this._schedulePresentation();
             }, due - now);
         } else {
-            this.presentationFrame = requestAnimationFrame(() => this._presentWidgets());
+            this.presentationFrame = requestAnimationFrame(frameAt => this._presentWidgets(frameAt));
         }
     }
-    _presentWidgets() {
+    _presentWidgets(frameAt = performance.now()) {
         const foreground = this._foregroundPresentation();
         const focusPaint = foreground && this.focusPaintPending === foreground.id && this.presentationJobs.has(foreground);
         const draw = widget => {
@@ -214,12 +216,13 @@ class WidgetController {
             this._recordPresentation(widget, started, job.since);
         };
         const started = performance.now();
-        if (this.presentationLatency.mode === 'auto') {
-            if (this.lastPresentationFrame != null) {
-                this.presentationFrameIntervals.push(started - this.lastPresentationFrame);
+        if (!foreground || this.presentationLatency.mode === 'auto') {
+            const interval = frameAt - this.lastPresentationFrame;
+            if (interval > 0) {
+                this.presentationFrameIntervals.push(interval);
                 if (this.presentationFrameIntervals.length > 32) this.presentationFrameIntervals.shift();
             }
-            this.lastPresentationFrame = started;
+            this.lastPresentationFrame = frameAt;
         }
         const jobs = [...this.presentationJobs.keys()];
         try {
@@ -228,16 +231,21 @@ class WidgetController {
             let presentedBackground = false;
             if (focusPaint) return;
             const ordinary = jobs.filter(widget => widget !== foreground && this.presentationJobs.has(widget) &&
-                (widget.presentationDue ?? 0) <= started);
+                (!foreground || (widget.presentationDue ?? 0) <= started));
             const oldest = ordinary.find(widget => !this._hasPresentationPriority(widget) &&
                 started - this.presentationJobs.get(widget).since >= 250);
             let priority = null, budget = overviewFrameBudget;
+            if (!foreground) {
+                // Missed refreshes must not inflate the budget. Leave half a frame for the rest of the page.
+                const frameInterval = Math.min(1000 / 60, ...this.presentationFrameIntervals);
+                budget = frameInterval / 2 - Math.max(0, started - frameAt);
+            }
             if (!oldest && !(ordinary.length && this.boostedWithoutOrdinary) && this.presentationLatency.mode === 'auto') {
                 priority = jobs.filter(widget => widget !== foreground && this.presentationJobs.has(widget) &&
-                    this._hasPresentationPriority(widget) && this._presentationDue(widget) <= started)
+                    this._hasPresentationPriority(widget) && (!foreground || this._presentationDue(widget) <= started))
                     .sort((a, b) => this.presentationLatency.waitFor(b, started) - this.presentationLatency.waitFor(a, started))[0];
                 if (priority) {
-                    budget += this._borrowPresentationBudget(started, priority);
+                    if (foreground) budget += this._borrowPresentationBudget(started, priority);
                     priority.presentationDue = started + overviewPresentationInterval;
                     draw(priority);
                     presentedBackground = true;
@@ -245,8 +253,7 @@ class WidgetController {
             }
             let servedOrdinary = false;
             for (const widget of oldest ? [oldest, ...ordinary.filter(item => item !== oldest)] : ordinary) {
-                if (widget === foreground || !this.presentationJobs.has(widget) ||
-                    widget === priority || (widget.presentationDue ?? 0) > started) continue;
+                if (widget === priority || !this.presentationJobs.has(widget)) continue;
                 if (presentedBackground && performance.now() - started >= budget) break;
                 widget.presentationDue = started + overviewPresentationInterval;
                 draw(widget);
