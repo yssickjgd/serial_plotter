@@ -25,7 +25,7 @@
     class DataEngineView {
         constructor({ document, engine, controller, onChange = () => {}, onApply = () => {}, onTabChange = () => {}, onProtocolOpen, onProtocolClose, onSampleProgress, onSaveProtocolDraft, onSettingsAction, getSourceName, getProtocolReferences = () => [], getPendingSourceSettings = () => [], checkDraftNames }) {
             Object.assign(this, { document, engine, controller, onChange, onApply, getProtocolReferences, getPendingSourceSettings });
-            this.listeners = []; this.mappingPage = 0; this.binding = false;
+            this.listeners = []; this.binding = false;
             this.rebuildDrafts = new WeakMap(); this.applications = new WeakMap();
             this.arrayIds = { dataType: 'data-type', endianness: 'endianness', channelsCount: 'channels-count',
                 enableHeader: 'chk-header', headerHex: 'frame-header', enableFooter: 'chk-footer', footerHex: 'frame-footer', enableChecksum: 'chk-checksum' };
@@ -126,7 +126,7 @@
             if (engine === this.engine) return;
             this.applyRevision = (this.applyRevision ?? 0) + 1;
             this.editor.close();
-            this.engine = engine; this.mappingPage = 0;
+            this.engine = engine;
             this.draft = JSON.parse(JSON.stringify(engine.config.draft ?? engine.serialize()));
             this.draft.draft = null;
             this.channels.setCapture(engine.service);
@@ -499,9 +499,7 @@
             try { fields = S.protocolMappingCatalog(S.Protocol.compile(this.currentProtocol())); }
             catch { /* Invalid protocol drafts remain editable in the protocol editor. */ }
             const form = this.mappingForm(fields);
-            this.mappingPage = S.ChannelPages.clamp(this.mappingPage, Math.ceil(this.draft.mappings.length / 30));
-            const first = this.mappingPage * 30, mappings = this.draft.mappings.slice(first, first + 30);
-            mappings.forEach(mapping => {
+            for (const mapping of this.draft.mappings) {
                 const row = this.node('div', undefined, 'engine-mapping-row');
                 const field = (mapping.protocolId ?? this.draft.protocolId) === this.draft.protocolId &&
                     mappingCatalogField(fields, mapping);
@@ -512,19 +510,14 @@
                 const remove = this.node('button', '移除'); remove.type = 'button'; remove.className = 'btn btn-secondary';
                 remove.addEventListener('click', () => this.changeMapping(mapping, true));
                 row.append(label, remove); list.append(row);
-            });
-            const previous = this.node('button', '上一页'), next = this.node('button', '下一页');
-            previous.className = next.className = 'btn btn-secondary';
-            previous.type = next.type = 'button'; previous.disabled = !first; next.disabled = first + 30 >= this.draft.mappings.length;
-            previous.addEventListener('click', () => { this.mappingPage--; this.renderMappings(); }); next.addEventListener('click', () => { this.mappingPage++; this.renderMappings(); });
-            const pager = this.node('div', undefined, 'sidebar-pager');
-            pager.append(previous, this.node('span', `${this.draft.mappings.length} 个映射`), next);
-            host.replaceChildren(title, form, list, pager);
+            }
+            const count = this.node('p', `${this.draft.mappings.length} 个映射`, 'hint-text');
+            host.replaceChildren(title, form, list, count);
             this.renderExpiry();
         }
         renderExpiry() {
             const host = this.el('engine-expiry'); host.replaceChildren();
-            for (const channel of new Set(this.draft.mappings.slice(this.mappingPage * 30, this.mappingPage * 30 + 30).map(m => m.channel))) {
+            for (const channel of new Set(this.draft.mappings.map(m => m.channel))) {
                 const row = this.node('label', undefined, 'input-group'); row.append(this.node('span', `${root.SerialPlotter.formatChannelId(channel)} 有效期 (s)`));
                 const input = this.node('input'); input.type = 'number'; input.min = '0'; input.step = 'any'; input.value = this.draft.synchronization.expiry[channel] ?? 0;
                 input.addEventListener('change', () => { this.draft.synchronization.expiry[channel] = Number(input.value); this.markDraft(); }); row.append(input); host.append(row);

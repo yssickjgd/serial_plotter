@@ -687,6 +687,32 @@ test('custom-frame channel management lists only mappings for the draft protocol
     assert.equal(f.app.getConfig().global.channelsCount, '25');
 });
 
+test('all custom-frame mappings and their expiry settings appear on one page', async t => {
+    const schema = protocol();
+    const channels = 32;
+    const mappings = Array.from({ length: channels }, (_, channel) => ({
+        protocolId: schema.id, messageId: 'x', path: 'value', channel
+    }));
+    mappings.push({ protocolId: schema.id, messageId: 'y', path: 'value', channel: channels - 1 });
+    const f = bootApplication({ version: 3, global: { channelsCount: String(channels) }, widgets: [],
+        dataEngine: { mode: 'Self_Defined_Frame', protocolId: schema.id, protocols: [schema], mappings } });
+    t.after(() => f.app.dispose());
+    const host = f.get('engine-mappings');
+    const rows = () => host.querySelectorAll('.engine-mapping-row');
+    const expiry = () => f.get('engine-expiry').querySelectorAll('input');
+    assert.equal(rows().length, mappings.length);
+    assert.equal(host.querySelector('.sidebar-pager'), null);
+    assert.equal(Array.from(host.children).at(-1).textContent, '33 个映射');
+    assert.equal(expiry().length, channels);
+    const last = expiry().at(-1);
+    last.value = '1.5'; last.dispatchEvent({ type: 'change' });
+    assert.equal(f.app.getConfig().dataEngine.draft.synchronization.expiry[channels - 1], 1.5);
+    rows().at(-1).querySelector('button').click();
+    await f.settle();
+    assert.equal(rows().length, channels);
+    assert.equal(expiry().length, channels);
+});
+
 test('memory-incompatible imports fail before replacing widgets, global settings or histories', t => {
     const f = fixture(t); f.app.widgets.create({ type: 'wave' });
     f.app.service.receive(Uint8Array.of(0, 0, 128, 63, 0, 0, 128, 127));
