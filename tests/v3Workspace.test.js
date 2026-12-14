@@ -101,6 +101,9 @@ test('probe connection choices stay in communications and acquisition settings a
         'probe-variable-toggle', 'probe-target-channel-toggle', 'probe-add-variable', 'probe-manual-address', 'probe-channels',
         'probe-identity', 'probe-status'])
         assert.ok(parsing.querySelector('.engine-pane-body').contains(f.get(id)), id + ' belongs in frame parsing');
+    assert.ok(f.get('probe-elf-path').closest('.input-group').contains(f.get('probe-identity')));
+    assert.equal(f.get('probe-elf-path').getAttribute('aria-describedby'), 'probe-identity');
+    assert.match(f.get('probe-identity').textContent, /包含 DWARF 调试信息/);
     assert.equal(parsing.hidden, true);
     const choices = id => f.get(id + '-options').querySelectorAll('input').filter(input => input.type === 'radio');
     const readChoices = id => {

@@ -1073,14 +1073,14 @@
                                 <div class="input-group">
                                     <label for="probe-elf-path">导入与已烧录固件匹配的 ELF</label>
                                     <div class="probe-elf-actions">
-                                        <input id="probe-elf-path" type="text" maxlength="4096" autocomplete="off" placeholder="本机 ELF 文件的绝对路径" />
+                                        <input id="probe-elf-path" type="text" maxlength="4096" autocomplete="off" placeholder="本机 ELF 文件的绝对路径" aria-describedby="probe-identity" />
                                         <button id="probe-elf-browse" class="btn btn-secondary" type="button">浏览</button>
                                         <button id="probe-elf-import" class="btn btn-primary" type="button">导入</button>
                                     </div>
                                     <input id="probe-elf" type="file" accept=".elf,.axf,.out" hidden />
+                                    <p id="probe-identity" class="hint-text">ELF 须包含 DWARF 调试信息，并与板上固件来自同一次构建。</p>
                                     <p id="probe-elf-status" class="hint-text" role="status" hidden></p>
                                 </div>
-                                <p id="probe-identity" class="hint-text">请使用与板上固件同一次构建的 ELF。旧固件的版本需自行核对。</p>
                             </section>
                             <section id="probe-direct-fields" class="control-group" hidden>
                                 <div class="section-title">变量 → 数值通道 <span class="scope-badge">来源共用</span></div>
