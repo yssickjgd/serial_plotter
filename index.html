@@ -1080,22 +1080,30 @@
                                     <input id="probe-elf" type="file" accept=".elf,.axf,.out" hidden />
                                     <p id="probe-elf-status" class="hint-text" role="status" hidden></p>
                                 </div>
-                                <div id="probe-direct-fields" class="sidebar-stack">
-                                    <div class="input-group"><label for="probe-variable">变量</label><select id="probe-variable"></select></div>
-                                    <p id="probe-variable-detail" class="hint-text" hidden></p>
-                                    <div id="probe-type-wrap" class="input-group" hidden><label for="probe-type">变量类型</label><select id="probe-type"></select></div>
-                                    <button id="probe-add-variable" class="btn btn-secondary" type="button">添加到采集通道</button>
-                                    <details>
-                                        <summary>按已知 RAM 地址添加</summary>
-                                        <div class="input-group"><label for="probe-manual-name">变量名称</label><input id="probe-manual-name" type="text" maxlength="128" /></div>
+                                <p id="probe-identity" class="hint-text">请使用与板上固件同一次构建的 ELF。旧固件的版本需自行核对。</p>
+                            </section>
+                            <section id="probe-direct-fields" class="control-group" hidden>
+                                <div class="section-title">变量 → 数值通道 <span class="scope-badge">来源共用</span></div>
+                                <div class="engine-mapping-form">
+                                    <div class="input-group"><label for="probe-variable-source">变量来源</label>
+                                        <select id="probe-variable-source"><option value="elf">ELF 变量</option><option value="address">RAM 地址</option></select>
+                                    </div>
+                                    <div id="probe-elf-variable-fields" class="engine-mapping-inputs">
+                                        <div class="input-group"><label for="probe-variable">变量路径</label><select id="probe-variable"></select></div>
+                                        <p id="probe-variable-detail" class="hint-text" hidden></p>
+                                        <div id="probe-type-wrap" class="input-group" hidden><label for="probe-type">变量类型</label><select id="probe-type"></select></div>
+                                    </div>
+                                    <div id="probe-manual-fields" class="engine-mapping-inputs" hidden>
+                                        <div class="input-group"><label for="probe-manual-name">变量名称</label><input id="probe-manual-name" type="text" maxlength="128" placeholder="留空使用地址" /></div>
                                         <div class="input-group"><label for="probe-manual-address">RAM 地址</label><input id="probe-manual-address" type="text" placeholder="0x20000000" /></div>
                                         <div class="input-group"><label for="probe-manual-type">变量类型</label><select id="probe-manual-type"></select></div>
-                                        <button id="probe-add-address" class="btn btn-secondary" type="button">添加地址到采集通道</button>
-                                    </details>
-                                    <div id="probe-channels" class="sidebar-stack"></div>
+                                    </div>
+                                    <div class="input-group"><label for="probe-target-channel">目标通道</label><input id="probe-target-channel" type="hidden" /></div>
+                                    <button id="probe-add-variable" class="btn btn-secondary" type="button">映射</button>
                                 </div>
+                                <div id="probe-channels" class="engine-mapping-list"></div>
+                                <p id="probe-mapping-count" class="hint-text"></p>
                                 <p id="probe-status" class="hint-text" role="status"></p>
-                                <p id="probe-identity" class="hint-text">请使用与板上固件同一次构建的 ELF。旧固件的版本需自行核对。</p>
                             </section>
                             <p id="engine-audio-hint" class="hint-text" hidden>麦克风直接提供 Float32 PCM。声道按顺序进入 CH00001、CH00002 等通道，时域按样本序号计时，频谱按实际采样率换算 Hz。</p>
                             <div id="engine-byte-parsing">

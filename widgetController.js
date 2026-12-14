@@ -712,8 +712,8 @@ class WidgetController {
                 signal: response ? ['constant', 'system'].includes(entry.type) : frames.isSignal(entry.number - 1) }));
     }
 
-    ensureRawChannels(count) {
-        const plan = this.prepareRawChannelExpansion(count);
+    ensureRawChannels(count, capture = this.service) {
+        const plan = this.prepareRawChannelExpansion(count, capture);
         if (plan) return this._applyChannelRemap(plan);
     }
 
@@ -953,6 +953,29 @@ class WidgetController {
         }
         if (this.active?.capture === capture) this.activate(this.activeId);
         this.onRulesChange(); this.onChange();
+    }
+
+    nameNewMappedChannels(capture, entries, pendingNames = []) {
+        if (!entries.length) return;
+        const S = SerialPlotter, used = new Set(pendingNames.map(S.normalizeChannelName));
+        const registry = this.getChannelRegistry(capture);
+        const catalogs = new Set([capture, this.getWorkspaceCapture(), ...this.getConnections().map(source => source.capture)]);
+        for (const source of catalogs) if (source) {
+            for (const channel of this.getChannelRegistry(source).getChannels()) {
+                if (source === capture || channel.type !== 'raw' || source.dataEngine?.isMappedRawChannel?.(channel.number - 1) !== false)
+                    used.add(S.normalizeChannelName(channel.name));
+            }
+        }
+        const names = [];
+        for (const [index, path] of entries) {
+            const channel = registry.get(index + 1);
+            if (S.parseChannelId(channel?.name) !== index + 1) continue;
+            const name = S.normalizeChannelName(path).replace(/\[(\d+)\]/g, '_$1').replace(/[^\p{L}\p{N}\p{M}_]+/gu, '_');
+            if (S.channelNameError(name) || used.has(name)) continue;
+            used.add(name);
+            names.push([channel.number, name]);
+        }
+        if (names.length) this.setChannelNames(capture, names);
     }
 
     setChannelName(index, name, capture = this.service) {

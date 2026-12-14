@@ -808,7 +808,7 @@ test('zoomed live workspace follows both native traces while the synchronous gri
     f.click('serial-manager-close');
     f.applyCommunicationSettings();
     const widgets = f.app.widgets, workspace = f.app.workspaceChannels;
-    const { view } = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace' } });
+    const { view } = widgets.create({ type: 'wave', settings: { connectionSource: 'workspace', plotTimeFreezeXOnZoom: false } });
     widgets.setChannelVisible(0, true);
     widgets.setChannelVisible(1, true);
     widgets.setPlotWindowSeconds(0.064);

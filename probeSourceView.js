@@ -16,8 +16,8 @@
     const objectLabels = { structure: '结构体', class: 'C++ 类对象', array: '数组', union: '联合体' };
     const isSelectable = variable => variable.readable || variable.manualTypes?.length;
     class ProbeSourceView {
-        constructor({ el, listen, selected, backend, save }) {
-            Object.assign(this, { el, selected, backend, save });
+        constructor({ el, listen, selected, backend, save, getChannels }) {
+            Object.assign(this, { el, selected, backend, save, getChannels });
             this.imports = new WeakMap();
             this.messages = new WeakMap();
             this.connectionMessages = new WeakMap();
@@ -44,7 +44,10 @@
                 },
                 present: entry => this.variableChoice(entry)
             }, S.ChannelPages.PagedPathChoice);
-            this.pickers = [this.targetPicker, this.serialPicker, this.variablePicker];
+            this.channelPicker = choice('probe-target-channel', {
+                filterId: 'probe-target-channel-search', filterLabel: '搜索目标通道', placeholder: 'CH 编号或名称', empty: '没有可选已有通道'
+            }, S.ChannelPages.Single);
+            this.pickers = [this.targetPicker, this.serialPicker, this.variablePicker, this.channelPicker];
             listen(el('serial-config-dialog'), 'close', () => this.closeChoices());
             for (const [key, id] of Object.entries(fields)) {
                 const report = Object.hasOwn(connectionFields, key) ? this.connectionMessage : this.message;
@@ -64,8 +67,17 @@
             });
             listen(el('probe-refresh'), 'click', () => { void this.detect(); });
             listen(el('probe-variable'), 'change', () => this.renderType());
-            listen(el('probe-add-variable'), 'click', () => this.add());
-            listen(el('probe-add-address'), 'click', () => this.addAddress());
+            listen(el('probe-variable-source'), 'change', () => this.renderMapping());
+            listen(el('probe-target-channel'), 'change', () => this.renderMapping());
+            for (const event of ['input', 'change'])
+                listen(el('probe-manual-address'), event, () => this.renderMapping());
+            listen(this.channelPicker.trigger, 'click', () => {
+                if (!this.channelPicker.popup.hidden) this.updateTargets();
+            });
+            listen(el('probe-add-variable'), 'click', () => {
+                if (this.el('probe-variable-source').value === 'address') this.addAddress();
+                else void this.add();
+            });
             el('probe-manual-type').replaceChildren(...Object.keys(S.WidgetConfig.probeScalarSizes).map(type => this.option(type, type)));
             listen(el('probe-channels'), 'click', event => {
                 const button = event.target.closest?.('button[data-probe-channel]');
@@ -220,7 +232,7 @@
             detection.textContent = this.connectionMessages.get(source) ?? '';
             detection.hidden = !detection.textContent;
             this.el('probe-status').textContent = this.backend()?.state !== 'bound' ? '登录本地后端后可使用调试探针。' :
-                this.messages.get(source) || '变量按添加顺序进入 CH00001、CH00002 等通道。直接读取采用主机观测时间。';
+                this.messages.get(source) || '';
         }
         async detect(announce = true) {
             const source = this.selected(), client = this.backend();
@@ -247,15 +259,37 @@
                 if (current() && selected?.settings.mode === 'probe') this.renderStatus(selected);
             }
         }
+        updateTargets(source = this.selected()) {
+            const entries = this.getChannels(source), input = this.el('probe-target-channel');
+            const selected = entries.find(channel => String(channel.index) === input.value);
+            input.value = selected ? String(selected.index) : '';
+            this.channelPicker.update(entries, selected?.index, '新增通道');
+        }
+        targetChannel() {
+            const value = this.el('probe-target-channel').value;
+            return value === '' ? null : Number(value);
+        }
+        mapVariables(source, variables, target) {
+            const channels = [...source.settings.probeVariables];
+            if (target === null) channels.push(...variables);
+            else if (variables.length === 1 && channels[target]) channels[target] = variables[0];
+            else return false;
+            if (!this.apply({ probeVariables: channels }, source)) return false;
+            this.el('probe-target-channel').value = '';
+            this.messages.delete(source);
+            this.renderStatus(source);
+            return true;
+        }
         async add() {
             const source = this.selected(), variable = this.available.get(this.el('probe-variable').value);
             if (!variable || !this.editable(source) || this.pending.has(source)) return;
             const { settings } = source;
-            const remaining = S.WidgetConfig.probeVariableLimit - settings.probeVariables.length;
-            if (!remaining || settings.probeVariables.some(item => item.id === variable.id)) return;
+            const target = this.targetChannel(), remaining = S.WidgetConfig.probeVariableLimit - settings.probeVariables.length;
+            if ((target === null && !remaining) || settings.probeVariables.some(item => item.id === variable.id)) return;
             const fallbackType = this.el('probe-type').value;
             let members = [variable];
             if (variable.aggregatePath) {
+                if (target !== null) return;
                 const catalog = this.activeCatalog();
                 const current = () => this.selected() === source && source.settings === settings && this.editable(source);
                 this.pending.add(source);
@@ -285,14 +319,14 @@
             if (!members.every(item => item.type || fallbackType)) return;
             const channels = members.map(({ id, address, type, qualifiedName, name, compilationUnit, fieldPath }) =>
                 ({ id, address, type: type ?? fallbackType, name: qualifiedName ?? name, compilationUnit, fieldPath }));
-            if (this.apply({ probeVariables: [...settings.probeVariables, ...channels] })) {
+            if (this.mapVariables(source, channels, target)) {
                 this.variablePicker.clearSelection();
                 this.renderType();
             }
         }
         addAddress() {
             const source = this.selected();
-            if (!this.editable(source)) return;
+            if (!this.editable(source) || this.pending.has(source)) return;
             const input = this.el('probe-manual-address').value.trim();
             const address = /^(?:0x[\da-f]+|\d+)$/i.test(input) ? Number(input) : NaN;
             const type = this.el('probe-manual-type').value, width = S.WidgetConfig.probeScalarSizes[type];
@@ -303,14 +337,14 @@
                 return;
             }
             const hex = '0x' + address.toString(16), name = this.el('probe-manual-name').value.trim() || hex;
-            if (this.apply({ probeVariables: [...source.settings.probeVariables, { id: 'manual:' + hex + ':' + type, name, type, address }] })) {
+            if (this.mapVariables(source, [{ id: 'manual:' + hex + ':' + type, name, type, address }], this.targetChannel())) {
                 this.el('probe-manual-address').value = this.el('probe-manual-name').value = '';
+                this.renderMapping();
             }
         }
         renderType() {
             const source = this.selected(), variable = this.available?.get(this.el('probe-variable').value);
             const options = variable?.type ? [] : variable?.manualTypes ?? [];
-            const remaining = S.WidgetConfig.probeVariableLimit - source.settings.probeVariables.length;
             const assigned = source.settings.probeVariables.some(item => item.id === variable?.id);
             this.el('probe-type-wrap').hidden = !options.length;
             this.el('probe-type').replaceChildren(...options.map(type => this.option(type, type)));
@@ -319,10 +353,24 @@
                 assigned && '已添加到采集通道',
                 variable?.reason && (locationReason[variable.reason] ?? '没有可持续读取的定址标量')].filter(Boolean).join(' · ');
             detail.hidden = !detail.textContent;
+            this.renderMapping();
+        }
+        renderMapping() {
+            const source = this.selected(), address = this.el('probe-variable-source').value === 'address';
+            const variable = this.available.get(this.el('probe-variable').value);
+            this.updateTargets(source);
+            const target = this.targetChannel();
+            const existing = source.settings.probeVariables;
+            const remaining = S.WidgetConfig.probeVariableLimit - existing.length;
+            const aggregate = !address && Boolean(variable?.aggregatePath);
+            this.el('probe-elf-variable-fields').hidden = address;
+            this.el('probe-manual-fields').hidden = !address;
             const add = this.el('probe-add-variable');
-            add.textContent = variable?.aggregatePath ? '添加全部可读成员' : '添加到采集通道';
-            add.disabled = !this.editable(source) || this.pending.has(source) || !remaining ||
-                assigned || !(variable?.aggregatePath || variable && isSelectable(variable));
+            add.textContent = aggregate ? '映射全部可读成员' : '映射';
+            add.title = aggregate && target !== null ? '整个对象需选「新增通道」' : '';
+            const valid = address ? Boolean(this.el('probe-manual-address').value.trim()) :
+                aggregate ? target === null : variable && isSelectable(variable) && !existing.some(item => item.id === variable.id);
+            add.disabled = !this.editable(source) || this.pending.has(source) || !(target !== null || remaining) || !valid;
         }
         variableChoice({ name, variable, aggregatePath }) {
             const id = aggregatePath ? 'object:' + JSON.stringify(aggregatePath) : variable.id;
@@ -358,6 +406,9 @@
                 for (const picker of this.pickers) { picker.filter.value = ''; picker.page = 0; }
                 this.variablePicker.resetDirectory();
                 this.el('probe-variable').value = '';
+                this.el('probe-variable-source').value = 'elf';
+                this.el('probe-manual-address').value = this.el('probe-manual-name').value = '';
+                this.el('probe-target-channel').value = '';
             } else if (this.settings.probeAdapter !== settings.probeAdapter) {
                 this.serialPicker.close();
                 this.serialPicker.filter.value = ''; this.serialPicker.page = 0;
@@ -372,25 +423,27 @@
             }
             this.targetPicker.setDisabled(!editable);
             this.serialPicker.setDisabled(!editable);
+            this.channelPicker.setDisabled(!editable || busy);
             for (const id of ['probe-elf', 'probe-elf-path', 'probe-elf-browse', 'probe-elf-import', 'probe-type',
-                'probe-manual-name', 'probe-manual-address', 'probe-manual-type', 'probe-add-address'])
+                'probe-variable-source', 'probe-manual-name', 'probe-manual-address', 'probe-manual-type'])
                 this.el(id).disabled = !editable || busy;
             const { ownerDocument } = this.el('probe-channels');
             this.el('probe-channels').replaceChildren(...settings.probeVariables.map((variable, index) => {
                 const row = ownerDocument.createElement('div'), label = ownerDocument.createElement('span'),
                     button = ownerDocument.createElement('button');
-                row.className = 'connection-config-fields';
-                label.textContent = S.formatChannelId(index) + ' · ' + variable.name;
-                label.title = variable.type + ' · 0x' + variable.address.toString(16);
+                row.className = 'engine-mapping-row';
+                label.textContent = S.formatChannelId(index) + ' ← ' + variable.name;
+                label.title = label.textContent + ' · ' + variable.type + ' · 0x' + variable.address.toString(16);
                 button.type = 'button';
                 button.className = 'btn btn-secondary';
                 button.dataset.probeChannel = String(index);
-                button.disabled = !editable;
+                button.disabled = !editable || busy;
                 button.textContent = '移除';
                 button.setAttribute('aria-label', '移除 ' + variable.name);
                 row.append(label, button);
                 return row;
             }));
+            this.el('probe-mapping-count').textContent = `${settings.probeVariables.length} 个映射`;
             const elfStatus = this.el('probe-elf-status');
             elfStatus.textContent = this.elfMessages.get(source) ?? '';
             elfStatus.hidden = !elfStatus.textContent;

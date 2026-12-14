@@ -98,7 +98,7 @@ test('probe connection choices stay in communications and acquisition settings a
         assert.ok(f.get(id).closest('.input-group').parentNode === panel, id + ' uses a full row');
     assert.ok(panel.contains(f.get('probe-refresh')));
     for (const id of ['probe-rate', 'probe-elf-path', 'probe-elf-browse', 'probe-elf-import', 'probe-elf-status',
-        'probe-variable-toggle', 'probe-add-variable', 'probe-manual-address', 'probe-add-address', 'probe-channels',
+        'probe-variable-toggle', 'probe-target-channel-toggle', 'probe-add-variable', 'probe-manual-address', 'probe-channels',
         'probe-identity', 'probe-status'])
         assert.ok(parsing.querySelector('.engine-pane-body').contains(f.get(id)), id + ' belongs in frame parsing');
     assert.equal(parsing.hidden, true);
@@ -207,15 +207,27 @@ test('probe connection choices stay in communications and acquisition settings a
     const group = choices('probe-variable').find(input => input.parentElement.textContent.includes('整个对象'));
     assert.ok(group);
     group.click();
+    assert.deepEqual(readChoices('probe-target-channel'), ['']);
     f.click('probe-add-variable');
     await f.tick(10);
     assert.deepEqual([...f.app.getConfig().global.probeSettings.probeVariables].map(item => item.name),
         ['control.x', 'control.y']);
+    assert.deepEqual(Array.from(f.app.engineView.channels.channels, channel => channel.name), ['control_x', 'control_y']);
+    assert.deepEqual(readChoices('probe-target-channel'), ['', '0', '1']);
+    f.change('probe-variable-source', 'address');
     f.change('probe-manual-name', 'known');
     f.change('probe-manual-address', '0x20000110');
-    f.click('probe-add-address');
+    f.click('probe-add-variable');
     assert.deepEqual([...f.app.getConfig().global.probeSettings.probeVariables].map(item => item.name),
         ['control.x', 'control.y', 'known']);
+    assert.equal(f.app.engineView.channels.channels[2].name, 'known');
+    choose('probe-target-channel', 'known', '2');
+    f.change('probe-manual-name', 'replacement');
+    f.change('probe-manual-address', '0x20000114');
+    f.click('probe-add-variable');
+    assert.deepEqual([...f.app.getConfig().global.probeSettings.probeVariables].map(item => item.name),
+        ['control.x', 'control.y', 'replacement']);
+    assert.equal(f.app.engineView.channels.channels[2].name, 'known');
 
     const settings = f.get('probe-acquisition');
     f.click('serial-source-add');
@@ -244,11 +256,11 @@ test('probe connection choices stay in communications and acquisition settings a
     assert.equal(f.get('serial-primary-nav-connect').textContent, '断开');
     assert.equal(opened.length, 1);
     assert.equal(opened[0].probeRate, 275);
-    assert.deepEqual(opened[0].probeVariables.map(variable => variable.name), ['control.x', 'control.y', 'known']);
+    assert.deepEqual(opened[0].probeVariables.map(variable => variable.name), ['control.x', 'control.y', 'replacement']);
     for (const key of ['probeMode', 'probeSnapshotAddress', 'probeLayoutId'])
         assert.equal(Object.hasOwn(opened[0], key), false, key);
     for (const id of ['probe-adapter', 'probe-refresh', 'probe-rate', 'probe-elf-browse', 'probe-elf-import',
-        'probe-variable-toggle', 'probe-add-variable', 'probe-add-address'])
+        'probe-variable-toggle', 'probe-variable-source', 'probe-target-channel-toggle', 'probe-add-variable'])
         assert.equal(f.get(id).disabled, true, id + ' stays locked during a connection');
     assert.equal(f.get('probe-channels').querySelector('button').disabled, true);
     f.change('probe-rate', '400');

@@ -268,12 +268,20 @@ class EngineChannelView {
         if (Math.abs(nextTop - scrollTop) > .25) this.list.scrollTop = nextTop;
     }
 
+    displayChannelName(channel) {
+        return this.metadataDrafts.get(this.capture)?.get(this.keyFor(channel.number))?.name ?? channel.name;
+    }
+
+    pendingNames(capture) {
+        return Array.from(this.metadataDrafts.get(capture)?.values() ?? [], patch => patch.name).filter(Boolean);
+    }
+
     filteredChannels() {
         const query = String(this.searchText).normalize('NFC').toLocaleLowerCase();
         return this.getChannels(this.capture).filter(channel => {
             if (!this.allowDerived && channel.definition || this.category !== 'all' && (channel.definition?.type ?? 'raw') !== this.category) return false;
             const canonical = engineChannelHelpers.formatChannelId(channel.index).toLowerCase();
-            return !query || String(channel.name).normalize('NFC').toLocaleLowerCase().includes(query) || canonical.includes(query) ||
+            return !query || String(this.displayChannelName(channel)).normalize('NFC').toLocaleLowerCase().includes(query) || canonical.includes(query) ||
                 /^ch\d*$/i.test(query) && `ch${channel.number}`.startsWith(query);
         });
     }
@@ -375,7 +383,8 @@ class EngineChannelView {
         const metadataDraft = this.metadataDrafts.get(this.capture)?.get(key);
         const color = this.element('input', 'channel-color', 'channel-color'); color.type = 'color'; color.value = metadataDraft?.color ?? channel.color;
         color.setAttribute('aria-label', `${label.textContent} 颜色`);
-        const name = this.element('input', 'channel-name channel-name-editor', 'channel-name'); name.type = 'text'; name.value = metadataDraft?.name ?? channel.name;
+        const name = this.element('input', 'channel-name channel-name-editor', 'channel-name'); name.type = 'text'; name.value = this.displayChannelName(channel);
+        color.disabled = name.disabled = Boolean(channel.pending);
         name.setAttribute('aria-label', `${label.textContent} 名称`);
         const nameError = this.element('div', 'channel-definition-error', 'channel-name-error'); nameError.setAttribute('role', 'status');
         nameError.id = `${this.root.id || 'engine-channel'}-name-error-${number}`;

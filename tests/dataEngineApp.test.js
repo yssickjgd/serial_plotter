@@ -427,27 +427,28 @@ test('new-field mapping stays a draft and applies after validating its future ch
     const filter = f.get('engine-mapping-path-search');
     filter.value = '位置'; filter.dispatchEvent({ type: 'input' });
     f.get('engine-mapping-path-options').querySelectorAll('input').find(input => input.parentNode.textContent.includes('位置')).click();
-    f.click('engine-mapping-create');
+    assert.equal(f.get('engine-mapping-create'), null);
+    f.click('engine-mapping-add');
     assert.equal(f.app.getConfig().global.channelsCount, '1', 'draft mapping cannot clear or extend the live source');
-    assert.equal(view.draft.mappings[0].channel, 1);
+    assert.equal(view.draft.mappings[0].channel, 0);
     await f.settle();
     assert.match(f.get('engine-status').textContent, /映射.*待应用/);
     const ready = view.apply(); await f.settle(); await ready; f.app.service.receive(Uint8Array.of(170, 1, 12, 0));
-    assert.equal(f.app.getConfig().global.channelsCount, '2');
-    assert.equal(f.app.dataEngine.outputs.get('message:x').frames.getValue(1, 0), 12);
+    assert.equal(f.app.getConfig().global.channelsCount, '1');
+    assert.equal(f.app.getConfig().global.channelNames[0], 'payload_位置_value');
+    assert.equal(f.app.dataEngine.outputs.get('message:x').frames.getValue(0, 0), 12);
 });
 
-function mapPositionField(f, field, channel = 0) {
+function mapPositionField(f, field, channel = null) {
     f.click('engine-mapping-path-toggle');
     const search = f.get('engine-mapping-path-search');
     search.value = `payload.位置.${field}`; search.dispatchEvent({ type: 'input' });
     f.get('engine-mapping-path-options').querySelectorAll('input').find(input => input.type === 'radio').click();
-    if (channel === null) f.click('engine-mapping-create');
-    else {
+    if (channel !== null) {
         f.click('engine-mapping-channel-toggle');
         f.get('engine-mapping-channel-options').querySelectorAll('input').find(input => input.value === String(channel)).click();
-        f.click('engine-mapping-add');
     }
+    f.click('engine-mapping-add');
 }
 
 test('changing mappings applies to each next frame while other parsing settings stay staged', async t => {
@@ -476,7 +477,7 @@ test('changing mappings applies to each next frame while other parsing settings 
     assert.equal(engine.globals.rebuildHistory, false);
     assert.equal(view.rebuildHistoryDraft(), true);
 
-    mapPositionField(f, 'second'); await f.settle();
+    mapPositionField(f, 'second', 0); await f.settle();
     put(15, 37);
     assert.equal(frames.getValue(0, 0), 12);
     assert.equal(frames.getValue(0, 1), 37);
@@ -508,13 +509,13 @@ test('rapid creation of mappings persists distinct raw channels without leaving 
     await f.tick(200); await f.tick(200);
     service.receive(Uint8Array.of(170, 1, 13, 47));
     const frames = engine.outputs.get('message:x').frames;
-    assert.equal(f.app.getConfig().global.channelsCount, '3');
-    assert.equal(frames.getValue(1, 0), 13);
-    assert.equal(frames.getValue(2, 0), 47);
+    assert.equal(f.app.getConfig().global.channelsCount, '2');
+    assert.equal(frames.getValue(0, 0), 13);
+    assert.equal(frames.getValue(1, 0), 47);
     assert.equal(engine.config.draft, null);
-    assert.deepEqual(Array.from(view.channels.channels, channel => channel.number), [2, 3]);
+    assert.deepEqual(Array.from(view.channels.channels, channel => channel.number), [1, 2]);
     await f.app.flushConfig();
-    assert.deepEqual(JSON.parse(f.storage.get('serialplot_v3_config')).dataEngine.mappings.map(({ channel }) => channel), [1, 2]);
+    assert.deepEqual(JSON.parse(f.storage.get('serialplot_v3_config')).dataEngine.mappings.map(({ channel }) => channel), [0, 1]);
 });
 
 test('automatic removal cuts over a bound projection after in-flight capture drains', async t => {
@@ -592,7 +593,8 @@ test('custom-frame mapping disambiguates indexed paths without a separate messag
     f.click('engine-mapping-path-toggle');
     assert.equal(f.get('engine-mapping-path-toggle').textContent, 'payload.温度.样点[1]');
     f.click('engine-mapping-path-toggle');
-    search('channel', 'CH1').find(input => input.value === '0').click();
+    assert.deepEqual(search('channel', 'CH1').map(input => input.value), ['']);
+    f.click('engine-mapping-channel-toggle');
     f.click('engine-mapping-add');
     const mapping = view.draft.mappings[0];
     assert.equal(mapping.messageId, 'y');
@@ -613,11 +615,11 @@ test('RoboMaster field picker shows the payload hierarchy and maps shared header
         filter.value = query; filter.dispatchEvent({ type: 'input' });
         const fields = f.get('engine-mapping-path-options').querySelectorAll('input');
         fields.find(input => input.parentNode.textContent.startsWith(title)).click();
-        f.click('engine-mapping-create');
+        f.click('engine-mapping-add');
     };
     map('payload.比赛状态数据.game_type_progress.game_progress', 'payload.比赛状态数据.game_type_progress.game_progress');
     map('header.cmd_id', 'header.cmd_id');
-    assert.match(view.el('engine-mappings').textContent, /CH00002 ← payload\.比赛状态数据\.game_type_progress\.game_progress/);
+    assert.match(view.el('engine-mappings').textContent, /CH00001 ← payload\.比赛状态数据\.game_type_progress\.game_progress/);
     assert.equal(view.draft.mappings[0].messageId, 'rm2026.0001');
     assert.equal(view.draft.mappings[0].path, 'game_type_progress.game_progress');
     assert.equal(view.draft.mappings[1].messageId, schema.messages[0].id);
@@ -630,9 +632,9 @@ test('RoboMaster field picker shows the payload hierarchy and maps shared header
     f.app.service.receive(result);
     const engine = f.app.dataEngine;
     const frames = engine.outputs.get('message:rm2026.0001').frames;
-    assert.equal(frames.getValue(1, 0), 4);
-    assert.equal(frames.getValue(2, 0), 1);
-    assert.equal(engine.outputs.get('message:rm2026.0002').frames.getValue(2, 0), 2);
+    assert.equal(frames.getValue(0, 0), 4);
+    assert.equal(frames.getValue(1, 0), 1);
+    assert.equal(engine.outputs.get('message:rm2026.0002').frames.getValue(1, 0), 2);
 
     const backend = require('../backend/protocol_kernel.cjs').createProtocolStreams();
     const { events } = backend.run({ kind: 'protocol-stream-batch', stream: 'robomaster-mapping',
@@ -640,7 +642,7 @@ test('RoboMaster field picker shows the payload hierarchy and maps shared header
             { bytes: game, stamp: { byteOffset: 0, arrival: 1000 } },
             { bytes: result, stamp: { byteOffset: game.length, arrival: 1001 } }
         ] });
-    assert.deepEqual(events.map(event => event.projection.values.sort()), [[[1, 4], [2, 1]], [[2, 2]]]);
+    assert.deepEqual(events.map(event => event.projection.values.sort()), [[[0, 4], [1, 1]], [[1, 2]]]);
 });
 
 test('custom-frame channel management lists only mappings for the draft protocol', async t => {
@@ -658,15 +660,30 @@ test('custom-frame channel management lists only mappings for the draft protocol
     f.get('engine-mapping-path-options').querySelectorAll('input')
         .find(input => input.parentNode.textContent.includes('位置')).click();
     f.click('engine-mapping-channel-toggle');
-    f.get('engine-mapping-channel-options').querySelectorAll('input').find(input => input.value === '24').click();
+    const choices = () => f.get('engine-mapping-channel-options').querySelectorAll('input').filter(input => input.type === 'radio');
+    assert.deepEqual(choices().map(input => input.parentElement.textContent), ['新增通道']);
+    choices()[0].click();
     f.click('engine-mapping-add');
-    assert.deepEqual(Array.from(channels.channels, channel => channel.number), [25]);
+    assert.deepEqual(Array.from(channels.channels, channel => channel.number), [1]);
     const ready = view.apply(); await f.settle(); await ready;
-    assert.deepEqual(Array.from(channels.channels, channel => channel.number), [25]);
+    assert.deepEqual(Array.from(channels.channels, channel => channel.name), ['payload_位置_value']);
+    f.click('engine-mapping-channel-toggle');
+    assert.deepEqual(choices().map(input => input.parentElement.textContent), ['新增通道', 'CH00001 · payload_位置_value']);
+    choices()[0].click();
+    f.click('engine-mapping-path-toggle');
+    const repeated = f.get('engine-mapping-path-search');
+    repeated.value = 'payload.位置.value'; repeated.dispatchEvent({ type: 'input' });
+    f.get('engine-mapping-path-options').querySelectorAll('input').find(input => input.type === 'radio').click();
+    f.click('engine-mapping-add');
+    await f.settle();
+    assert.deepEqual(Array.from(channels.channels, channel => channel.name), ['payload_位置_value', 'CH00002']);
+    view.el('engine-mappings').querySelector('.engine-mapping-row').querySelector('button').click();
     view.el('engine-mappings').querySelector('.engine-mapping-row').querySelector('button').click();
     assert.equal(channels.status.textContent, '0 个通道');
-    await f.settle();
-    assert.equal(f.app.dataEngine.isMappedRawChannel(24), false);
+    for (let i = 0; i < 10 && view.applications.has(f.app.dataEngine); i++) await f.tick(50);
+    assert.equal(view.applications.has(f.app.dataEngine), false);
+    assert.equal(f.app.dataEngine.isMappedRawChannel(0), false);
+    assert.equal(f.app.dataEngine.isMappedRawChannel(1), false);
     assert.equal(f.app.getConfig().global.channelsCount, '25');
 });
 

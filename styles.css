@@ -193,8 +193,9 @@ body {
 .channel-autocomplete-option[aria-selected=true] { color: #fff; background: var(--primary); }
 .engine-mapping-form { display: flex; flex-direction: column; gap: 4px; margin: 5px 0; }
 .engine-mapping-row { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px; align-items: center; padding: 4px 0; }
-.engine-mapping-row span { overflow-wrap: anywhere; font-size: var(--ui-note-size); }
-.engine-mapping-row button { padding: 2px 4px; }
+.engine-mapping-row span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: var(--ui-note-size); }
+.engine-mapping-row button { padding: 2px 6px; white-space: nowrap; }
+.engine-mapping-inputs:not([hidden]) { display: grid; gap: 4px; }
 .sidebar-pager { display: flex; align-items: center; min-width: 0; max-width: 100%; gap: var(--ui-group-gap); margin-top: var(--ui-group-gap); font-size: var(--ui-note-size); }
 .sidebar-pager .btn { flex: 0 0 auto; width: auto; padding-inline: 5px; }
 .sidebar-pager span { min-width: 0; overflow-wrap: anywhere; }

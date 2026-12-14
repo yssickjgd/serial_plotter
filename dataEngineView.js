@@ -5,6 +5,13 @@
         let index = 0;
         return template.replace(/(?<!\\)\[0\]/g, () => indices[index++]);
     }
+    function mappingCatalogField(fields, mapping) {
+        return fields.find(item => item.messageId === mapping.messageId &&
+            (mapping.fieldId ? item.field.id === mapping.fieldId : item.path.test(mapping.path)));
+    }
+    function mappingDisplayPath(field, mapping) {
+        return field ? fieldPathWithIndices(field.displayPath, fieldPathIndices(mapping.path)) : mapping.path;
+    }
     function editMapping(mappings, mapping, remove) {
         const index = mappings.findIndex(item => item.channel === mapping.channel && item.messageId === mapping.messageId &&
             (item.protocolId ?? mapping.protocolId) === mapping.protocolId);
@@ -174,6 +181,7 @@
             const audio = Boolean(this.engine.audioInput);
             const probe = this.engine.numericInputKind === 'probe';
             this.el('engine-audio-hint').hidden = !audio || probe;
+            this.el('probe-direct-fields').hidden = !probe;
             this.el('probe-acquisition').hidden = !probe;
             this.el('engine-byte-parsing').hidden = audio;
             this.el('engine-raw-idle-settings').hidden = audio;
@@ -305,7 +313,17 @@
                 engine.config.draft = previous.draft;
                 this.controller.rebindEngineSources(engine.service);
             }
-            return ready;
+            const occupied = new Set(previous.mappings.map(mapping => mapping.channel));
+            const created = settings.mode === 'Self_Defined_Frame' ? settings.mappings.filter(mapping =>
+                (mapping.protocolId ?? settings.protocolId) === settings.protocolId && !occupied.has(mapping.channel)) : [];
+            if (!created.length) return ready;
+            return ready.then(() => {
+                if (this.disposed || engine.service.disposed) return;
+                const fields = root.SerialPlotter.protocolMappingCatalog(engine.compiled), names = new Map();
+                for (const mapping of created) if (!names.has(mapping.channel))
+                    names.set(mapping.channel, mappingDisplayPath(mappingCatalogField(fields, mapping), mapping));
+                this.controller.nameNewMappedChannels(engine.service, [...names], this.channels.pendingNames(engine.service));
+            });
         }
         apply() {
             const engine = this.engine;
@@ -352,7 +370,7 @@
                 if (this.engine === engine) this.status('字段映射已保存为草稿');
                 return;
             }
-            let expanded = false, feedback;
+            let feedback;
             try {
                 const mappings = editMapping(previous.mappings, mapping, remove);
                 if (mappings !== previous.mappings) {
@@ -362,7 +380,6 @@
                         const expansion = this.controller.prepareRawChannelExpansion(mapping.channel + 1, engine.service);
                         await this.applySettings(engine, settings, expansion, engine.globals.rebuildHistory);
                         if (this.disposed || engine.service.disposed) return false;
-                        expanded = Boolean(expansion);
                         this.controller.rebindEngineSources(engine.service);
                         await this.onApply(engine);
                         return true;
@@ -377,7 +394,7 @@
             if (JSON.stringify({ ...engine.config, draft: null }) === JSON.stringify(engine.config.draft)) engine.config.draft = null;
             if (this.engine === engine) {
                 if (!engine.config.draft) this.draft = engine.serialize();
-                if (expanded) this.channels.refresh();
+                this.channels.refresh();
                 this.status(feedback ?? '字段映射已应用', Boolean(feedback));
             }
             this.onChange();
@@ -391,7 +408,13 @@
                 return this.controller.channelMeta(null, capture);
             const mapped = new Set(this.draft.mappings.filter(mapping => (mapping.protocolId ?? this.draft.protocolId) === this.draft.protocolId)
                 .map(mapping => mapping.channel));
-            return this.controller.channelMeta(null, capture, { rawChannelVisible: index => mapped.has(index) });
+            const entries = this.controller.channelMeta(null, capture, { rawChannelVisible: index => mapped.has(index) });
+            const last = Number(this.engine.globals.channelsCount);
+            for (const index of mapped) if (index >= last) {
+                entries.push({ index, number: index + 1, name: root.SerialPlotter.formatChannelId(index),
+                    color: this.controller.channelColor(index, []), signal: true, pending: true });
+            }
+            return entries.sort((left, right) => left.index - right.index);
         }
         mappingForm(fields) {
             const S = root.SerialPlotter, form = this.node('div', undefined, 'engine-mapping-form');
@@ -425,30 +448,30 @@
             });
             path.update(fields.map((field, index) => option(field, index, field.displayPath)), '', { placeholder: '请选择字段路径' });
             path.setDisabled(!fields.length);
-            const channel = makePicker('channel', '目标通道', 'CH 编号或名称', S.ChannelPages.Single);
+            const channel = makePicker('channel', '目标通道', 'CH 编号或名称', S.ChannelPages.Single, { empty: '没有可选已有通道' });
             const refreshChannels = () => {
-                const registry = this.controller.getChannelRegistry(this.engine.service);
-                const entries = registry.getChannels().filter(item => item.type === 'raw').map(item => ({ index: item.number - 1, name: item.name }));
-                const selected = channel.input.value || null;
-                channel.update(entries, selected === null ? null : Number(selected), '请选择目标通道');
+                const entries = this.channelManagementEntries(this.engine.service).filter(item => !item.definition)
+                    .map(item => ({ index: item.index, name: this.channels.displayChannelName(item) }));
+                const selected = entries.find(item => String(item.index) === channel.input.value);
+                channel.input.value = selected ? String(selected.index) : '';
+                channel.update(entries, selected?.index, '新增通道');
             };
             channel.trigger.addEventListener('click', () => { if (!channel.popup.hidden) refreshChannels(); });
-            channel.input.addEventListener('change', () =>
-                channel.update(channel.channels, channel.input.value === '' ? null : Number(channel.input.value), '请选择目标通道'));
+            channel.input.addEventListener('change', refreshChannels);
             refreshChannels();
-            const action = isNew => {
+            const action = () => {
                 try {
                     if (!path.input.value) throw new Error('请选择字段路径');
-                    let index;
-                    if (isNew) {
-                        index = Number(this.engine.globals.channelsCount);
-                        for (const mapping of this.draft.mappings) index = Math.max(index, mapping.channel + 1);
-                        if (index + 1 + this.engine.globals.channelDefinitions.length > 65535) throw new Error('通道总数不能超过 65535');
-                    } else {
+                    let index = Number(channel.input.value);
+                    if (channel.input.value === '') {
                         const registry = this.controller.getChannelRegistry(this.engine.service);
-                        const entry = channel.input.value === '' ? null : registry.get(Number(channel.input.value) + 1);
-                        if (entry?.type !== 'raw') throw new Error('请选择已有原始字段通道，或新建通道');
-                        index = entry.number - 1;
+                        const used = new Set(this.draft.mappings.map(mapping => mapping.channel));
+                        while (used.has(index) || index < registry.rawCount &&
+                            S.parseChannelId(registry.get(index + 1)?.name) !== index + 1) index++;
+                        if (Math.max(index + 1, registry.rawCount) + this.engine.globals.channelDefinitions.length > 65535)
+                            throw new Error('通道总数不能超过 65535');
+                    } else if (!this.channelManagementEntries(this.engine.service).some(entry => entry.index === index && !entry.definition)) {
+                        throw new Error('目标通道已变更，请重新选择');
                     }
                     const [selected, displayPath] = JSON.parse(path.input.value);
                     const { field, messageId, example } = fields[selected];
@@ -457,13 +480,10 @@
                     this.changeMapping(mapping);
                 } catch (error) { this.status(error.message, true); }
             };
-            const actions = this.node('div', undefined, 'row');
-            for (const [key, label, isNew] of [['add', '映射', false], ['create', '新建通道并映射', true]]) {
-                const button = this.node('button', label, 'btn btn-secondary');
-                button.id = 'engine-mapping-' + key; button.type = 'button';
-                button.addEventListener('click', () => action(isNew)); actions.append(button);
-            }
-            form.append(actions);
+            const button = this.node('button', '映射', 'btn btn-secondary');
+            button.id = 'engine-mapping-add'; button.type = 'button';
+            button.addEventListener('click', action);
+            form.append(button);
             return form;
         }
         renderMappings() {
@@ -479,13 +499,13 @@
             try { fields = S.protocolMappingCatalog(S.Protocol.compile(this.currentProtocol())); }
             catch { /* Invalid protocol drafts remain editable in the protocol editor. */ }
             const form = this.mappingForm(fields);
+            this.mappingPage = S.ChannelPages.clamp(this.mappingPage, Math.ceil(this.draft.mappings.length / 30));
             const first = this.mappingPage * 30, mappings = this.draft.mappings.slice(first, first + 30);
             mappings.forEach(mapping => {
                 const row = this.node('div', undefined, 'engine-mapping-row');
                 const field = (mapping.protocolId ?? this.draft.protocolId) === this.draft.protocolId &&
-                    fields.find(item => item.messageId === mapping.messageId &&
-                        (mapping.fieldId ? item.field.id === mapping.fieldId : item.path.test(mapping.path)));
-                const path = field ? fieldPathWithIndices(field.displayPath, fieldPathIndices(mapping.path)) : mapping.path;
+                    mappingCatalogField(fields, mapping);
+                const path = mappingDisplayPath(field, mapping);
                 const label = this.node('span', [S.formatChannelId(mapping.channel) + ' ← ' + path,
                     field ? field.qualifier : mapping.messageId].filter(Boolean).join(' · '));
                 label.title = label.textContent;

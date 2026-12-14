@@ -592,7 +592,7 @@ async function startSerialPlotterApplication() {
     const primaryFields = { mode: 'connType', name: 'serialName', baudRate: 'serialBaud', dataBits: 'serialData',
         stopBits: 'serialStop', parity: 'serialParity', host: 'netHost', port: 'netPort', localPort: 'netLocalPort' };
     const numericTransport = settings => settings?.mode === 'microphone' || settings?.mode === 'probe';
-    function setNumericTransport(engine, settings, channels = S.WidgetConfig.probeChannelCount(settings) ?? settings.microphoneChannels) {
+    function setNumericTransport(engine, settings, channels = settings.probeVariables?.length ?? settings.microphoneChannels) {
         engine.setAudioInput(numericTransport(settings), channels, settings.mode);
     }
     function currentConnectionSettings(settings, legacyPaths) {
@@ -1079,8 +1079,19 @@ async function startSerialPlotterApplication() {
         return normalize(settings);
     }
     const probeView = new S.ProbeSourceView({ el, listen, selected: () => connectionView.selectedSource, backend: () => python,
+        getChannels(source) {
+            return (widgets?.channelMeta(null, source.capture) ?? []).filter(channel => !channel.definition).map(channel => ({
+                ...channel, name: engineView?.channels.capture === source.capture
+                    ? engineView.channels.displayChannelName(channel) : channel.name
+            }));
+        },
         save(source, settings) {
-            saveConnectionSettings(source, normalizeSourceConnection(source, settings));
+            const next = normalizeSourceConnection(source, settings), previousCount = source.settings.probeVariables.length;
+            const added = next.probeVariables.slice(previousCount);
+            if (added.length) void widgets.ensureRawChannels(next.probeVariables.length, source.capture);
+            saveConnectionSettings(source, next);
+            widgets.nameNewMappedChannels(source.capture, added.map(({ name }, index) => [previousCount + index, name]),
+                engineView?.channels.pendingNames(source.capture));
             saveSoon();
         } });
     function connectionPortOrDefault(value, fallback) {
