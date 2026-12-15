@@ -1751,7 +1751,12 @@ async function startSerialPlotterApplication() {
             return true;
         },
         onLayoutChange: saveSoon, onScrollChange: saveSoon });
+    function widgetConnection(widget) {
+        const id = widget.settings.connectionSource;
+        return !id || id === 'primary' ? primarySource : connectionSources.get(id);
+    }
     widgets = new S.WidgetController({ document, service, globals, workspace, actionConfirmation, getConnections: connectionChoices,
+        getInputConnection: widgetConnection,
         getLinkedChannel: linkedRawChannel, getInactiveWidgets: inactiveWidgets,
         getWorkspaceCapture: () => workspaceChannels, projectReceiveTime: projectVisibleReceiveTime, getSourcePlotTimeline: source => sourcePlotTimelines.get(source),
         latencySource(widget) {
@@ -1761,8 +1766,7 @@ async function startSerialPlotterApplication() {
                     const slot = sourceId === 'primary' ? primarySource : connectionSources.get(sourceId);
                     return { name: slot?.settings.name, connected: Boolean(slot?.connected) };
                 } };
-            const slot = !id || id === 'primary' ? primarySource : connectionSources.get(id);
-            const frames = widget.source?.frames;
+            const slot = widgetConnection(widget), frames = widget.source?.frames;
             return slot && { connected: slot.connected, clockAligned: !visibilityPauses.length,
                 sourceReadyAt: frames?.timestampAt?.(frames.length - 1),
                 deliveredThrough: python.captureDeliveryThrough?.get(slot.adapter?.stream) };
@@ -2957,6 +2961,7 @@ async function startSerialPlotterApplication() {
             rates.set(source, { count, epoch: capture.epoch, generation: source.generation });
         }
         for (const widget of widgets.widgets.values()) {
+            widgets.updateInputNotice(widget);
             if (widget.type !== 'byte') {
                 const count = widget.type === 'wave' && widget.view.displayMode !== 'time' ? widget.view.completedSpectrumDraws : widget.view.completedDraws;
                 const previous = draws.get(widget.id), mode = widget.type === 'wave' ? widget.view.displayMode : widget.type;

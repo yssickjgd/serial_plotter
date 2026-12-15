@@ -1,6 +1,20 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
+test('disconnected sources label empty widgets and preserve the display of retained samples', t => {
+    const f = bootApplication(); t.after(() => f.app.dispose());
+    const widget = f.app.widgets.create({ type: 'byte', settings: { captureMode: 'hex' } });
+    assert.match(widget.engineNotice.textContent, /来源未连接/);
+    assert.equal(widget.engineNotice.hidden, false);
+    const frames = widget.source.frames;
+    frames.append(new Float64Array(frames.rawChannelCount ?? frames.channelCount), Uint8Array.of(17), '', 1, 1000);
+    f.app.updateStats();
+    assert.equal(widget.engineNotice.hidden, true);
+    widget.capture.clear();
+    f.app.updateStats();
+    assert.match(widget.engineNotice.textContent, /来源未连接/);
+});
+
 test('resuming capture clears navigation and makes every retained widget follow latest', async t => {
     const f = bootApplication(); t.after(() => f.app.dispose());
     const wave = f.app.widgets.create({ type: 'wave' });

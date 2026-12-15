@@ -5,7 +5,7 @@ class WidgetController {
     constructor({ document, service, globals, workspace, actionConfirmation, onChange = () => {}, onRulesChange = () => {}, onActivate = () => {},
         onBeforeChannelRenumber = () => {}, onChannelMetadataChange = () => {}, getInactiveWidgets = () => [],
         getConnections = () => [{ id: 'primary', name: '主连接', capture: service }],
-        getWorkspaceCapture = () => null, getLinkedChannel = () => null, getSourcePlotTimeline = () => null,
+        getWorkspaceCapture = () => null, getLinkedChannel = () => null, getSourcePlotTimeline = () => null, getInputConnection = () => null,
         onTextPreparation = null, projectReceiveTime = null, latencySource = null, onLatencySample = null }) {
         this.document = document;
         this.service = service;
@@ -14,6 +14,7 @@ class WidgetController {
         this.getWorkspaceCapture = getWorkspaceCapture;
         this.getLinkedChannel = getLinkedChannel;
         this.getSourcePlotTimeline = getSourcePlotTimeline;
+        this.getInputConnection = getInputConnection;
         this.projectReceiveTime = projectReceiveTime;
         this.captureHidden = false;
         this.globals = globals;
@@ -360,7 +361,7 @@ class WidgetController {
         const source = retainedSource ?? this._acquire(capture, type, settings);
         const widget = { id, type, title, settings, element, handle, refs, capture, source, lastTab: null, disposed: false };
         widget.engineNotice = this.document.createElement('div'); widget.engineNotice.className = 'widget-engine-notice';
-        widget.engineNotice.setAttribute('role', 'status'); widget.engineNotice.hidden = true;
+        widget.engineNotice.hidden = true;
         element.append(widget.engineNotice);
         if (type === 'wave') widget.pendingViewport = settings[settings.plotContent === 'response' ? 'responseViewport' : 'viewport'];
         this.widgets.set(id, widget);
@@ -505,13 +506,29 @@ class WidgetController {
         });
     }
 
+    updateInputNotice(widget) {
+        const { type, settings, capture, engineNotice } = widget;
+        const connection = this.getInputConnection(widget), response = type === 'wave' && settings.plotContent === 'response';
+        const offline = !response && connection?.connected === false && widget.source?.frames?.length === 0;
+        let text = '';
+        if (!response) {
+            if (offline) {
+                text = connection.settings.name + ' · 来源未连接';
+            } else if (capture.dataEngine?.mode === 'Raw_Data' && (type !== 'byte' || settings.captureMode === 'engine')) {
+                text = type === 'byte' ? 'Raw_Data：当前展示原始记录，暂无数值字段。'
+                    : 'Raw_Data：暂无数值输入。可在「通讯 → 配置」中打开该来源的数据引擎；系统响应仍可查看。';
+            }
+        }
+        if (engineNotice.textContent === text) return;
+        engineNotice.textContent = text;
+        engineNotice.hidden = !text;
+        widget.element.classList.toggle('widget-input-offline', offline);
+    }
+
     applySettings(widget) {
         const { settings, view } = widget;
         const { capture } = widget, local = this.globalsFor(capture);
-        const raw = capture.dataEngine?.mode === 'Raw_Data';
-        widget.engineNotice.hidden = !raw || widget.type === 'wave' && settings.plotContent === 'response' || widget.type === 'byte' && settings.captureMode !== 'engine';
-        widget.engineNotice.textContent = raw ? widget.type === 'byte' ? 'Raw_Data：当前展示原始记录，暂无数值字段。'
-            : 'Raw_Data：暂无数值输入。可在「通讯 → 配置」中打开该来源的数据引擎；系统响应仍可查看。' : '';
+        this.updateInputNotice(widget);
         if (widget.type === 'wave') {
             const response = settings.plotContent === 'response';
             const combined = settings.connectionSource === 'workspace';

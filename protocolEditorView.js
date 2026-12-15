@@ -173,6 +173,7 @@
             center.append(nav, body); this.propertyHost = this._node('aside', 'protocol-editor-properties');
             const centerColumn = this._node('div', 'protocol-editor-center-column');
             this.workspace.append(this.leftHost, this._splitter('left'), centerColumn, this._splitter('right'), this.propertyHost);
+            this._buildCompactPanes(header, centerColumn);
             this.bottom = this._node('section', 'protocol-editor-bottom');
             const bottomNav = this._node('div', 'protocol-editor-tabs'); bottomNav.setAttribute('role', 'tablist'); bottomNav.setAttribute('aria-label', '验证与字节');
             this.bottomPanels = new Map(); this.bottomButtons = new Map();
@@ -252,6 +253,70 @@
             }
         }
         _saveState() { this.onEditorState?.(clone(this.editorState)); }
+        _buildCompactPanes(header, centerColumn) {
+            this.compactMedia = this.document.defaultView?.matchMedia?.('(max-width: 760px)');
+            this.compactPane = 'structure';
+            this.compactNav = this._node('div', 'protocol-pane-tabs');
+            this.compactNav.setAttribute('role', 'tablist');
+            this.compactNav.setAttribute('aria-label', '协议编辑器分区');
+            this.compactPanes = new Map();
+            for (const [id, title, panel] of [
+                ['navigation', '协议导航', this.leftHost],
+                ['structure', '结构与验证', centerColumn],
+                ['properties', '字段属性', this.propertyHost]
+            ]) {
+                panel.id = this.prefix + '-pane-' + id;
+                panel.tabIndex = -1;
+                const button = this._button(title, null, () => this._selectCompactPane(id));
+                button.id = panel.id + '-tab';
+                button.setAttribute('role', 'tab');
+                button.setAttribute('aria-controls', panel.id);
+                this.compactPanes.set(id, { button, panel });
+                this.compactNav.append(button);
+            }
+            header.append(this.compactNav);
+            this._listen(this.compactNav, 'keydown', event => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                const ids = [...this.compactPanes.keys()], current = ids.indexOf(this.compactPane);
+                const index = event.key === 'Home' ? 0 : event.key === 'End' ? ids.length - 1 :
+                    (current + ids.length + (event.key === 'ArrowRight' ? 1 : -1)) % ids.length;
+                event.preventDefault();
+                this._selectCompactPane(ids[index]);
+            });
+            this._syncCompactPanes();
+            if (this.compactMedia?.addEventListener) this._listen(this.compactMedia, 'change', () => {
+                const focused = this.document.activeElement;
+                const focusPane = [...this.compactPanes].find(([, { panel }]) => panel.contains(focused))?.[0];
+                if (this.compactMedia.matches && focusPane) this.compactPane = focusPane;
+                const restoreFocus = !this.compactMedia.matches && this.compactNav.contains(focused);
+                this._syncCompactPanes();
+                if (restoreFocus) this.compactPanes.get(this.compactPane).panel.focus({ preventScroll: true });
+            });
+        }
+        _syncCompactPanes() {
+            const compact = Boolean(this.compactMedia?.matches);
+            this.compactNav.hidden = !compact;
+            this.workspace.classList.toggle('is-compact', compact);
+            for (const [id, { button, panel }] of this.compactPanes) {
+                const selected = this.compactPane === id;
+                button.setAttribute('aria-selected', String(selected));
+                button.tabIndex = selected ? 0 : -1;
+                panel.hidden = compact && !selected;
+                if (compact) {
+                    panel.setAttribute('role', 'tabpanel');
+                    panel.setAttribute('aria-labelledby', button.id);
+                } else {
+                    panel.removeAttribute('role');
+                    panel.removeAttribute('aria-labelledby');
+                }
+            }
+        }
+        _selectCompactPane(id) {
+            if (!this.compactMedia?.matches) return;
+            this.compactPane = id;
+            this._syncCompactPanes();
+            this.compactPanes.get(id).button.focus({ preventScroll: true });
+        }
         _buildDeleteDialog() {
             this.deleteDialog=this._node('dialog','protocol-delete-dialog');
             const title=this._node('h2','','确认删除');title.id=this.prefix+'-delete-title';this.deleteDialog.setAttribute('aria-labelledby',title.id);
@@ -389,6 +454,8 @@
                     this._error(new Error('JSON 草稿尚未写完，请修正后应用'));
                 }
             }
+            this.compactPane = 'structure';
+            this._syncCompactPanes();
             this.tabButtons.get(this.activeTab).focus({ preventScroll: true });
         }
         close() {
@@ -919,33 +986,61 @@
             this.applyButton.disabled ||= this.emptyLibrary;
         }
         _renderDiagnostics() {
-            const panel = this.bottomPanels.get('issues'); panel.replaceChildren();
+            const panel = this.bottomPanels.get('issues');
+            const expanded = new Set([...panel.querySelectorAll('.protocol-diagnostic-group')]
+                .filter(group => group.getAttribute('open') !== null).map(group => group.dataset.message));
+            panel.replaceChildren();
             let diagnostics = [];
             if (protocol().analyze) diagnostics = protocol().analyze(this.draft).diagnostics;
             else if (!this.compiled) diagnostics = [{ severity: 'error', message: this.alert.textContent }];
             this.bottomButtons.get('issues').textContent = '问题列表' + (diagnostics.length ? ' (' + diagnostics.length + ')' : '');
-            if (!diagnostics.length) panel.append(this._node('p', 'hint-text', '未发现协议结构问题。可用样例验证实际字节。'));
-            for (const item of diagnostics.slice(0, 100)) {
-                const rows = this._fieldRows();
+            if (!diagnostics.length) {
+                panel.append(this._node('p', 'hint-text', '未发现协议结构问题。可用样例验证实际字节。'));
+                return;
+            }
+            const rows = this._fieldRows(), messages = this._messages();
+            const renderItem = (item, grouped = false) => {
                 const row = rows.find(entry => entry.field.id === item.nodeId) ?? rows.find(entry =>
                     [...(entry.field.branches ?? []), ...(entry.field.bits ?? []), ...(entry.field.headerFields ?? [])].some(child => child.id === item.nodeId));
                 const rule = this.draft.rules?.find(rule => rule.id === item.nodeId);
                 const target = rule && rows.find(entry => entry.field.id === rule.targetFieldId);
-                const message = this._messages().find(entry => entry.message.id === item.nodeId);
+                const message = messages.find(entry => entry.message.id === item.nodeId);
                 const location = row ? '字段：' + row.path : rule ? '规则：' + (rule.name || rule.id) + (target ? ' · 字段：' + target.path : '')
                     : message ? '整帧：' + (message.message.name || message.message.id) : item.nodeId ? '位置：' + item.nodeId : '协议整体';
-                const text=messageZh(item.message);
-                const button = this._button((item.severity === 'warning' ? '提示' : '错误') + ' · ' + location + '：' + text, null, () => {
+                const text = messageZh(item.message);
+                const caption = grouped ? location : (item.severity === 'warning' ? '提示' : '错误') + ' · ' + location + '：' + text;
+                const button = this._button(caption, null, () => {
                     if (rule) { this._openRule(rule.id); return; }
                     const contains = node => node && typeof node === 'object' && (node.id === item.nodeId || Object.values(node).some(value => value && typeof value === 'object' && contains(value)));
-                    const message = this._messages().find(entry => contains(entry.message));
+                    const message = messages.find(entry => contains(entry.message));
                     if (message) { this.selectedMessage = message.message; this.headerSelected = false; } else if (contains(this.draft.headerFields)) this.headerSelected = true;
                     if (row) { this._selectField(row.field); this.selectTab('messages'); }
                     else if (message) this.selectTab('framing');
                 }, 'protocol-diagnostic');
                 button.setAttribute('data-severity', item.severity); button.title = location + '：' + text;
-                panel.append(button);
+                return button;
+            };
+            const errors = diagnostics.filter(item => item.severity !== 'warning');
+            for (const item of errors.slice(0, 100)) panel.append(renderItem(item));
+            const warnings = new Map();
+            for (const item of diagnostics.filter(item => item.severity === 'warning').slice(0, Math.max(0, 100 - errors.length))) {
+                const text = messageZh(item.message);
+                if (!warnings.has(text)) warnings.set(text, []);
+                warnings.get(text).push(item);
             }
+            for (const [message, items] of warnings) {
+                if (items.length === 1) {
+                    panel.append(renderItem(items[0]));
+                    continue;
+                }
+                const group = this._node('details', 'protocol-diagnostic-group');
+                group.dataset.message = message;
+                if (expanded.has(message)) group.setAttribute('open', '');
+                group.append(this._node('summary', '', '提示 · ' + message + '（' + items.length + ' 处）'),
+                    ...items.map(item => renderItem(item, true)));
+                panel.append(group);
+            }
+            if (diagnostics.length > 100) panel.append(this._node('p', 'hint-text', '当前显示前 100 条问题。'));
         }
         _fieldWidth(field) {
             if (field.byteLength !== undefined) return field.byteLength > 0 ? field.byteLength : null;
@@ -1125,7 +1220,10 @@
                 const handle = this._iconButton('drag', '拖动字段；Alt + 上下键移动', null, () => {}); handle.draggable = true; handle.setAttribute('data-drag-id', row.field.id ?? row.path);
                 handle.addEventListener('dragstart', event => { event.stopPropagation(); this._cancelDrag(); this.dragged = row; event.dataTransfer?.setData('text/plain', row.field.id ?? row.path); if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'; card.classList.add('is-dragging'); });
                 handle.addEventListener('dragend', () => this._cancelDrag());
-                const name = this._button(row.field.name, null, () => this._selectField(row.field), 'protocol-field-select');
+                const name = this._button(row.field.name, null, () => {
+                    this._selectField(row.field);
+                    this._selectCompactPane('properties');
+                }, 'protocol-field-select');
                 const fieldPath = this.compiled?.fieldEntries?.get(row.field.id)?.path ?? row.path;
                 name.title = fieldPath;
                 name.setAttribute('data-field-path', fieldPath);

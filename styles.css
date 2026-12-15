@@ -178,6 +178,11 @@ body {
 .widget-engine-source { margin: 4px 8px; }
 .widget-engine-notice { position: absolute; bottom: 25px; left: 12px; right: 12px; z-index: 4; padding: 5px 7px; color: #cce2f7; background: #152330ed; border: 1px solid #405469; border-radius: 3px; font-size: var(--ui-note-size); pointer-events: none; }
 .widget-engine-notice[hidden] { display: none; }
+.widget-input-offline .widget-engine-notice {
+    top: 50%; bottom: auto; width: max-content; max-width: calc(100% - 24px); margin-inline: auto;
+    transform: translateY(-50%); overflow-wrap: anywhere;
+}
+.widget-input-offline [data-heatmap-idle] { visibility: hidden; }
 .channel-picker-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0; }
 .channel-picker-toolbar input { min-width: 80px; flex: 1 1 100px; }
 .channel-picker-toolbar button { padding: 2px 5px; }
@@ -1783,6 +1788,11 @@ canvas {
 }
 #workspace-send-resizer:not([hidden]) + .navigation-panel { margin-top: 0; }
 
+.nav-tools-availability {
+    flex: 0 0 auto; padding: 4px 10px; border-bottom: 1px solid var(--plot-border);
+    color: var(--plot-text); font-size: var(--ui-note-size); line-height: 1.4;
+}
+.nav-tools-availability:empty { position: absolute; padding: 0; border: 0; }
 .navigation-panel .monitor-tool-row:last-child { border-bottom: 0; }
 
 @container monitor (max-width: 400px) {

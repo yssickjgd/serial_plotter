@@ -338,6 +338,47 @@ test('three editor columns contain the central editing and verification split', 
     assert.equal(f.view.body.closest('.protocol-editor-center-column'), column);
 });
 
+test('compact protocol panes retain field selection and widen back to the three-pane editor', () => {
+    const document = documentFixture(), media = new EventTarget();
+    media.matches = true;
+    document.defaultView.matchMedia = () => media;
+    const f = fixture({ document });
+    f.view.open();
+    const panes = f.view.compactPanes;
+    const visibility = () => [...panes.values()].map(({ panel }) => !panel.hidden);
+    assert.deepEqual(visibility(), [false, true, false]);
+    const field = f.view.canvas.querySelector('.protocol-field-select');
+    field.click();
+    assert.deepEqual(visibility(), [false, false, true]);
+    assert.equal(f.view.selectedField.name, field.textContent);
+    assert.equal(document.activeElement, panes.get('properties').button);
+    media.matches = false;
+    media.dispatchEvent(new Event('change'));
+    assert.deepEqual(visibility(), [true, true, true]);
+    assert.equal(document.activeElement, f.view.propertyHost);
+    media.matches = true;
+    media.dispatchEvent(new Event('change'));
+    assert.deepEqual(visibility(), [false, false, true]);
+    f.view.dispose();
+});
+
+test('repeated RoboMaster hints group by message and retain each field link', () => {
+    const f = fixture(); f.view.open(require('../robomasterProtocol').RoboMasterProtocol.createSchema());
+    f.view.selectBottom('issues');
+    const group = f.view.bottomPanels.get('issues').querySelector('.protocol-diagnostic-group');
+    assert.ok(group);
+    const entries = group.querySelectorAll('.protocol-diagnostic');
+    assert.ok(entries.length > 1);
+    group.setAttribute('open', '');
+    f.view._renderDiagnostics();
+    const expanded = f.view.bottomPanels.get('issues').querySelector('.protocol-diagnostic-group');
+    assert.equal(expanded.getAttribute('open'), '');
+    const entry = expanded.querySelector('.protocol-diagnostic');
+    entry.click();
+    assert.ok(entry.textContent.endsWith(f.view.selectedField.name));
+    f.view.dispose();
+});
+
 test('diagnostics identify and activate the nested field instead of showing only an error message', () => {
     const f = fixture(); f.view.open({id:'diagnostic-fields',schemaVersion:3,messages:[{id:'frame',byteLength:1,fields:[
         {id:'packet',name:'packet',type:'struct',byteLength:1,fields:[{id:'packet.value',name:'value',type:'uint8',byteLength:1}]}
@@ -1002,8 +1043,8 @@ function schema() {
             { name: 'value', type: 'uint16' }, { name: 'tail', type: 'uint8' }
         ] }] };
 }
-function fixture(options = {}) {
-    const document = documentFixture(), root = document.createElement('div'); document.body.append(root);
+function fixture({ document = documentFixture(), ...options } = {}) {
+    const root = document.createElement('div'); document.body.append(root);
     const drafts = [], applied = [], current = schema();
     const view = new ProtocolEditorView({ document, root, getProtocol: () => current,
         onDraft: value => drafts.push(value), onApply: async value => applied.push(value), ...options });

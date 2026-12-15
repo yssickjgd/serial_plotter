@@ -211,7 +211,14 @@
 .protocol-sample-pass { color: #17643c; }
 .protocol-sample-fail { color: #a22118; }
 .protocol-diagnostic { display: block; width: 100%; text-align: left; margin-bottom: 5px; color: #952b22; border-color: #e9b4ac; white-space: normal; overflow-wrap: anywhere; }
-.protocol-diagnostic[data-severity=warning] { color: #795100; border-color: #d6bd86; background: #fff9e9; }
+.protocol-diagnostic[data-severity=warning], .protocol-diagnostic-group {
+    color: #795100; border-color: #d6bd86; background: #fff9e9;
+}
+.protocol-diagnostic-group { margin-bottom: 5px; padding: 4px 6px; border: 1px solid #d6bd86; border-radius: 4px; }
+.protocol-diagnostic-group summary { cursor: pointer; overflow-wrap: anywhere; }
+.protocol-diagnostic-group[open] summary { margin-bottom: 4px; }
+.protocol-diagnostic-group .protocol-diagnostic { margin-bottom: 2px; text-align: start; }
+.protocol-diagnostic-group .protocol-diagnostic:last-child { margin-bottom: 0; }
 .protocol-editor-footer { padding: 5px 14px; min-height: 30px; border-top: 1px solid var(--border); }
 .protocol-editor-footer p { margin: 0; }
 .protocol-editor-error { margin: 0; padding: 4px 14px; font-size: var(--ui-note-size); color: #a1271d; background: #fff1ee; max-height: 65px; overflow: auto; }
@@ -227,9 +234,12 @@
     .protocol-library-toolbar { order: 2; flex-basis: 100%; }
     .protocol-editor-header > .btn-primary { margin-left: auto; }
 }
+.protocol-pane-tabs { display: flex; flex: 1 0 100%; order: 3; gap: 4px; }
+.protocol-pane-tabs button { flex: 1 1 0; min-height: 30px; white-space: nowrap; }
+.protocol-pane-tabs button[aria-selected="true"] { color: var(--primary-h); background: var(--primary-soft); border-color: #acc4e6; }
+.protocol-editor-workspace.is-compact { grid-template-columns: minmax(0, 1fr); }
+.protocol-editor-workspace.is-compact > .protocol-editor-splitter { display: none; }
 @media (max-width: 760px) {
-    .protocol-editor-workspace { grid-template-columns: 125px 4px minmax(200px, 1fr) 4px 220px; overflow-x: auto; }
-    .protocol-editor-properties:not(.has-field-inspector) { padding: 8px; }
     .protocol-editor-footer > .hint-text { display: none; }
 }
 .protocol-autocomplete .channel-autocomplete-option {

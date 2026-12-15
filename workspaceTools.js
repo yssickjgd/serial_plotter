@@ -93,9 +93,18 @@
             const ownTime = timestamp + this.getTimeOffset(origin) - this.getTimeOffset(target);
             return timeIndex(framesOf(target), ownTime);
         }
-        _enabled() { return !this.disposed && this.service.paused && this.canNavigate() && !!this._source() && !this._source().view?.frames?.responseMode &&
-            !this._source().source?.rebuilding && !framesOf(this._source())?.rebuilding; }
-        _status(id, text) { const element = this._el(id); if (element) element.textContent = text; }
+        _navigationBlock() {
+            if (!this.service.paused) return '暂停捕获后可使用时间定位和搜索。';
+            if (!this.canNavigate()) return '正在处理暂停前收到的数据。';
+            const widget = this._source();
+            if (!widget) return '请选择要定位或搜索的控件。';
+            if (widget.view?.frames?.responseMode) return '系统响应图无法按采集时间定位或搜索。';
+            if (widget.source?.rebuilding || framesOf(widget)?.rebuilding) return '正在重建当前来源的历史数据。';
+            return '';
+        }
+
+        _enabled() { return !this.disposed && !this._navigationBlock(); }
+        _status(id, text) { const element = this._el(id); if (element && element.textContent !== text) element.textContent = text; }
         _searchStatus(text) { this._status('monitor-search-status', text); }
         serialize() { return { referenceId: this.referenceId }; }
 
@@ -145,7 +154,7 @@
             if (previous !== this.sourceId) {
                 this.selectedChannels = null; this.invalidate(); this._status('nav-jump-status', '');
             } else if (oldReference && !eligible(oldReference)) this.invalidate();
-            if (!this.sourceId || !this.referenceId) this._searchStatus(!this.sourceId ? '请激活一个控件' : '请选择参考控件');
+            if (this.sourceId && !this.referenceId && !this._navigationBlock()) this._searchStatus('请选择参考控件');
             this._syncSearchFields();
             this.syncPaused();
             if (previous !== this.sourceId) this._defaultAbsoluteTime();
@@ -167,19 +176,20 @@
         }
 
         syncPaused() {
-            const enabled = this._enabled(), source = !!this._source();
+            const block = this._navigationBlock(), enabled = !this.disposed && !block;
+            this._status('nav-tools-availability', block);
             this.originPicker.setDisabled(!enabled);
             this.channelPicker.setDisabled(!enabled);
             for (const id of ['nav-jump-mode', 'nav-jump-absolute', 'nav-jump-relative', 'nav-jump-button',
                 'monitor-search-query', 'monitor-search-tolerance',
                 'monitor-search-case-sensitive', 'monitor-search-nearest', 'monitor-search-prev', 'monitor-search-next']) {
-                if (this._el(id)) this._el(id).disabled = !enabled || !source;
+                if (this._el(id)) this._el(id).disabled = !enabled;
             }
             for (const id of ['nav-time-tools', 'nav-search-tools']) this._el(id)?.classList[enabled ? 'remove' : 'add']('tools-disabled');
-            for (const { input } of this.channelInputs) input.disabled = !enabled || !source;
+            for (const { input } of this.channelInputs) input.disabled = !enabled;
             if (this.protocolControls) {
                 const { kind, path, picker, binding, host } = this.protocolControls;
-                kind.disabled = path.disabled = !enabled || !source;
+                kind.disabled = path.disabled = !enabled;
                 if (kind.disabled || host.hidden) binding.close();
                 picker.setDisabled(kind.disabled || host.hidden);
             }

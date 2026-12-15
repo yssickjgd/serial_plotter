@@ -57,6 +57,27 @@ function fixture(widgets, options = {}) {
     return { tools, document, service, map, select, activate, el: id => document.getElementById(id) };
 }
 
+test('search and time navigation explain what is preventing use and clear the hint when ready', () => {
+    const wave = widget('wave', [1]);
+    let ready = true;
+    const f = fixture([wave], { canNavigate: () => ready });
+    const hint = f.el('nav-tools-availability'), query = f.el('monitor-search-query');
+    assert.match(hint.textContent, /选择.*控件/);
+    f.select('wave');
+    assert.equal(hint.textContent, '');
+    f.service.paused = false; f.tools.syncPaused();
+    assert.equal(query.disabled, true);
+    assert.match(hint.textContent, /暂停捕获/);
+    f.service.paused = true; ready = false; f.tools.syncPaused();
+    assert.match(hint.textContent, /处理暂停前收到/);
+    ready = true; wave.source.rebuilding = true; f.tools.syncPaused();
+    assert.match(hint.textContent, /重建/);
+    wave.source.rebuilding = false; f.tools.syncPaused();
+    assert.equal(hint.textContent, '');
+    assert.equal(query.disabled, false);
+    f.tools.dispose();
+});
+
 test('large unordered time jumps report scanned records and cancel without moving the view', async () => {
     const length = 9000, timestamps = Array.from({ length }, (_, index) => 10000 + index);
     [timestamps[30], timestamps[8000]] = [timestamps[8000], timestamps[30]];
@@ -131,7 +152,7 @@ test('source and default nearest reference follow activation and no active widge
     assert.deepEqual(f.tools.serialize(), { referenceId: null });
     assert.equal(f.tools.sourceId, null);
     assert.equal(f.el('nav-jump-button').disabled, true);
-    assert.ok(f.el('monitor-search-status').textContent);
+    assert.match(f.el('nav-tools-availability').textContent, /选择.*控件/);
     f.map.set('c', widget('c', [3])); f.tools.syncSources();
     assert.equal(f.tools.sourceId, null);
 });

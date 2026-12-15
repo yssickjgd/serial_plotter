@@ -1673,7 +1673,8 @@
             node(heading, 'title', {}, header);
             if (!snapshot || !wavelet.hasWaveletCoefficients(snapshot.result)) {
                 this.empty(job.error ? '计算失败 · ' + job.error : job.request || (!snapshot && job.snapshot) ?
-                    this.showingStft ? '正在计算 STFT…' : '正在计算小波变换…' : job.message);
+                    this.showingStft ? '正在计算 STFT…' : '正在计算小波变换…' : job.message,
+                job.error ? {} : { 'data-heatmap-idle': '' });
                 return;
             }
             const linearPhase = phase && this.showingStft;
@@ -1933,8 +1934,10 @@
             label(svg, a.left, 16, '已归类 ' + h.matched + '  ·  未匹配 ' + h.missed + '  ·  无效 ' + h.invalid);
             if (!(h.matched || h.missed || h.invalid)) this.empty('当前窗口没有样本');
         }
-        empty(message) { label(this.svg, (this.area.left + this.area.right) / 2, (this.area.top + this.area.bottom) / 2,
-            message, { 'text-anchor': 'middle', fill: '#9ca3af' }); }
+        empty(message, attributes = {}) {
+            label(this.svg, (this.area.left + this.area.right) / 2, (this.area.top + this.area.bottom) / 2,
+                message, { 'text-anchor': 'middle', fill: '#9ca3af', ...attributes });
+        }
         interactionAxis(axis) {
             if (!this.range) return null;
             if (axis === 'x') return { view: this.range.slice(0, 2), base: this.horizontalZoomLimits() };
