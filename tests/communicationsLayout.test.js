@@ -112,16 +112,17 @@ test('sidebar connect button toggles one source and stays in sync with its conne
     assert.equal(button.textContent, '连接');
 });
 
-test('the wide source editor keeps channels alongside the selected tab and applies changes to the selected source', async t => {
+test('wide source settings show all four panels and keep the focused panel selected when narrowing', async t => {
     const f = communications(t, { wide: true });
     const panels = ['engine-communication', 'engine-parsing', 'engine-raw-records', 'engine-channels'];
-    assert.deepEqual(panels.map(id => f.get(id).hidden), [false, true, true, false]);
-    const tabFor = id => f.get('data-engine').querySelector('[data-tab="' + id + '"]');
+    const tabBar = f.get('data-engine').querySelector('.tab-bar');
+    assert.equal(tabBar.hidden, true);
+    assert.deepEqual(panels.map(id => f.get(id).hidden), [false, false, false, false]);
     const panelControls = ['conn-type', 'engine-mode', 'engine-raw-idle-timeout', 'engine-channel-panel'];
     for (const [index, id] of panels.entries()) {
-        tabFor(id).click();
         const panel = f.get(id);
-        assert.deepEqual(panels.filter(panelId => !f.get(panelId).hidden), id === 'engine-channels' ? [id] : [id, 'engine-channels']);
+        assert.equal(panel.getAttribute('role'), 'region');
+        assert.equal(panel.getAttribute('aria-labelledby'), id + '-heading');
         const body = panel.querySelector('.engine-pane-body');
         assert.ok(body?.contains(f.get(panelControls[index])), id + ' keeps controls inside the scroll body');
         assert.equal(body.parentElement, panel);
@@ -131,7 +132,6 @@ test('the wide source editor keeps channels alongside the selected tab and appli
 
     f.click('serial-source-add');
     const secondary = f.app.serialSources.get('serial-2');
-    tabFor('engine-raw-records').click();
     f.change('engine-raw-idle-timeout', '75');
     await f.app.engineView.apply();
     assert.equal(Number(secondary.capture.dataEngine.config.rawIdleTimeouts.Raw_Data), 75);
@@ -140,9 +140,20 @@ test('the wide source editor keeps channels alongside the selected tab and appli
     f.get('engine-raw-idle-timeout').focus();
     f.viewport.matches = false;
     f.viewport.dispatchEvent(new Event('change'));
+    assert.equal(tabBar.hidden, false);
     assert.deepEqual(panels.map(id => f.get(id).hidden), [true, true, false, true]);
     assert.equal(f.document.activeElement.id, 'engine-raw-idle-timeout');
     assert.equal(f.app.engineView.engine, secondary.capture.dataEngine);
+
+    const channelTab = tabBar.querySelector('[data-tab="engine-channels"]');
+    channelTab.click();
+    channelTab.focus();
+    assert.deepEqual(panels.map(id => f.get(id).hidden), [true, true, true, false]);
+    f.viewport.matches = true;
+    f.viewport.dispatchEvent(new Event('change'));
+    assert.equal(tabBar.hidden, true);
+    assert.deepEqual(panels.map(id => f.get(id).hidden), [false, false, false, false]);
+    assert.equal(f.document.activeElement.id, 'engine-channels-heading');
 });
 
 test('deleting another source from the source list preserves the selected source', t => {

@@ -246,7 +246,7 @@ test('probe connection choices stay in communications and acquisition settings a
 
     viewport.matches = true;
     viewport.dispatchEvent(new Event('change'));
-    assert.equal(communication.hidden, true);
+    assert.equal(communication.hidden, false);
     assert.equal(parsing.hidden, false);
     assert.equal(f.get('engine-channels').hidden, false);
     assert.equal(f.get('engine-channels').getAttribute('role'), 'region');

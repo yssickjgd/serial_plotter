@@ -33,19 +33,19 @@
             this.timeoutIds = { idleTimeouts: 'engine-idle-timeout', rawIdleTimeouts: 'engine-raw-idle-timeout' };
             const view = this.el('data-engine'), tabs = [...view.querySelectorAll('.tab-btn')];
             const tabBar = tabs[0].parentNode;
-            const desktop = document.defaultView?.matchMedia?.('(min-width: 1280px)');
+            const desktop = document.defaultView?.matchMedia?.('(min-width: 1680px)');
             tabBar.setAttribute('role', 'tablist');
             const selectTab = button => {
                 const overview = Boolean(desktop?.matches);
                 view.classList.toggle('engine-overview', overview);
+                tabBar.hidden = overview;
                 for (const tab of tabs) {
                     const selected = tab === button, panel = this.el(tab.dataset.tab);
-                    const companion = overview && !selected && panel.id === 'engine-channels';
                     tab.classList.toggle('active', selected); tab.setAttribute('aria-selected', String(selected)); tab.tabIndex = selected ? 0 : -1;
                     panel.classList.toggle('active', selected);
-                    panel.hidden = !selected && !companion;
-                    panel.setAttribute('role', companion ? 'region' : 'tabpanel');
-                    panel.setAttribute('aria-labelledby', companion ? `${panel.id}-heading` : tab.id);
+                    panel.hidden = !overview && !selected;
+                    panel.setAttribute('role', overview ? 'region' : 'tabpanel');
+                    panel.setAttribute('aria-labelledby', overview ? `${panel.id}-heading` : tab.id);
                 }
                 onTabChange(button.dataset.tab);
             };
@@ -69,6 +69,7 @@
                     tab = tabs.find(button => button.dataset.tab === focusedPanel?.id) ?? tab;
                 }
                 selectTab(tab);
+                if (desktop.matches && tabBar.contains(focused)) this.el(`${tab.dataset.tab}-heading`).focus({ preventScroll: true });
                 if (!desktop.matches && focused?.classList.contains('engine-pane-heading')) tab.focus({ preventScroll: true });
             });
             this.channels = new root.SerialPlotter.EngineChannelView({ document, root: this.el('engine-channel-panel'), controller,

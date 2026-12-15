@@ -140,18 +140,12 @@ body {
 #engine-byte-parsing { display: contents; }
 .data-engine.engine-overview {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(280px, 31%);
-    grid-template-rows: auto auto minmax(0, 1fr) auto;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-rows: auto minmax(0, 1fr) auto;
     gap: 8px;
     padding: 0 10px 8px;
 }
-.engine-overview > :is(.config-pane-heading, .tab-bar, #engine-edit-actions, #engine-channels.active) { grid-column: 1 / -1; }
-.engine-overview > .tab-bar { justify-content: flex-start; border: 1px solid var(--border); border-radius: var(--panel-radius); }
-.engine-overview > .tab-bar .tab-btn { flex: 0 1 9rem; }
-.engine-overview > :not(#engine-channels) > .engine-pane-body { padding: 12px; }
-.engine-overview > :not(#engine-channels) > .engine-pane-body > *,
-.engine-overview #engine-byte-parsing > .control-group { width: 100%; max-width: 760px; align-self: flex-start; }
-.engine-overview #engine-channels.active .engine-channel-view { width: 100%; max-width: 900px; align-self: center; }
+.engine-overview > :is(.config-pane-heading, #engine-edit-actions) { grid-column: 1 / -1; }
 .data-engine.engine-overview > .config-pane-heading { justify-content: flex-start; }
 .engine-overview > .tab-content {
     display: flex;
@@ -1027,7 +1021,6 @@ input.channel-name-input {
 .serial-source-footer > .hint-text { margin: var(--ui-group-gap) 0 0; }
 .serial-source-details { display: flex; min-width: 0; min-height: 0; overflow: hidden; }
 .serial-inline-config { max-width: 820px; margin-top: var(--ui-section-gap); }
-.engine-overview .serial-inline-config { max-width: 760px; margin-inline: 0; }
 .serial-inline-config > :is(.hint-text, .serial-config-error) { margin: 0; }
 .serial-source-controls {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end;
