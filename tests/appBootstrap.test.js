@@ -96,7 +96,16 @@ test('compact tabs target their own pages and append new pages next to the add i
     const f = boot(t, config), rawSource = f.app.widgets.widgets.get('byte-1').source;
     const tabs = f.get('workspace-page-tabs'), add = f.get('workspace-page-add');
     assert.equal(tabs.parentElement.children[1], add);
-    assert.equal(tabs.parentElement.children.length, 2);
+    const chooser = f.get('workspace-page-jump-wrap');
+    assert.equal(tabs.parentElement.children[2], chooser);
+    tabs.parentElement.clientWidth = 280;
+    Object.defineProperty(add, 'offsetWidth', { value: 36 });
+    tabs.clientWidth = 200;
+    f.window.dispatchEvent({ type: 'resize' });
+    assert.equal(chooser.hidden, true);
+    tabs.clientWidth = 360;
+    f.window.dispatchEvent({ type: 'resize' });
+    assert.equal(chooser.hidden, false);
     add.click();
     const active = f.app.getConfig().activePageId;
     assert.equal(active, 'page-2');
@@ -369,8 +378,11 @@ test('workspace toolbar panels toggle independently and restore saved visibility
     const search = f.get('navigation-panel'), sender = f.get('global-send');
     const searchToggle = f.get('workspace-toggle-search'), sendToggle = f.get('workspace-toggle-send');
     const upper = f.get('workspace-send-resizer'), lower = f.get('send-resizer');
+    const tools = f.get('workspace-lower-tools');
+    assert.deepEqual(Array.from(tools.children, node => node.id), [upper.id, search.id, sender.id]);
     assert.deepEqual(searchToggle?.parentElement.children.map(node => node.textContent.trim()),
-        ['通用设置', '控件设置', '搜索框', '发送界面']);
+        ['搜索框', '发送界面', '延迟诊断']);
+    assert.equal(f.get('workspace-toggle-left').parentElement, f.get('workspace-toggle-right').parentElement);
     assert.equal(searchToggle.getAttribute('aria-controls'), search.id);
     assert.equal(sendToggle.getAttribute('aria-controls'), sender.id);
     assert.equal(searchToggle.getAttribute('aria-pressed'), 'true');

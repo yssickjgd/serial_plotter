@@ -246,14 +246,17 @@ test('probe connection choices stay in communications and acquisition settings a
 
     viewport.matches = true;
     viewport.dispatchEvent(new Event('change'));
-    assert.equal(communication.hidden, false);
+    assert.equal(communication.hidden, true);
     assert.equal(parsing.hidden, false);
+    assert.equal(f.get('engine-channels').hidden, false);
+    assert.equal(f.get('engine-channels').getAttribute('role'), 'region');
     f.get('probe-rate').focus();
     viewport.matches = false;
     viewport.dispatchEvent(new Event('change'));
     assert.equal(communication.hidden, true);
     assert.equal(parsing.hidden, false);
     assert.equal(f.document.activeElement, f.get('probe-rate'));
+    assert.equal(f.get('engine-channels').hidden, true);
     f.click('serial-primary-nav-connect');
     await f.tick(10);
     assert.equal(f.get('serial-primary-nav-connect').textContent, '断开');

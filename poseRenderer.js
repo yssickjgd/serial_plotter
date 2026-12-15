@@ -115,7 +115,7 @@
         return { faces, axes };
     }
     function draw(ctx, scene, camera, width, height) {
-        ctx.clearRect(0, 0, width, height); ctx.fillStyle = '#101010'; ctx.fillRect(0, 0, width, height);
+        ctx.clearRect(0, 0, width, height); ctx.fillStyle = '#131b24'; ctx.fillRect(0, 0, width, height);
         const projected = projectScene(scene, camera, width, height);
         for (const face of projected.faces) {
             ctx.beginPath(); face.points.forEach((p, i) => i ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.closePath();

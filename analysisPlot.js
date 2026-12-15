@@ -11,7 +11,7 @@
     const { nativeChannelEvents, rewindNativeEvents, nativeEventRate, nativeSampleDiscontinuity, frameSampleCuts } =
         typeof module !== 'undefined' ? require('./analysisSamples') : S.AnalysisSamples;
     const NS = 'http://www.w3.org/2000/svg';
-    const background = '#111111', foreground = '#d1d5db', accent = '#38bdf8';
+    const background = '#131b24', foreground = '#e4edf7', accent = '#92c7ff';
     let nextClip = 0;
     const finite = Number.isFinite;
     const clamp = (x, lo, hi) => Math.max(lo, Math.min(x, hi));

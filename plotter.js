@@ -145,9 +145,8 @@ class Plotter {
         this.ctx    = this.canvas.getContext('2d');
         this.gpuRenderer = options.gpuRenderer ?? (PlotWaveGpuRenderer
             ? new PlotWaveGpuRenderer(this.canvas, () => this._markViewDirty()) : null);
-        // 画布文本与 DOM 共用同一字体策略：英文/数字等宽，中文回退黑体
-        this.fontFamily = typeof getComputedStyle === 'function'
-            ? getComputedStyle(this.canvas).fontFamily : 'Consolas, monospace';
+        const canvasStyle = typeof getComputedStyle === 'function' ? getComputedStyle(this.canvas) : null;
+        this.fontFamily = canvasStyle?.getPropertyValue?.('--data-font')?.trim() || 'Consolas, monospace';
 
         this.channels = []; // display metadata; samples live in FrameBuffer
         this.frames = frames;
@@ -2014,7 +2013,7 @@ class Plotter {
         const gpuAvailable = this.gpuRenderer?.available;
         if (gpuAvailable) this.ctx.clearRect(0, 0, W, H);
         else {
-            this.ctx.fillStyle = '#111111'; this.ctx.fillRect(0, 0, W, H);
+            this.ctx.fillStyle = '#131b24'; this.ctx.fillRect(0, 0, W, H);
             this._drawGrid2D(plotW, plotH);
         }
         return { W, H, plotW, plotH, gpuAvailable };

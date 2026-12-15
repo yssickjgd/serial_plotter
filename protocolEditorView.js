@@ -1126,7 +1126,10 @@
                 handle.addEventListener('dragstart', event => { event.stopPropagation(); this._cancelDrag(); this.dragged = row; event.dataTransfer?.setData('text/plain', row.field.id ?? row.path); if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'; card.classList.add('is-dragging'); });
                 handle.addEventListener('dragend', () => this._cancelDrag());
                 const name = this._button(row.field.name, null, () => this._selectField(row.field), 'protocol-field-select');
-                name.setAttribute('data-field-path', this.compiled?.fieldEntries?.get(row.field.id)?.path ?? row.path); name.setAttribute('aria-pressed', String(!selectedBranch && row.field === this.selectedField));
+                const fieldPath = this.compiled?.fieldEntries?.get(row.field.id)?.path ?? row.path;
+                name.title = fieldPath;
+                name.setAttribute('data-field-path', fieldPath);
+                name.setAttribute('aria-pressed', String(!selectedBranch && row.field === this.selectedField));
                 name.addEventListener('keydown', event => { if (event.altKey && ['ArrowUp', 'ArrowDown'].includes(event.key)) { event.preventDefault(); this.selectedField = row.field; this._moveSelected(event.key === 'ArrowUp' ? -1 : 1); } });
                 const span = layout.get(row.field.id), width = span?.width;
                 const meta = this._node('span', 'protocol-field-meta');

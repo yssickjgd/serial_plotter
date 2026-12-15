@@ -112,13 +112,16 @@ test('sidebar connect button toggles one source and stays in sync with its conne
     assert.equal(button.textContent, '连接');
 });
 
-test('the desktop overview applies changes to the selected source and restores the focused panel as a tab', async t => {
+test('the wide source editor keeps channels alongside the selected tab and applies changes to the selected source', async t => {
     const f = communications(t, { wide: true });
     const panels = ['engine-communication', 'engine-parsing', 'engine-raw-records', 'engine-channels'];
-    assert.deepEqual(panels.map(id => f.get(id).hidden), [false, false, false, false]);
+    assert.deepEqual(panels.map(id => f.get(id).hidden), [false, true, true, false]);
+    const tabFor = id => f.get('data-engine').querySelector('[data-tab="' + id + '"]');
     const panelControls = ['conn-type', 'engine-mode', 'engine-raw-idle-timeout', 'engine-channel-panel'];
     for (const [index, id] of panels.entries()) {
+        tabFor(id).click();
         const panel = f.get(id);
+        assert.deepEqual(panels.filter(panelId => !f.get(panelId).hidden), id === 'engine-channels' ? [id] : [id, 'engine-channels']);
         const body = panel.querySelector('.engine-pane-body');
         assert.ok(body?.contains(f.get(panelControls[index])), id + ' keeps controls inside the scroll body');
         assert.equal(body.parentElement, panel);
@@ -128,6 +131,7 @@ test('the desktop overview applies changes to the selected source and restores t
 
     f.click('serial-source-add');
     const secondary = f.app.serialSources.get('serial-2');
+    tabFor('engine-raw-records').click();
     f.change('engine-raw-idle-timeout', '75');
     await f.app.engineView.apply();
     assert.equal(Number(secondary.capture.dataEngine.config.rawIdleTimeouts.Raw_Data), 75);

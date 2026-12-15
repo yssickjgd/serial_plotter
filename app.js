@@ -3361,6 +3361,37 @@ async function startSerialPlotterApplication() {
     for (const side of ['left', 'right']) listen(el(`sidebar-close-${side}`), 'click', () => setSidebarOpen(side, false));
     const pageTabs = el('workspace-page-tabs'), pageAdd = el('workspace-page-add');
     const pageBar = pageTabs.parentElement;
+    const pageJump = el('workspace-page-jump'), pageJumpWrap = el('workspace-page-jump-wrap');
+    const pagePicker = new S.ChannelPages.Choice(document, pageJump, {
+        filterId: 'workspace-page-jump-search', filterLabel: '搜索页面', placeholder: '搜索页面名称'
+    });
+    cleanups.push(() => pagePicker.dispose());
+    listen(pageJump, 'change', () => {
+        const page = pageState.pages.find(({ id }) => id === pageJump.value);
+        if (page && page !== currentWorkspacePage()) switchWorkspacePage(page);
+        else {
+            pageJump.value = '';
+            pagePicker.render();
+        }
+    });
+    listen(el('workspace-empty-add'), 'click', () => {
+        if (compactSidebarLayout) setSidebarOpen('right', false, false);
+        setSidebarOpen('left', true);
+        const libraryTab = el('sidebar').querySelector('[data-tab="tab-widget-library"]');
+        libraryTab?.click();
+        libraryTab?.focus();
+    });
+
+    function syncPageOverflow() {
+        const available = pageBar.clientWidth - pageAdd.offsetWidth;
+        pageJumpWrap.hidden = available <= 0 || pageTabs.scrollWidth <= available;
+        if (pageJumpWrap.hidden && !pagePicker.popup.hidden) pagePicker.close();
+    }
+
+    const pageResizeObserver = window.ResizeObserver && new window.ResizeObserver(syncPageOverflow);
+    pageResizeObserver?.observe(pageBar);
+    if (pageResizeObserver) cleanups.push(() => pageResizeObserver.disconnect());
+
     let pageRename = null, draggedPage = null, pageDrop = null;
 
     function clearPageDrop() {
@@ -3451,7 +3482,10 @@ async function startSerialPlotterApplication() {
 
     function updateWorkspacePageTab(page, group) {
         const tab = group.firstElementChild.firstElementChild;
-        if (tab.textContent !== page.name) tab.title = tab.textContent = page.name;
+        if (tab.textContent !== page.name) {
+            tab.textContent = page.name;
+            tab.title = page.name + '（双击或 F2 重命名）';
+        }
         group.children[1].setAttribute('aria-label', '复制页面「' + page.name + '」');
         group.children[2].setAttribute('aria-label', '关闭页面「' + page.name + '」');
         return tab;
@@ -3475,8 +3509,13 @@ async function startSerialPlotterApplication() {
         });
         el('workspace-viewport').setAttribute('aria-labelledby', activeTab.id);
         const activeGroup = activeTab.parentElement.parentElement;
-        const scrollTarget = activeGroup === groups.at(-1) ? pageAdd : activeTab;
-        if (scroll) scrollTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        pagePicker.update(pageState.pages.map(({ id, name }) => [id, name]), '', { placeholder: '页面列表' });
+        syncPageOverflow();
+        if (scroll) {
+            const rail = pageTabs.getBoundingClientRect(), item = activeGroup.getBoundingClientRect();
+            if (item.left < rail.left) pageTabs.scrollLeft += item.left - rail.left;
+            else if (item.right > rail.right) pageTabs.scrollLeft += item.right - rail.right;
+        }
         if (focus) activeTab.focus({ preventScroll: true });
     }
 
@@ -3879,15 +3918,15 @@ async function startSerialPlotterApplication() {
     const latencyMinimum = () => parseFloat(window.getComputedStyle?.(latencyPanel)?.minHeight) || 116;
     const workspaceChromeHeight = () => el('workspace-toolbar').offsetHeight + pageBar.offsetHeight +
         (help.hidden ? 0 : help.offsetHeight);
-    const minimumPlotHeight = 122;
-    const minimumWorkspaceHeight = () => Math.max(150, workspaceChromeHeight() + minimumPlotHeight +
+    const minimumPlotHeight = () => parseFloat(window.getComputedStyle?.(el('workspace-viewport'))?.minHeight) || 122;
+    const minimumWorkspaceHeight = () => Math.max(150, workspaceChromeHeight() + minimumPlotHeight() +
         (latencyPanel.hidden ? 0 : latencyMinimum() + latencyResizer.offsetHeight));
     function resizeViews(preferredLatencyHeight = latencyHeight) {
         workspaceArea.style.minHeight = minimumWorkspaceHeight() + 'px';
         if (!latencyPanel.hidden) {
             const minimum = latencyMinimum();
             const maximum = Math.max(minimum, workspaceArea.clientHeight - workspaceChromeHeight() -
-                latencyResizer.offsetHeight - minimumPlotHeight);
+                latencyResizer.offsetHeight - minimumPlotHeight());
             const height = Math.max(minimum, Math.min(maximum, preferredLatencyHeight));
             latencyPanel.style.height = height + 'px';
             latencyResizer.setAttribute('aria-valuemin', String(minimum));
@@ -3899,7 +3938,7 @@ async function startSerialPlotterApplication() {
         for (const id of widgets.widgets.keys()) widgets.resize(id);
     }
     syncSidebarLayout();
-    const sender = el('global-send');
+    const sender = el('global-send'), lowerTools = el('workspace-lower-tools');
     const sendResizer = el('send-resizer'), workspaceSendResizer = el('workspace-send-resizer');
     const sendResizers = [workspaceSendResizer, sendResizer];
     const lowerPanels = [
@@ -3929,8 +3968,9 @@ async function startSerialPlotterApplication() {
                 if (node.hidden) return 0;
                 return node.getBoundingClientRect().height + verticalMargin(node);
             };
-            const fixedHeight = [...main.children].filter(node => node !== workspaceArea && node !== sender)
-                .reduce((height, node) => height + outerHeight(node), 0);
+            const otherTools = [...main.children].filter(node => node !== workspaceArea && node !== lowerTools)
+                .concat([...lowerTools.children].filter(node => node !== sender));
+            const fixedHeight = otherTools.reduce((height, node) => height + outerHeight(node), 0);
             const max = Math.max(drag.minimum, main.clientHeight - padding - fixedHeight - verticalMargin(sender) - minimumWorkspaceHeight());
             const height = Math.max(drag.minimum, Math.min(max, size));
             sender.style.height = height + 'px';
@@ -3951,14 +3991,18 @@ async function startSerialPlotterApplication() {
             panel.hidden = !uiLayout[key];
             button.setAttribute('aria-pressed', String(uiLayout[key]));
         }
+        lowerTools.hidden = !uiLayout.searchOpen && !uiLayout.sendOpen;
         workspaceSendResizer.hidden = !uiLayout.searchOpen || !uiLayout.sendOpen;
         sendResizer.hidden = !uiLayout.sendOpen;
         syncSendHeight();
     }
-    for (const [key, button] of lowerPanels) listen(button, 'click', () => {
+    for (const [key, button, panel] of lowerPanels) listen(button, 'click', () => {
         if (panelDrag && !panelDrag.variable) endPanelResize(null, true);
         uiLayout[key] = !uiLayout[key];
         syncLowerPanels();
+        if (uiLayout[key] && lowerTools.scrollHeight > lowerTools.clientHeight) {
+            lowerTools.scrollTop += panel.getBoundingClientRect().top - lowerTools.getBoundingClientRect().top;
+        }
         saveSoon();
     });
     function applyUiLayout(layout) {
@@ -4062,6 +4106,7 @@ async function startSerialPlotterApplication() {
     listen(window, 'blur', () => endPanelResize(null, true));
     listen(window, 'resize', () => {
         syncSidebarLayout();
+        syncPageOverflow();
         syncSendHeight();
     });
     // Cancel native number stepping and move the enclosing scrollable area without disturbing focus.
