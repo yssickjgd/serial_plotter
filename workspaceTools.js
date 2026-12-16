@@ -145,8 +145,9 @@
             const active = this.getActiveWidget();
             this.sourceId = active && widgets.get(active.id) === active ? active.id : null;
             const eligible = id => widgets.has(id) && !widgets.get(id).view?.frames?.responseMode;
-            const desired = Object.hasOwn(selection, 'referenceId') ? selection.referenceId
-                : previous !== this.sourceId ? this.sourceId : this.referenceId;
+            const explicitReference = Object.hasOwn(selection, 'referenceId');
+            const followsActive = !explicitReference && previous !== this.sourceId;
+            const desired = explicitReference ? selection.referenceId : followsActive ? this.sourceId : this.referenceId;
             this.referenceId = !this.sourceId ? null : eligible(desired) ? desired : eligible(this.sourceId) ? this.sourceId : null;
             const references = [...widgets.values()].filter(widget => !widget.view?.frames?.responseMode);
             this.originPicker.update(references.map(widget => [widget.id, widget.title]), this.referenceId ?? '',
@@ -158,7 +159,7 @@
             this._syncSearchFields();
             this.syncPaused();
             if (previous !== this.sourceId) this._defaultAbsoluteTime();
-            if (oldReference !== this.referenceId) this.onStateChange(this.serialize());
+            if (oldReference !== this.referenceId) this.onStateChange(this.serialize(), { followsActive });
         }
 
         _syncTimeMode() {

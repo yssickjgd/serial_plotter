@@ -1355,6 +1355,33 @@ test('protocol history uses one top-level progress entry for all of its outputs'
     assert.equal(panel.hidden, true);
 });
 
+test('widget selection survives reload without validating the full configuration on every click', async t => {
+    const sessionStorage = new Map(), initial = { ...config([]), version: 4, activePageId: 'page-1', pages: [{
+        id: 'page-1', name: '数据', widgets: [wave('w1'), wave('w2')], workspace: { step: 10, rects: {} }, referenceId: 'w1'
+    }] };
+    const f = bootApplication(initial, { sessionStorage });
+    t.after(() => f.app.dispose());
+    await f.app.saveNow();
+    const previous = f.storage.get('serialplot_v3_config'), writes = f.writes;
+    f.app.workspace.activate('w2');
+    await f.tick(350);
+    assert.equal(f.app.tools.referenceId, 'w2');
+    assert.equal(f.writes, writes);
+
+    f.window.dispatchEvent({ type: 'pagehide' });
+    const restored = bootApplication(previous, { sessionStorage });
+    t.after(() => restored.app.dispose());
+    assert.equal(restored.app.widgets.activeId, 'w2');
+    assert.equal(restored.app.tools.referenceId, 'w2');
+    restored.change('monitor-search-origin', 'w1');
+    await restored.tick(350);
+    assert.equal(JSON.parse(restored.storage.get('serialplot_v3_config')).pages[0].referenceId, 'w1');
+    restored.app.workspace.activate('w1');
+    restored.app.workspace.activate('w2');
+    await restored.app.flushConfig();
+    assert.equal(JSON.parse(restored.storage.get('serialplot_v3_config')).pages[0].referenceId, 'w2');
+});
+
 test('search and default nearest reference follow the active widget without a placeholder option', async t => {
     const initial = config([wave('w1'), bytes('b1')]); initial.tools = { sourceId: 'b1', referenceId: 'w1' };
     const f = boot(t, initial);

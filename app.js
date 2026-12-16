@@ -10,7 +10,7 @@ async function startSerialPlotterApplication() {
     const WORKSPACE_RELOAD_KEY = WORKSPACE_KEY + '_reload';
     const cleanups = [], progressRows = new Map(), captureProgressSources = new Set(), rates = new Map(), draws = new Map();
     const taskProgress = el('history-rebuild-progress'), workspaceTaskSlot = el('workspace-task-slot');
-    let disposed = false, restoring = true, saveTimer = null, exporting = false, importRevision = 0;
+    let disposed = false, restoring = true, saveTimer = null, selectionPendingSave = false, exporting = false, importRevision = 0;
     let boundExportSourceId = null, boundExportFormat = null, bindingExport = false;
     let widgets = null, tools = null, exportView = null, uiFrame = null, engineView = null, workspaceChannels, python = null;
     const connectionSources = new Map();
@@ -104,6 +104,7 @@ async function startSerialPlotterApplication() {
         if (disposed || restoring || storageBlocked) return null;
         if (saveTimer !== null) clearTimeout(saveTimer);
         saveTimer = null;
+        selectionPendingSave = false;
         const revision = ++configRevision, warnings = storageWarnings;
         try {
             const config = S.WidgetConfig.validateWorkspaceConfig(getConfig());
@@ -121,7 +122,7 @@ async function startSerialPlotterApplication() {
     }
     async function flushConfig() {
         if (storageBlocked) throw storageLoadError ?? new Error('自动保存已停止');
-        if (saveTimer !== null) await saveNow();
+        if (saveTimer !== null || selectionPendingSave) await saveNow();
         return workspaceStorage.flush();
     }
     function setTaskProgress(key, label, fraction, counter = '') {
@@ -1929,7 +1930,12 @@ async function startSerialPlotterApplication() {
         onTimeProgress: progress => setTaskProgress('time-jump', progress && '正在定位时间',
             progress ? progress.done / progress.total : null,
             progress ? itemsProcessed(progress.done, progress.total, '条') : ''),
-        onStateChange: saveSoon });
+        onStateChange(_state, { followsActive }) {
+            if (disposed || restoring || switchingPage || storageBlocked) return;
+            // Selecting a widget is view state. Include it in the next config save or flush.
+            if (followsActive) selectionPendingSave = true;
+            else saveSoon();
+        } });
     exportView = new S.ExportSettingsView(document, { onChange: exportSettingsChanged });
     const widgetExportView = new S.ExportSettingsView(document, { widget: true, onChange(key) {
         saveWidgetExportProfile();
@@ -3121,7 +3127,7 @@ async function startSerialPlotterApplication() {
         const rects = Object.fromEntries(page.widgets.map(({ id }) => [id, workspace.getRect(id)]));
         workspace.restore({ ...layout, rects });
         el('workspace-step').value = String(layout.step);
-        const selected = pageSelections.get(page.id) ?? page.referenceId;
+        const selected = pageSelections.has(page.id) ? pageSelections.get(page.id) : page.referenceId;
         const id = pageState.version === 4 && widgets.widgets.has(selected) ? selected : null;
         workspace.activate(id); widgets.activate(id);
     }
@@ -4162,7 +4168,7 @@ async function startSerialPlotterApplication() {
     function dispose() {
         if (disposed) return;
         endPanelResize(null, Boolean(panelDrag?.widths));
-        if (saveTimer !== null) saveNow();
+        if (saveTimer !== null || selectionPendingSave) saveNow();
         finishWidgetPageMove(null, false);
         disposed = true; if (saveTimer !== null) clearTimeout(saveTimer);
         actionConfirmation.cancel();
@@ -4185,16 +4191,16 @@ async function startSerialPlotterApplication() {
     function recoverWorkspaceView(page) {
         const layout = page.workspace;
         // A reload can finish before the debounced IndexedDB transaction commits.
-        let pending;
+        let saved;
         try {
             const raw = globalThis.sessionStorage?.getItem(WORKSPACE_RELOAD_KEY);
             if (!raw) return false;
             globalThis.sessionStorage.removeItem(WORKSPACE_RELOAD_KEY);
-            const saved = JSON.parse(raw);
+            saved = JSON.parse(raw);
             if (saved.pageId !== undefined && saved.pageId !== page.id || saved.pageId === undefined && pageState.version === 4)
                 return false;
-            pending = saved.layout ?? saved;
         } catch { return false; }
+        const pending = saved.layout ?? saved;
         if (storageBlocked || !pending?.rects || pending.step !== layout.step ||
             !Number.isFinite(pending.zoom) || pending.zoom < 0.25 || pending.zoom > 5 ||
             pending.view !== undefined && !S.validWorkspaceView(pending.view)) return false;
@@ -4203,6 +4209,10 @@ async function startSerialPlotterApplication() {
             const rect = pending.rects[id];
             return !rect || ['x', 'y', 'width', 'height'].some(key => rect[key] !== layout.rects[id][key]);
         })) return false;
+        if (pageState.version === 4 && [saved.activeWidgetId, saved.referenceId].every(id => id === null || ids.includes(id))) {
+            pageSelections.set(page.id, saved.activeWidgetId);
+            page.referenceId = saved.referenceId;
+        }
         if (pending.zoom === layout.zoom && JSON.stringify(pending.view) === JSON.stringify(layout.view)) return false;
         layout.zoom = pending.zoom;
         if (pending.view === undefined) delete layout.view;
@@ -4220,7 +4230,8 @@ async function startSerialPlotterApplication() {
         if (!disposed && !restoring && !storageBlocked && !widgetPageMove) {
             try {
                 globalThis.sessionStorage?.setItem(WORKSPACE_RELOAD_KEY,
-                    JSON.stringify({ pageId: pageState.activePageId, layout: workspace.serialize({ committed: true }) }));
+                    JSON.stringify({ pageId: pageState.activePageId, layout: workspace.serialize({ committed: true }),
+                        activeWidgetId: widgets.activeId, referenceId: tools.referenceId }));
             }
             catch { /* Normal configuration autosave remains available. */ }
         }

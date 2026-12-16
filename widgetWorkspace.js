@@ -711,10 +711,13 @@
                 this._surfaceSize();
                 if (!cancelled && g.dropRect) this.onDrop({ type: g.type, rect: { ...g.dropRect } });
             } else {
-                if (cancelled) for (const { entry, rect } of g.group ?? [{ entry: g.entry, rect: g.rect }]) this._apply(entry, rect);
-                this._surfaceSize();
                 try { g.handle.releasePointerCapture?.(g.pointerId); } catch { /* Capture may already be released. */ }
-                if (!cancelled) this.refresh();
+                const items = g.group ?? [{ entry: g.entry, rect: g.rect }];
+                const changed = items.some(({ entry, rect }) => ['x', 'y', 'width', 'height'].some(key => entry.rect[key] !== rect[key]));
+                if (cancelled && changed) {
+                    for (const { entry, rect } of items) this._apply(entry, rect);
+                    this._surfaceSize();
+                } else if (!cancelled && (changed || g.layoutRefreshPending)) this.refresh();
             }
         }
 
@@ -874,8 +877,11 @@
             if (g) {
                 // Wrapped widget chrome can change its minimum size mid-drag.
                 // Reapply the pointer delta using that limit, without cancelling or moving the opposite edge.
-                if (g.group) this._moveGroup(g.group, g.dx ?? 0, g.dy ?? 0);
-                else if (!g.library && !g.marquee) this._change(g.entry, g.rect, g.direction, g.dx ?? 0, g.dy ?? 0);
+                if (!g.library && !g.marquee) {
+                    g.layoutRefreshPending = true;
+                    if (g.group) this._moveGroup(g.group, g.dx ?? 0, g.dy ?? 0);
+                    else this._change(g.entry, g.rect, g.direction, g.dx ?? 0, g.dy ?? 0);
+                }
                 return;
             }
             const obstacles = [];

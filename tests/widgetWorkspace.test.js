@@ -283,6 +283,30 @@ test('viewport narrowing and step changes preserve widget widths on a horizontal
     assertSeparate(f.workspace);
 });
 
+test('a title click or a drag returning to its origin does not commit the layout', () => {
+    let commits = 0;
+    const f = fixture({ onLayoutChange: () => { commits++; } });
+    const entry = f.add('a'), before = f.workspace.getRect('a');
+    commits = 0;
+    entry.handle.fire('pointerdown', { bubbles: true });
+    f.document.fire('pointerup');
+    assert.equal(f.workspace.activeId, 'a');
+    assert.equal(commits, 0);
+
+    entry.handle.fire('pointerdown');
+    f.document.fire('pointermove', { clientX: 200, clientY: 150 });
+    f.document.fire('pointermove');
+    f.document.fire('pointerup');
+    assert.deepEqual(f.workspace.getRect('a'), before);
+    assert.equal(commits, 0);
+
+    entry.handle.fire('pointerdown');
+    f.document.fire('pointermove', { clientX: 200, clientY: 150 });
+    f.document.fire('pointerup');
+    assert.equal(f.workspace.getRect('a').x, before.x + 100);
+    assert.equal(commits, 1);
+});
+
 test('title drag is scoped and Escape restores the original rectangle', () => {
     const f = fixture();
     const entry = f.add('a');
