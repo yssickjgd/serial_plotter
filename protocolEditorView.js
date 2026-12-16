@@ -143,6 +143,21 @@
             this.leftHost = this._node('aside', 'protocol-editor-components');
             this.leftHost.append(this._node('div','sidebar-section-header config-pane-heading','协议配置'));
             this.selectorHost = this._node('div','protocol-selector');
+            this.protocolSelectHost = this._node('div');
+            this.protocolOrder = this._node('div', 'protocol-order-row');
+            this.protocolOrder.hidden = true;
+            const orderLabel = this._node('div', 'protocol-order-label');
+            this.protocolPosition = this._node('span', 'protocol-order-position');
+            this.protocolPosition.setAttribute('role', 'status');
+            orderLabel.append(this._node('span', '', '列表顺序'), this.protocolPosition);
+            const orderButtons = this._node('div', 'protocol-order-buttons');
+            orderButtons.setAttribute('role', 'group');
+            orderButtons.setAttribute('aria-label', '调整当前协议的列表顺序');
+            this.protocolUp = this._iconButton('up', '当前协议在列表中上移', 'protocol-up', () => this._reorderProtocol(-1));
+            this.protocolDown = this._iconButton('down', '当前协议在列表中下移', 'protocol-down', () => this._reorderProtocol(1));
+            orderButtons.append(this.protocolUp, this.protocolDown);
+            this.protocolOrder.append(orderLabel, orderButtons);
+            this.selectorHost.append(this.protocolSelectHost, this.protocolOrder);
             const sideNav = this._node('div','protocol-side-tabs'); sideNav.setAttribute('role','tablist'); sideNav.setAttribute('aria-label','协议导航');
             this.leftButtons = new Map();
             for (const [id,title] of [['outline','结构大纲'],['edit','协议与字段编辑']]) {
@@ -393,6 +408,7 @@
             this.leftTab=id;
             for (const [key,button] of this.leftButtons) { button.setAttribute('aria-selected',String(key===id));button.tabIndex=key===id?0:-1; }
             this.outlineHost.hidden=id!=='outline';this.libraryPanel.hidden=id!=='edit';
+            this.protocolOrder.hidden = id !== 'edit' || (this.protocolUp.disabled && this.protocolDown.disabled);
             if(changing&&this.draft)(id==='outline'?this.outlineHost:this.libraryHost).scrollTop=this._navigation()[id+'Scroll'] ?? 0;
             if (this.draft) { this._navigation().leftTab=id;this._saveState(); }
         }
@@ -594,7 +610,8 @@
                 }
             }else if(action){
                 let next=[...this.dialog.querySelectorAll('[data-action]')].find(node=>node.getAttribute('data-action')===action);
-                if(next?.disabled&&['undo','redo'].includes(action))next=this.dialog.querySelector('[data-action="'+(action==='undo'?'redo':'undo')+'"]');
+                const opposite = { undo: 'redo', redo: 'undo', 'protocol-up': 'protocol-down', 'protocol-down': 'protocol-up' }[action];
+                if (next?.disabled && opposite) next = this.dialog.querySelector('[data-action="' + opposite + '"]');
                 if(next&&!next.disabled)next.focus({preventScroll:true});
             }
         }
@@ -934,12 +951,21 @@
             if (!this._hasActiveProtocol() || source[source.length - 1].id !== this.draft.id) { this.history = []; this.future = []; this._renderLibrary(); return; }
             target.push(clone(this.draft)); this._restoreDraft(source.pop());
         }
+        _reorderProtocol(delta) {
+            const index = this.library.findIndex(item => item.id === this.draft.id);
+            const next = index + delta;
+            if (index < 0 || next < 0 || next >= this.library.length) return;
+            this._publish();
+            this.library = model().reorderProtocol(this.library, this.draft.id, next);
+            this.onLibraryChange?.(clone(this.library), this.draft.id);
+            this._render();
+        }
         _renderLibrary() {
             this.libraryHost.replaceChildren();
             this.libraryFooter.replaceChildren();
-            this.selectorHost.replaceChildren();
+            this.protocolSelectHost.replaceChildren();
             const entries = this.library.map(item => [item.id, item.name ?? item.id]);
-            this._control(this.selectorHost, 'protocol-select', '协议', this.emptyLibrary ? '' : this.draft.id, 'select', id => {
+            this._control(this.protocolSelectHost, 'protocol-select', '协议', this.emptyLibrary ? '' : this.draft.id, 'select', id => {
                 const schema = this.library.find(item => item.id === id); if (!schema) return;
                 this._publish(); this.history = []; this.future = []; this.libraryId = id; this._restoreDraft(schema);
             }, this.emptyLibrary ? [['', '协议库为空']] : entries);
@@ -951,13 +977,20 @@
                 this.emptyLibrary = false; this.library.push(next); this.libraryId = id; this.history = []; this.future = []; this._restoreDraft(next);
                 this._trackNew('protocol',this.draft.id);for(const row of this._fieldRows())this._trackNew('field',row.field.id);
             };
-            this.libraryHost.append(this._node('div','section-title','协议操作'));
-            this.libraryHost.append(this._button('新建协议', 'new-protocol', () => create(false)), this._button('删除协议', 'delete-protocol', () => this._requestDelete('protocol',this.draft.id)));
-            this.libraryHost.append(this._button('导入协议','library-import',() => this.dialog.querySelector('[data-action="import-json"]').click()),this._button('导出协议','library-export',() => this.dialog.querySelector('[data-action="export-json"]').click()),this._button('复制协议', 'copy-protocol', () => create(true)));
-            const reorder = delta => { this._publish(); const index = this.library.findIndex(item => item.id === this.draft.id); this.library = model().reorderProtocol(this.library, this.draft.id, index + delta); this.onLibraryChange?.(clone(this.library), this.draft.id); this._render(); };
-            const before=this._iconButton('up','协议在列表中上移','protocol-up',()=>reorder(-1)),after=this._iconButton('down','协议在列表中下移','protocol-down',()=>reorder(1));
-            const index=this.library.findIndex(item=>item.id===this.draft.id);before.disabled=this.emptyLibrary||index<=0;after.disabled=this.emptyLibrary||index<0||index>=this.library.length-1;
-            this.libraryHost.append(before,after);
+            this.libraryHost.append(
+                this._node('div', 'section-title', '协议操作'),
+                this._button('新建协议', 'new-protocol', () => create(false)),
+                this._button('复制协议', 'copy-protocol', () => create(true)),
+                this._button('导入协议', 'library-import', () => this.dialog.querySelector('[data-action="import-json"]').click()),
+                this._button('导出协议', 'library-export', () => this.dialog.querySelector('[data-action="export-json"]').click()),
+                this._button('删除当前协议', 'delete-protocol', () => this._requestDelete('protocol', this.draft.id), 'protocol-library-delete')
+            );
+            const index = this.library.findIndex(item => item.id === this.draft.id);
+            this.protocolUp.disabled = this.emptyLibrary || index <= 0;
+            this.protocolDown.disabled = this.emptyLibrary || index < 0 || index >= entries.length - 1;
+            this.protocolOrder.hidden = this.leftTab !== 'edit' || (this.protocolUp.disabled && this.protocolDown.disabled);
+            const position = index < 0 ? '' : (index + 1) + ' / ' + entries.length;
+            if (this.protocolPosition.textContent !== position) this.protocolPosition.textContent = position;
             this.fieldActionHost=this._node('div','protocol-field-actions');this.libraryHost.append(this.fieldActionHost);this._renderFieldActions();
             this.libraryFooter.append(this._button('RoboMaster 模板', 'add-robomaster-template', () => {
                 const preset = roboMaster();
@@ -981,7 +1014,14 @@
             }
             const undo = this._button('撤销', 'undo', () => this._undo()), redo = this._button('重做', 'redo', () => this._undo(true));
             undo.disabled = !this.history.length; redo.disabled = !this.future.length;
-            this.libraryHost.append(undo, redo, this._button('检查', 'check', () => { this._validate(); this._renderDiagnostics(); this.selectBottom('issues'); }));
+            const historyActions = this._node('div', 'protocol-history-actions');
+            historyActions.setAttribute('role', 'group');
+            historyActions.setAttribute('aria-label', '编辑与检查');
+            historyActions.append(undo, redo, this._button('检查协议', 'check', () => {
+                this._validate(); this._renderDiagnostics(); this.selectBottom('issues');
+                this._selectCompactPane('structure');
+            }));
+            this.libraryHost.append(historyActions);
             if (this.emptyLibrary) for (const action of ['copy-protocol', 'delete-protocol', 'library-export']) this.libraryHost.querySelector('[data-action="' + action + '"]').disabled = true;
             this.applyButton.disabled ||= this.emptyLibrary;
         }
@@ -1482,7 +1522,7 @@
         _renderFieldActions() {
             if(!this.fieldActionHost)return;
             const field=this.selectedField, row=this._fieldRows().find(item=>item.field===field),branch=this._selectedBranch();
-            this.fieldActionHost.replaceChildren(this._node('div','section-title','字段操作'),this._node('p','hint-text','当前目标：'+(row?.path ?? '整帧')+(branch?' / '+(branch.label||branch.id):'')));
+            this.fieldActionHost.replaceChildren(this._node('div','section-title','字段操作'),this._node('p','hint-text protocol-field-target','当前目标：'+(row?.path ?? '整帧')+(branch?' / '+(branch.label||branch.id):'')));
             const add=this._button('新建字段','new-field',()=>this._newField(false));
             const child=this._button('新建子字段','new-child-field',()=>this._newField(true));
             const container=field&&['struct','repeat','choice','tlv'].includes(field.type);

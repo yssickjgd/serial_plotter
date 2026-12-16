@@ -104,7 +104,12 @@ test('protocol actions share the left editing tab and the field name stays above
     assert.ok(f.control('field.type').closest('[data-property-panel="basic"]'));
     f.view.framingSelected=true; f.view.selectedField=null; f.view._renderMessages();
     assert.ok(f.control('protocol.id').closest('[data-property-panel="advanced"]'));
-    assert.ok(f.action('protocol-up').closest('.protocol-edit-actions'));
+    assert.ok(f.action('protocol-up').closest('.protocol-selector'));
+    assert.ok(f.action('protocol-down').closest('.protocol-selector'));
+    assert.equal(f.view.protocolOrder.hidden, true);
+    assert.equal(f.action('delete-protocol').textContent, '删除当前协议');
+    assert.equal(f.action('check').textContent, '检查协议');
+    assert.equal(f.action('undo').parentNode, f.action('check').parentNode);
 });
 
 test('imported defaults require deletion confirmation even when identical to a fresh protocol', () => {
@@ -359,6 +364,10 @@ test('compact protocol panes retain field selection and widen back to the three-
     media.matches = true;
     media.dispatchEvent(new Event('change'));
     assert.deepEqual(visibility(), [false, false, true]);
+    panes.get('navigation').button.click();
+    f.action('check').click();
+    assert.equal(f.view.bottomTab, 'issues');
+    assert.deepEqual(visibility(), [false, true, false]);
     f.view.dispose();
 });
 
@@ -1738,10 +1747,24 @@ test('blocked deletion identifies referencing rules and bounds the displayed lis
 test('protocol order controls update immediately so a move can be reversed', () => {
     const a = schema(), b = schema(); b.id = 'protocol.b';
     const f = fixture({ getProtocols: () => [a, b] }); f.view.open(a);
-    f.action('select-frame').click();
-    assert.equal(f.action('protocol-up').disabled, true); f.action('protocol-down').click();
-    assert.equal(f.action('protocol-up').disabled, false); f.action('protocol-up').click();
+    f.view.selectLeft('outline');
+    assert.equal(f.view.protocolOrder.hidden, true);
+    f.view.selectLeft('edit');
+    assert.equal(f.view.protocolOrder.hidden, false);
+    assert.equal(f.view.protocolPosition.textContent, '1 / 2');
+    const up = f.action('protocol-up'), down = f.action('protocol-down');
+    assert.equal(up.disabled, true);
+    down.focus(); down.click();
+    assert.deepEqual(f.view.library.map(item => item.id), [b.id, a.id]);
+    assert.equal(f.control('protocol-select').value, a.id);
+    assert.equal(f.view.protocolPosition.textContent, '2 / 2');
+    assert.equal(down.disabled, true);
+    assert.equal(up.disabled, false);
+    assert.equal(f.document.activeElement, up);
+    up.click();
     assert.deepEqual(f.view.library.map(item => item.id), [a.id, b.id]);
+    assert.equal(f.view.protocolPosition.textContent, '1 / 2');
+    assert.equal(f.document.activeElement, down);
 });
 
 test('editing an exact uint64 selector match keeps the protocol compilable and decodes the intended branch', () => {
