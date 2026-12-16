@@ -1811,7 +1811,12 @@ async function startSerialPlotterApplication() {
             if (tools?.selectedChannels && widgets.active?.capture === capture) tools.selectedChannels = new Set([...tools.selectedChannels]
                 .filter(index => numberMap.has(index + 1)).map(index => numberMap.get(index + 1) - 1));
         },
-        onActivate() { if (!switchingPage) { tools?.syncSources(); syncExportSources(); } }
+        onActivate() {
+            if (switchingPage) return;
+            tools?.syncSources();
+            updateWidgetExportSelection();
+            syncWidgetExportAvailability();
+        }
     });
     engineView = new S.DataEngineView({ document, engine: dataEngine, controller: widgets, onChange: saveSoon,
         getPendingSourceSettings: pendingSourceSettings, checkDraftNames: checkDraftMappingNames,
@@ -2003,10 +2008,13 @@ async function startSerialPlotterApplication() {
             const settings = exportProfiles[boundExportSourceId];
             settings.format = exportFormat; el('export-format').value = exportFormat;
             exportView.applyProfile(settings.formats[exportFormat]);
-            const active = widgets.active, engine = active?.capture.dataEngine;
-            widgetExportSelection = S.widgetExportSelection(active, engine?.globals.channelNames, engine?.mode);
+            updateWidgetExportSelection();
             syncExportAvailability();
         } finally { bindingExport = false; }
+    }
+    function updateWidgetExportSelection() {
+        const active = widgets?.active, engine = active?.capture.dataEngine;
+        widgetExportSelection = S.widgetExportSelection(active, engine?.globals.channelNames, engine?.mode);
     }
     function widgetSelectionForFormat(format, refresh = false) {
         const widget = widgets.active;
@@ -2067,7 +2075,10 @@ async function startSerialPlotterApplication() {
             : '导出保留的原始记录，包含未成功解析的字节。' +
                 (associated.length ? ' 关联控件（共用缓冲区）：' + associated.join('、') + '。' : '');
         status('export-source-status', rawIssue);
-
+        syncWidgetExportAvailability();
+    }
+    function syncWidgetExportAvailability() {
+        if (!exportView || !widgets || disposed) return;
         const format = widgetExport.format, selected = widgetSelectionForFormat(format), issue = widgetExportIssue(format, selected);
         widgetExportView.sync({ busy: exporting, available: !issue, syncAvailable: Boolean(selected?.source?.frames.provenanceAt) });
         const title = widgets.active?.title;

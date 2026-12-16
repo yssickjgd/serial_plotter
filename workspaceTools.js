@@ -315,8 +315,11 @@
                 this.pending.abort?.abort();
                 this.pending.resolve(false); this.pending = null; this.onSearchProgress(null);
             }
+            const hadMatches = this.matches.length > 0;
             this.matches = []; this.currentMatch = -1; this.searchKey = null;
-            this._publish(); this._searchStatus('');
+            // Clearing an empty search must not dirty unrelated plots or redraw paused views.
+            if (hadMatches) this._publish();
+            this._searchStatus('');
         }
 
         resetNavigation() {

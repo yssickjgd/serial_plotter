@@ -157,6 +157,34 @@ test('source and default nearest reference follow activation and no active widge
     assert.equal(f.tools.sourceId, null);
 });
 
+test('activation only repaints search markers when clearing existing matches', async () => {
+    const a = widget('a', [7, 0]), b = widget('b', [7, 0]), byte = widget('byte', [7, 0], { type: 'byte' });
+    const f = fixture([a, b, byte]);
+    const navigationUpdates = [];
+    for (const entry of [a, b, byte]) {
+        const method = entry === byte ? 'setSearchResults' : 'setNavigationMarkers';
+        const apply = entry.view[method].bind(entry.view);
+        entry.view[method] = (...args) => { navigationUpdates.push(entry.id); apply(...args); };
+    }
+    f.activate('a'); f.activate('b');
+    assert.deepEqual(navigationUpdates, [], 'switching controls with no matches leaves the views alone');
+    assert.equal(f.tools.jumpToTime(), true);
+    const timeOrder = a.view.navigationMarkers.timeOrder;
+    assert.ok(Number.isFinite(timeOrder));
+    f.el('monitor-search-query').value = '7';
+    assert.equal(await f.tools.requestSearch('nearest'), true);
+    assert.equal(a.view.navigationMarkers.matches.length, 1);
+    assert.equal(byte.view.matches.length, 1);
+
+    navigationUpdates.length = 0;
+    f.activate('a'); f.activate('b');
+    assert.deepEqual(navigationUpdates, ['a', 'b', 'byte'], 'actual markers are cleared once');
+    assert.equal(a.view.navigationMarkers.timeOrder, timeOrder);
+    assert.deepEqual(a.view.navigationMarkers.matches, []);
+    assert.deepEqual(byte.view.matches, []);
+    f.tools.dispose();
+});
+
 test('nearest search immediately uses the active widget without choosing a placeholder', async () => {
     const a = widget('a', [7, 0, 7]), b = widget('b', [7, 0, 7]);
     b.view.reference = 2;

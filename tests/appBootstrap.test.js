@@ -1137,7 +1137,10 @@ test('raw export keeps its own source while parsed exports follow activation', a
     f.app.widgets.activate('w1');
     f.app.widgets.setChannelVisible(0, true);
     assert.equal(f.get('btn-widget-export').disabled, false);
+    const rawOptions = Array.from(f.get('export-source').children);
     f.app.widgets.activate('b1');
+    assert.ok(rawOptions.length > 0);
+    assert.ok(f.get('export-source').children[0] === rawOptions[0], 'activation preserves the global raw export options');
     assert.equal(f.get('btn-widget-export').disabled, true);
     assert.match(f.get('widget-export-source-status').textContent, /请选择/);
     f.change('export-format', 'binary'); f.change('export-source', 'b1'); f.app.widgets.remove('b1');
