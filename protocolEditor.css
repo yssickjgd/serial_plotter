@@ -215,11 +215,6 @@
 .protocol-branch-editor-heading .protocol-icon-button { cursor: grab; }
 .protocol-branch-editor h3 { margin: 0; font-weight: 600; }
 .protocol-shared-notice { font-size: var(--ui-note-size); color: #795100; background: #fff3d2; padding: 8px; }
-.protocol-editor-splitter { background: var(--border); touch-action: none; position: relative; cursor: col-resize; }
-.protocol-editor-splitter::after { content: ''; position: absolute; width: 1px; height: 36px; background: #8b949e; top: calc(50% - 18px); left: calc(50% - .5px); }
-.protocol-editor-splitter:hover, .protocol-editor-splitter:focus-visible { background: #b7d8ff; }
-.protocol-splitter-bottom { cursor: row-resize; }
-.protocol-splitter-bottom::after { width: 36px; height: 1px; top: calc(50% - .5px); left: calc(50% - 18px); }
 .protocol-editor-bottom { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--sidebar-bg); overflow: hidden; }
 .protocol-editor-bottom > .protocol-editor-tabs { flex: 0 0 auto; }
 .protocol-bottom-panel { min-height: 0; overflow: auto; padding: 6px 8px; flex: 1; scrollbar-gutter: stable; }

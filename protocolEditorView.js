@@ -243,7 +243,7 @@
             this._applySizes();
         }
         _splitter(side) {
-            const node = this._node('div', 'protocol-editor-splitter protocol-splitter-' + side);
+            const node = this._node('div', 'panel-divider protocol-editor-splitter protocol-splitter-' + side);
             node.setAttribute('role', 'separator'); node.setAttribute('aria-label', side === 'bottom' ? '调整验证区域高度' : side === 'left' ? '调整组件区域宽度' : '调整属性区域宽度');
             node.setAttribute('aria-orientation', side === 'bottom' ? 'horizontal' : 'vertical'); node.tabIndex = 0;
             const resize = delta => {

@@ -4028,8 +4028,8 @@ async function startSerialPlotterApplication() {
         if (cancelled && !drag.widths) setPanelSize(drag, drag.size);
         Object.assign(document.body.style, { cursor: drag.cursor, userSelect: drag.userSelect });
         try { drag.handle.releasePointerCapture?.(drag.pointerId); } catch { /* Capture may already be released. */ }
+        drag.handle.classList.remove('is-resizing');
         if (drag.widths) {
-            drag.handle.classList.remove('is-resizing');
             if (!cancelled && drag.widths[drag.columnIndex] !== drag.size) {
                 uiLayout.latencyColumnWidths = drag.widths;
                 saveNow();
@@ -4065,7 +4065,7 @@ async function startSerialPlotterApplication() {
                 size: widths ? widths[columnIndex] : panel.getBoundingClientRect()[horizontal ? 'width' : 'height'],
                 minimum: variable ? 240 : panel === latencyPanel ? latencyMinimum() : sendMinimum(),
                 cursor: document.body.style.cursor, userSelect: document.body.style.userSelect };
-            if (widths) handle.classList.add('is-resizing');
+            handle.classList.add('is-resizing');
             Object.assign(document.body.style, { cursor: horizontal ? 'ew-resize' : 'ns-resize', userSelect: 'none' });
             try { handle.setPointerCapture?.(event.pointerId); } catch { /* Document listeners still finish the drag. */ }
         });

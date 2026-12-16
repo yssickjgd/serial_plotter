@@ -224,7 +224,7 @@
         </aside>
 
         <!-- 水平分隔条：拖拽调整侧栏宽度 -->
-        <div class="h-resizer" id="h-resizer" role="separator" aria-orientation="vertical" aria-label="调整左侧栏宽度"></div>
+        <div class="panel-divider h-resizer" id="h-resizer" role="separator" aria-orientation="vertical" aria-label="调整左侧栏宽度"></div>
 
         <!-- ══ 中央：波形 + 字节流 + 定位搜索 ══ -->
         <main class="main-display" id="main-display">
@@ -304,7 +304,7 @@
                         </table>
                     </div>
                 </section>
-                <div class="send-resizer" id="workspace-latency-resizer" role="separator" aria-orientation="horizontal"
+                <div class="panel-divider send-resizer" id="workspace-latency-resizer" role="separator" aria-orientation="horizontal"
                     aria-label="调整延迟诊断面板高度" aria-controls="workspace-latency" tabindex="0" hidden></div>
                 <div class="workspace-page-bar" aria-label="工作区页面">
                     <div class="workspace-page-tabs" id="workspace-page-tabs" role="tablist" aria-label="页面"></div>
@@ -328,7 +328,7 @@
                 </div>
             </section>
             <div id="workspace-lower-tools" class="workspace-lower-tools" role="region" aria-label="搜索和发送">
-            <div class="send-resizer" id="workspace-send-resizer" role="separator" aria-orientation="horizontal" aria-label="调整绘图区和发送区域高度" aria-controls="global-send" tabindex="0"></div>
+            <div class="panel-divider panel-divider-dark send-resizer" id="workspace-send-resizer" role="separator" aria-orientation="horizontal" aria-label="调整绘图区和发送区域高度" aria-controls="global-send" tabindex="0"></div>
             <section class="navigation-panel box-border" id="navigation-panel" aria-label="时间定位和搜索" aria-describedby="nav-tools-availability">
                 <p id="nav-tools-availability" class="nav-tools-availability" role="status"></p>
                 <div class="monitor-tool-row" id="nav-time-tools">
@@ -380,7 +380,7 @@
                 </div>
             </section>
             <section class="global-send box-border" id="global-send" aria-labelledby="global-send-title">
-                <div class="send-resizer" id="send-resizer" role="separator" aria-orientation="horizontal" aria-label="调整发送区域高度" aria-controls="global-send" tabindex="0"></div>
+                <div class="panel-divider panel-divider-dark send-resizer" id="send-resizer" role="separator" aria-orientation="horizontal" aria-label="调整发送区域高度" aria-controls="global-send" tabindex="0"></div>
                 <div class="global-send-heading">
                     <h2 class="global-send-title" id="global-send-title">全局发送</h2>
                     <div class="send-tabs" role="tablist" aria-label="发送方式">
@@ -431,7 +431,7 @@
             </section>
             </div>
         </main>
-        <div class="h-resizer right-resizer" id="right-resizer" role="separator" aria-orientation="vertical" aria-label="调整监视台配置宽度"></div>
+        <div class="panel-divider h-resizer right-resizer" id="right-resizer" role="separator" aria-orientation="vertical" aria-label="调整监视台配置宽度"></div>
         <aside class="channel-sidebar" id="channel-sidebar" aria-label="监视台配置">
             <div class="inspector-heading"><div class="sidebar-section-header config-pane-heading"><span id="active-monitor-caption" aria-live="polite">控件属性</span><span id="active-widget-type" class="scope-badge active-widget-type" hidden></span></div><button id="sidebar-close-right" class="sidebar-close" type="button" aria-label="收起控件设置">收起</button></div>
             <div id="widget-selection-prompt" class="widget-selection-prompt"><strong>选择一个控件</strong><span>点击工作区中的控件，可在这里调整它的设置。也可从左侧“控件”添加新控件。</span></div>
@@ -904,7 +904,7 @@
                         <p id="serial-source-add-status" class="hint-text is-error" role="status" hidden></p>
                     </div>
                 </aside>
-                <div id="serial-source-resizer" class="serial-source-resizer" role="separator" tabindex="0"
+                <div id="serial-source-resizer" class="panel-divider serial-source-resizer" role="separator" tabindex="0"
                     aria-label="调整通讯来源栏宽" aria-controls="serial-source-sidebar" aria-orientation="vertical"></div>
                 <div id="config-serial" class="serial-source-details">
         <div id="connection-engine-panel">
