@@ -65,6 +65,14 @@
 .protocol-side-tabs .protocol-editor-button, .protocol-property-tabs .protocol-editor-button { flex: 1; min-width: 0; min-height: 30px; padding: 4px; white-space: normal; font-size: var(--ui-label-size); font-weight: 600; border: 0; border-bottom: 2px solid transparent; margin-bottom: -2px; border-radius: 0; background: transparent; color: var(--text-sub); }
 .protocol-side-tabs [aria-selected=true], .protocol-property-tabs [aria-selected=true] { color: var(--primary); background: var(--sidebar-bg); border-bottom-color: var(--primary); }
 .protocol-selector { flex: 0 0 auto; padding: 6px 8px; }
+.protocol-selector .protocol-editor-field { position: relative; }
+.protocol-full-name {
+    display: none; position: absolute; z-index: 4; inset: calc(100% + 4px) 0 auto;
+    padding: 6px 8px; border: 1px solid var(--plot-border); border-radius: var(--panel-radius);
+    background: var(--plot-surface); color: var(--plot-text); font-size: var(--ui-label-size);
+    overflow-wrap: anywhere; pointer-events: none;
+}
+.protocol-selector select:is(:hover, :focus-visible) + .protocol-full-name { display: block; }
 .protocol-order-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-block-start: 6px; }
 .protocol-order-label { display: flex; flex: 1 1 auto; justify-content: space-between; gap: 6px; color: var(--text-sub); }
 .protocol-order-position { white-space: nowrap; font-variant-numeric: tabular-nums; }

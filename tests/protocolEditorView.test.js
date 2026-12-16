@@ -368,6 +368,17 @@ test('compact protocol panes retain field selection and widen back to the three-
     f.action('check').click();
     assert.equal(f.view.bottomTab, 'issues');
     assert.deepEqual(visibility(), [false, true, false]);
+
+    panes.get('navigation').button.click();
+    f.action('new-field').click();
+    assert.deepEqual(visibility(), [false, false, true]);
+    assert.equal(document.activeElement, f.control('field.name'));
+    const fieldId = f.view.selectedField.id;
+    panes.get('navigation').button.click();
+    f.action('copy-field').click();
+    assert.deepEqual(visibility(), [false, false, true]);
+    assert.notEqual(f.view.selectedField.id, fieldId);
+    assert.equal(f.control('field.name').value, f.view.selectedField.name);
     f.view.dispose();
 });
 
@@ -1765,6 +1776,16 @@ test('protocol order controls update immediately so a move can be reversed', () 
     assert.deepEqual(f.view.library.map(item => item.id), [a.id, b.id]);
     assert.equal(f.view.protocolPosition.textContent, '1 / 2');
     assert.equal(f.document.activeElement, down);
+
+    for (const action of ['new-protocol', 'copy-protocol']) {
+        f.action(action).click();
+        assert.equal(f.view.leftTab, 'edit');
+        assert.equal(f.view.protocolOrder.hidden, false);
+        const picker = f.control('protocol-select'), tooltip = picker.parentNode.querySelector('.protocol-full-name');
+        assert.equal(picker.value, f.view.draft.id);
+        assert.equal(tooltip.textContent, f.view.draft.name);
+        assert.equal(picker.getAttribute('aria-describedby'), tooltip.id);
+    }
 });
 
 test('editing an exact uint64 selector match keeps the protocol compilable and decodes the intended branch', () => {

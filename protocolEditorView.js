@@ -921,7 +921,7 @@
             this.libraryId = this.draft.id;
             this.onLibraryChange?.(clone(this.library), this.draft.id); this.onDraft?.(clone(this.draft));
         }
-        _restoreDraft(value) {
+        _restoreDraft(value, { leftTab } = {}) {
             const changedProtocol=value.id!==this.draft?.id;
             if (value.id !== this.draft?.id) { this.history = []; this.future = []; }
             const selectedId = this.selectedField?.id, messageId = this.selectedMessage?.id;
@@ -931,9 +931,12 @@
             this.selectedMessage = this.draft.messages?.find(item => item.id === messageId) ?? this.draft.messages?.[0];
             const rows=this._fieldRows();
             this.selectedField = ancestors.map(id=>rows.find(row=>row.field.id===id)?.field).find(Boolean); this.jsonInvalid = false;
-            this.leftTab=this._navigation().leftTab==='edit'?'edit':'outline';this.propertyTab=this._navigation().propertyTab ?? 'basic';
+            const state = this._navigation();
+            if (leftTab) state.leftTab = leftTab;
+            this.leftTab = state.leftTab === 'edit' ? 'edit' : 'outline';
+            this.propertyTab = state.propertyTab ?? 'basic';
             if(changedProtocol||!this._outlineNodes().some(item=>item.key===this.outlineSelection))this.outlineSelection=null;
-            const navigation=clone(this._navigation());
+            const navigation = clone(state);
             this._advanceDraftGeneration(); this.previewRecord = null; this._render();
             if(changedProtocol)this._restoreNavigationScroll(navigation);
             this._publish();
@@ -964,17 +967,34 @@
             this.libraryHost.replaceChildren();
             this.libraryFooter.replaceChildren();
             this.protocolSelectHost.replaceChildren();
-            const entries = this.library.map(item => [item.id, item.name ?? item.id]);
-            this._control(this.protocolSelectHost, 'protocol-select', '协议', this.emptyLibrary ? '' : this.draft.id, 'select', id => {
+            const selectedName = this.draft.name ?? this.draft.id;
+            const entries = this.library.map(item => [item.id, item.id === this.draft.id ? selectedName : item.name ?? item.id]);
+            const protocolSelect = this._control(this.protocolSelectHost, 'protocol-select', '协议', this.emptyLibrary ? '' : this.draft.id, 'select', id => {
                 const schema = this.library.find(item => item.id === id); if (!schema) return;
                 this._publish(); this.history = []; this.future = []; this.libraryId = id; this._restoreDraft(schema);
             }, this.emptyLibrary ? [['', '协议库为空']] : entries);
+            if (!this.emptyLibrary) {
+                const fullName = this._node('span', 'protocol-full-name', selectedName);
+                fullName.id = this.prefix + '-full-name';
+                fullName.setAttribute('role', 'tooltip');
+                protocolSelect.setAttribute('aria-describedby', fullName.id);
+                protocolSelect.parentElement.append(fullName);
+            }
             const create = copy => {
+                if (copy) {
+                    this._publish();
+                    const copied = model().duplicateProtocol(this.library, this.draft.id);
+                    this.library = copied.protocols;
+                    this.libraryId = copied.protocol.id;
+                    this._restoreDraft(copied.protocol, { leftTab: 'edit' });
+                    return;
+                }
                 let index = 1, id; do { id = 'protocol' + index++; } while (this.library.some(item => item.id === id));
-                if (copy) { this._publish(); const copied = model().duplicateProtocol(this.library, this.draft.id); this.library = copied.protocols; this.libraryId = copied.protocol.id; this.history = []; this.future = []; this._restoreDraft(copied.protocol); return; }
-                let next = { schemaVersion: 3, id, name: '新协议', endian: 'little', framing: { maxLength: 1048576 }, messages: [{ id: id + '.frame', name: '整帧', byteLength: 0, fields: [{ id: id + '.value', name: 'value', type: 'uint8', byteLength: 1 }] }] };
-                next.id = id;
-                this.emptyLibrary = false; this.library.push(next); this.libraryId = id; this.history = []; this.future = []; this._restoreDraft(next);
+                const next = { schemaVersion: 3, id, name: '新协议', endian: 'little', framing: { maxLength: 1048576 }, messages: [{ id: id + '.frame', name: '整帧', byteLength: 0, fields: [{ id: id + '.value', name: 'value', type: 'uint8', byteLength: 1 }] }] };
+                this.emptyLibrary = false;
+                this.library.push(next);
+                this.libraryId = id;
+                this._restoreDraft(next, { leftTab: 'edit' });
                 this._trackNew('protocol',this.draft.id);for(const row of this._fieldRows())this._trackNew('field',row.field.id);
             };
             this.libraryHost.append(
@@ -1542,12 +1562,14 @@
             if(child&&!parent)throw new Error('请先选中可包含字段的结构体或具体分支');
             this._addField('uint8',parent,child?null:selected);
             this.propertyTab='basic';this._revealOutline(this.selectedField.id);this._renderMessages();
+            this._selectCompactPane('properties');
             this.propertyHost.querySelector('[data-control="field.name"]')?.focus();
         }
         _copyField() {
             const field=this.selectedField;if(!field)return;
             this._change(()=>{this.draft=model().duplicateField(this.draft,field.id);this.selectedMessage=this.draft.messages[0];const source=this._fieldRows().find(row=>row.field.id===field.id);this.selectedField=source?.owner[source.owner.indexOf(source.field)+1] ?? source?.field;});
             this._revealOutline(this.selectedField.id);this._renderMessages();
+            this._selectCompactPane('properties');
         }
         selectProperty(id) {
             if(!this.propertyPanels?.has(id))return;
