@@ -310,14 +310,12 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
         while (recoveryAttempts < RECONNECT_DELAYS.length) {
             await sleep(RECONNECT_DELAYS[recoveryAttempts], signal);
             signal.throwIfAborted();
-            const devices = await listStLinks();
-            signal.throwIfAborted();
-            if (!devices.some(device => device.serial?.toLowerCase() === serial.toLowerCase())) {
-                notify('probe-reconnect-error', '原 ST-Link 已不可用');
-                return false;
-            }
             recoveryAttempts++;
             try {
+                const devices = await listStLinks();
+                signal.throwIfAborted();
+                if (!devices.some(device => device.serial?.toLowerCase() === serial.toLowerCase()))
+                    throw new Error('当前未找到原 ST-Link');
                 const next = await openProbe(probeSettings, { signal, ...(runtime && { findRuntime: async () => runtime }) });
                 if (signal.aborted) {
                     await next.close();

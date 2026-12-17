@@ -843,7 +843,7 @@ class CaptureService {
             if (!source.rebuilding) source.parser.resumeTimers?.();
     }
 
-    endStream(boundary = { timestamp: this.wallNow(), arrival: this.now() }) {
+    endStream(boundary = { timestamp: this.wallNow(), arrival: this.now() }, { notifyBackend = true } = {}) {
         if (this.disposed) return;
         this.finishHistoryHandoff();
         this.history.markBoundary(boundary);
@@ -893,7 +893,7 @@ class CaptureService {
                 }
             }
         } finally { this.receiving = false; }
-        this.onStreamBoundary?.();
+        if (notifyBackend) this.onStreamBoundary?.();
         this._prune();
         this._safeNotify(this.onChange, null);
     }

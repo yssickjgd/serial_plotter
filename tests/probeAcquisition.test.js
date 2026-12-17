@@ -172,7 +172,11 @@ async function recoveringStLink(t, { attached = true, beforeReopen } = {}) {
         onStatus: event => events.push(event)
     }, {
         ...scheduler.options,
-        listProbeDevices: async () => ++lists === 1 || attached ? [device] : [{ ...device, serial: 'other-STLink' }],
+        listProbeDevices: async () => {
+            const attempt = ++lists;
+            return attempt === 1 || (typeof attached === 'function' ? attached(attempt) : attached)
+                ? [device] : [{ ...device, serial: 'other-STLink' }];
+        },
         openProbe: async settings => {
             const order = opens.push(settings.probeSerial);
             if (order > 1) await beforeReopen?.();
@@ -209,13 +213,23 @@ test('an unexpected ST-Link timeout reopens the same device and marks the retain
     assert.deepEqual(closes, [1, 2]);
 });
 
+test('ST-Link waits for the same probe after a temporarily empty enumeration', async t => {
+    const { scheduler, events, opens, batches } = await recoveringStLink(t, { attached: attempt => attempt >= 3 });
+    await scheduler.wake();
+    assert.deepEqual(opens, ['same-STLink']);
+    await scheduler.wake();
+    assert.deepEqual(opens, ['same-STLink', 'same-STLink']);
+    assert.deepEqual(events, ['connected', 'probe-reconnecting', 'probe-reconnect-error', 'probe-reconnected']);
+    assert.equal(batches.at(-1).discontinuity, true);
+});
+
 test('ST-Link recovery will not open a different adapter or continue after a manual close', async t => {
     await t.test('older probe is absent', async sub => {
         const { scheduler, events, opens, closes } = await recoveringStLink(sub, { attached: false });
-        await scheduler.wake();
+        for (let attempt = 0; attempt < 3; attempt++) await scheduler.wake();
         assert.deepEqual(opens, ['same-STLink']);
         assert.deepEqual(closes, [1]);
-        assert.deepEqual(events, ['connected', 'probe-reconnecting', 'probe-reconnect-error', 'error', 'disconnected']);
+        assert.deepEqual(events, ['connected', 'probe-reconnecting', ...Array(3).fill('probe-reconnect-error'), 'error', 'disconnected']);
     });
     await t.test('user cancels during retry delay', async sub => {
         const { handle, opens, closes, events } = await recoveringStLink(sub);

@@ -182,7 +182,7 @@ class NodeCapture {
     }
 
     receivePcm(source, first, rate, channels, input, metadata = {}) {
-        if (!this.activeState(source) || !source.visible) return;
+        if (!this.activeState(source) || !source.visible) return false;
         const { timestamp, discontinuity, droppedFrames } = metadata ?? {};
         if (!(input instanceof Uint8Array || input instanceof Float32Array) ||
             !Number.isSafeInteger(first) || first < 0 || !Number.isFinite(rate) || rate <= 0 ||
@@ -191,11 +191,12 @@ class NodeCapture {
         const payload = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
         const frames = payload.length / (4 * channels);
         const stamp = Number.isFinite(timestamp) ? timestamp : Date.now() - (frames - 1) * 1000 / rate;
-        if (stamp < source.captureAfter) return;
+        if (stamp < source.captureAfter) return false;
         source.sequence = first + frames;
         this.record(source, { event: 'pcm', first, rate, channels, timestamp: stamp,
             discontinuity: Boolean(discontinuity), droppedFrames: droppedFrames ?? 0 }, payload,
             { first, frames, channels, discontinuity: Boolean(discontinuity) });
+        return true;
     }
 
     receiveProbe(source, batch) {

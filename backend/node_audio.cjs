@@ -38,7 +38,7 @@ class AudioHandle {
         this.worker = audioWorker({ operation: 'capture', kind, identifier });
         this.ready = new Promise((resolve, reject) => {
             this.worker.on('message', message => {
-                if (message.type === 'failure') this.fail(message.message);
+                if (message.type === 'failure') this.fail(message.message, message.hresult);
                 if (message.type === 'packet' && !this.stopping && !this.failure) this.deliver(message);
                 if (message.type === 'ready') {
                     this.info = message.info;
@@ -61,10 +61,11 @@ class AudioHandle {
         catch (cause) { process.emitWarning(cause); }
     }
 
-    fail(message) {
+    fail(message, hresult) {
         if (this.failure) return;
         this.failure = new Error(`${this.resource}: ${message}`);
-        if (this.info && !this.stopping) this.status('error', this.failure.message);
+        if (Number.isInteger(hresult)) this.failure.hresult = hresult;
+        if (this.info && !this.stopping) this.status('error', this.failure);
     }
 
     deliver({ values, metadata, diagnostics }) {

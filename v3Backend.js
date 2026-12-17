@@ -805,6 +805,7 @@
                 this.info = header.info;
                 if (this.info && configureAudio) await configureAudio(this.info);
                 this.connected = true;
+                this.reconnecting = false;
                 if (this.visible !== visible) await this.client.request({ cmd: 'visibility', source: this.id, visible: this.visible });
                 this.statusCallback?.(true);
                 this.opening = false;
@@ -832,9 +833,19 @@
                 this.lastCursor = header.cursor;
             }
             if (header.event === 'source') {
-                if (['error', 'disconnected'].includes(header.state)) {
-                    this.connected = false;
-                    this.statusCallback?.(false, header.error ? new Error(header.error) : undefined);
+                const cause = header.error ? new Error(header.error) : undefined;
+                if (header.state === 'reconnecting') {
+                    const gap = !this.reconnecting;
+                    this.connected = this.reconnecting = true;
+                    this.statusCallback?.(true, cause, { reconnecting: true, gap, timestamp: header.timestamp });
+                } else if (header.recovered && header.state === 'connected') {
+                    this.info = header.info ?? this.info;
+                    this.connected = true;
+                    this.reconnecting = false;
+                    this.statusCallback?.(true, undefined, { recovered: true });
+                } else if (['error', 'disconnected'].includes(header.state)) {
+                    this.connected = this.reconnecting = false;
+                    this.statusCallback?.(false, cause);
                 } else if (replay && !this.connected && ['connected', 'listening'].includes(header.state)) {
                     this.connected = true;
                     this.statusCallback?.(true);
@@ -919,7 +930,8 @@
             this.stream = item.stream;
             this.info = item.info;
             this.connected = !['disconnected', 'error', 'opening'].includes(item.state);
-            this.statusCallback?.(this.connected, undefined, { gap: item.gap });
+            this.reconnecting = item.state === 'reconnecting';
+            this.statusCallback?.(this.connected, undefined, { gap: item.gap, reconnecting: this.reconnecting });
             void this.refreshArrayFormat().catch(() => {});
         }
 
@@ -954,8 +966,11 @@
         finishReplay(state, cursor) {
             this.lastCursor = cursor ?? this.lastCursor;
             if (this.connected && ['disconnected', 'error', 'opening'].includes(state)) {
-                this.connected = false;
+                this.connected = this.reconnecting = false;
                 this.statusCallback?.(false);
+            } else if (this.connected && Boolean(this.reconnecting) !== (state === 'reconnecting')) {
+                this.reconnecting = state === 'reconnecting';
+                this.statusCallback?.(true, undefined, { reconnecting: this.reconnecting });
             }
         }
 
@@ -966,14 +981,14 @@
 
         detached() {
             if (!this.connected) return;
-            this.connected = false;
+            this.connected = this.reconnecting = false;
             this.statusCallback?.(false, undefined, { detached: true });
         }
 
         async disconnect(reason) {
             if (this.client.state === 'bound') await this.client.request({ cmd: 'close', source: this.id,
                 ...(reason === 'settings-change' && { reason }) });
-            this.connected = false;
+            this.connected = this.reconnecting = false;
             this.statusCallback?.(false);
         }
 
@@ -981,7 +996,7 @@
             this.stream = null;
             this.lastCursor = 0;
             this.info = null;
-            this.connected = false;
+            this.connected = this.reconnecting = false;
             return this.client.captureRetention && this.client.state === 'bound'
                 ? this.client.request({ cmd: 'forget-capture', source: this.id }) : Promise.resolve();
         }

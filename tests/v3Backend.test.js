@@ -176,6 +176,29 @@ test('V3 binary messages preserve subarray bytes and reject truncated headers', 
     assert.throws(() => decodeV3Packet(packed.slice(0, 8)), /消息头/);
 });
 
+test('source recovery keeps the disconnect control available and delivers samples after the gap', () => {
+    const source = new PythonSource({ sources: new Map() }, 'a');
+    source.connected = true;
+    source.stream = 'stream';
+    const events = [];
+    source.onStatusChange((connected, error, info) =>
+        events.push({ connected, gap: info?.gap, reconnecting: info?.reconnecting, message: error?.message }));
+    source.onData(bytes => events.push([...bytes]));
+    source.receive({ event: 'source', stream: 'stream', cursor: 1, state: 'reconnecting', error: 'device invalidated' });
+    assert.equal(source.connected, true);
+    assert.equal(source.reconnecting, true);
+    source.receive({ event: 'source', stream: 'stream', cursor: 1, state: 'reconnecting' });
+    source.receive({ event: 'source', stream: 'stream', cursor: 2, state: 'connected', recovered: true, info: { label: 'Device' } });
+    source.receive({ event: 'bytes', stream: 'stream', cursor: 3, sequence: 0, timestamp: 100 }, Uint8Array.of(7));
+    assert.equal(source.info.label, 'Device');
+    assert.equal(source.reconnecting, false);
+    assert.deepEqual(events, [
+        { connected: true, gap: true, reconnecting: true, message: 'device invalidated' },
+        { connected: true, gap: undefined, reconnecting: undefined, message: undefined },
+        [7]
+    ]);
+});
+
 test('live Data_Array packets preserve archive bytes and join remote frames across reads', () => {
     const parser = new DataParser(), timeline = [], source = new PythonSource({ sources: new Map() }, 'a');
     source.connected = true;

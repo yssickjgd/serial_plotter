@@ -1469,11 +1469,18 @@ async function startSerialPlotterApplication() {
         });
         adapter.onStatusChange((connected, error, info) => {
             if (!current()) return;
+            source.reconnecting = Boolean(info?.reconnecting);
             if (connected) {
                 if (info?.gap) {
-                    source.capture.endStream();
+                    const timestamp = info.timestamp;
+                    const boundary = Number.isFinite(timestamp) ? { timestamp, arrival: timestamp - performance.timeOrigin } : undefined;
+                    source.capture.endStream(boundary, { notifyBackend: !source.reconnecting });
                     source.bindingMessage = adapter instanceof S.PythonSource ? '后端 · 上一段数据有缺口' :
                         '上一段数据有缺口';
+                }
+                if (source.reconnecting && sendConnectionId === source.settings.id) {
+                    sendController.stop();
+                    commandRunner.stop();
                 }
                 source.connected = true;
             } else if (info?.detached) {
@@ -2315,12 +2322,13 @@ async function startSerialPlotterApplication() {
     listen(el('btn-export'), 'click', () => { void exportData(); });
     listen(el('btn-widget-export'), 'click', () => { void exportWidgetData(); });
     function syncConnection() {
-        const sources = allConnections(), connected = sources.filter(source => source.connected).length;
+        const sources = allConnections(), reconnecting = sources.filter(source => source.reconnecting).length;
+        const connected = sources.filter(source => source.connected && !source.reconnecting).length;
         el('connection-indicator').classList.toggle('connected', connected > 0);
         const canConnect = source => python.state === 'bound' ||
             python.state === 'browser' && browserTransportSupported(source.settings);
         el('btn-connect').disabled = connectionBusy || !sources.some(source => !source.connected && canConnect(source));
-        el('serial-disconnect-all').disabled = connectionBusy || connected === 0;
+        el('serial-disconnect-all').disabled = connectionBusy || connected + reconnecting === 0;
         el('serial-source-add').disabled = connectionBusy;
         for (const source of sources) {
             const { id, mode } = source.settings;
@@ -2341,7 +2349,8 @@ async function startSerialPlotterApplication() {
         const detail = connectionBusy ? ' · 正在处理…'
             : failed ? ' · ' + failed.settings.name + '：' + failed.error
             : needsBinding ? ' · 请在配置中绑定端口' : offline ? ' · 请在配置中查看端口状态' : '';
-        status('connection-status', '已连接 ' + connected + ' / ' + sources.length + detail);
+        status('connection-status', '已连接 ' + connected + ' / ' + sources.length +
+            (reconnecting ? ' · ' + reconnecting + ' 路正在自动重连' : '') + detail);
         connectionView.syncDialog();
         renderPythonControls();
         renderSendConnections();

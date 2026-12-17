@@ -568,7 +568,7 @@ class SerialSourceView {
         const summary = description + (backend ? ' · ' + backend : '') + (settings.timeOffsetMs ?
             ' · 偏移 ' + (settings.timeOffsetMs > 0 ? '+' : '') + settings.timeOffsetMs + ' ms' : '');
         if (row.summary.textContent !== summary) row.summary.textContent = summary;
-        const state = pending ? '处理中…' : connected ? '已连接' : '已断开';
+        const state = pending ? '处理中…' : source.reconnecting ? '正在自动重连' : connected ? '已连接' : '已断开';
         const choiceState = (microphone || probe ? description : serial ? '串口' : settings.mode === 'udp' ? 'UDP' : 'TCP') + ' · ' + state + (backend ? ' · ' + backend : '');
         if (row.choiceState.textContent !== choiceState) row.choiceState.textContent = choiceState;
         const output = capture.dataEngine?.mode === 'Self_Defined_Frame' ? capture.dataEngine.recordsSource : capture.numericSource;

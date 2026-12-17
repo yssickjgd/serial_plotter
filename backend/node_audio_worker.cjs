@@ -48,7 +48,7 @@ function capture(openCapture, { kind, identifier }) {
                 sendNext();
             }
         } catch (error) {
-            parentPort.postMessage({ type: 'failure', message: error.message });
+            parentPort.postMessage({ type: 'failure', message: error.message, hresult: error.hresult });
             stop();
         }
     };
@@ -73,6 +73,6 @@ try {
         capture(wasapi.openCapture, workerData);
     }
 } catch (error) {
-    parentPort.postMessage({ type: 'failure', message: error.message });
+    parentPort.postMessage({ type: 'failure', message: error.message, hresult: error.hresult });
     parentPort.close();
 }

@@ -5,6 +5,7 @@ const { createReadStream } = require('node:fs');
 const { realpath, stat } = require('node:fs/promises');
 const { randomBytes, randomInt, timingSafeEqual } = require('node:crypto');
 const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
 const { relative, resolve, sep, extname } = require('node:path');
 const { WebSocketServer, WebSocket } = require('ws');
 const { decodeV3Packet, encodeV3Packet, decodeAnalysisJob, encodeAnalysisJob } = require('../v3Backend.js');
@@ -20,6 +21,9 @@ const queueByteLimit = 2 * 1048576;
 const captureBatchDelayMs = 8;
 const captureIdleWaitMs = 200;
 const connectionEventLimit = 256;
+const reopenDelays = [250, 750, 1500, 3000];
+const serialModes = new Set(['serial', 'bridge-serial']);
+const audioInvalidation = new Set([0x88890004, 0x88890010, 0x88890026]);
 const probeRecoveryLabels = new Map([
     ['probe-reconnecting', '正在自动重连'], ['probe-reconnect-error', '自动重连失败'], ['probe-reconnected', '已自动重连']
 ]);
@@ -292,18 +296,27 @@ class NodeBackend {
         const message = [label, endpoint, status, cause && (cause.message || cause)].filter(Boolean).join(' · ');
         this.log(message.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' '));
     }
-    sourceState(source, event, cause) {
+    sourceState(source, event, cause, details = {}) {
         if (this.sources.get(source.key) !== source) return;
         const recoveryLabel = probeRecoveryLabels.get(event);
+        const previous = source.state;
+        if (event !== 'probe-reconnect-error') {
+            if (event === 'probe-reconnecting') source.state = 'reconnecting';
+            else if (event === 'probe-reconnected') source.state = 'connected';
+            else if (event !== 'peer-disconnected') source.state = event;
+            const retainedError = event === 'disconnected' && previous === 'error' ? source.lastError : null;
+            source.lastError = cause ? String(cause.message || cause) : retainedError;
+            this.capture.record(source, { event: 'source', state: recoveryLabel ? source.state : event, timestamp: Date.now(),
+                error: source.lastError, ...(event === 'probe-reconnected' && { recovered: true, info: source.detail }), ...details });
+        }
         if (recoveryLabel) {
             this.recordConnection('source-' + event, { source, detail: cause });
             this.logSource(source, recoveryLabel, cause);
             return;
         }
-        const previous = source.state;
-        if (event !== 'peer-disconnected') source.state = event;
-        this.capture.record(source, { event: 'source', state: event, error: cause ? String(cause.message || cause) : null });
-        this.recordConnection('source-' + event, { source, detail: cause });
+        this.recordConnection('source-' + (details.recovered ? 'reconnected' : event), { source, detail: cause });
+        if (event === 'reconnecting') this.logSource(source, '正在自动重连', cause);
+        else if (details.recovered) this.logSource(source, '已自动重连');
         if (event === 'error') this.logSource(source, source.handle ? '连接错误' : '连接失败', cause);
         else if (event === 'disconnected' && previous !== event) this.logSource(source, '已断开');
         else if (event === 'peer-connected') this.logSource(source, '对端已连接');
@@ -332,8 +345,9 @@ class NodeBackend {
         const source = { key, settings, stream: identical ? old.stream : token(16), sequence: identical ? old.sequence : 0,
             visible: settings.visible !== false, state: 'opening', detail: null,
             previousProbePosition: identical && settings.mode === 'probe' ? old.probePosition ?? old.previousProbePosition : null };
-        if (settings.mode === 'probe') {
+        if (settings.mode === 'probe' || settings.mode === 'microphone' || serialModes.has(settings.mode))
             source.openAbort = new AbortController();
+        if (settings.mode === 'probe') {
             source.probeStatsRevision = ++this.probeStatsRevision;
             if (identical) source.probeStatsOffset = probeCounters(old, old.probeStatsOffset);
         }
@@ -351,26 +365,7 @@ class NodeBackend {
         if (old && !identical) this.capture.forget(old.stream);
         this.retired.delete(key);
         this.sources.set(key, source);
-        const incoming = () => this.sources.get(key) === source && source.visible;
-        let audioMetadata;
-        const callbacks = {
-            onBytes: bytes => { if (incoming() && bytes.length) this.capture.receive(source, bytes); },
-            onMetadata: metadata => { audioMetadata = metadata; },
-            onAudio: (first, rate, values, channels, metadata) => {
-                if (incoming()) this.capture.receivePcm(source, first, rate, channels, values, metadata ?? audioMetadata);
-            },
-            onSamples: batch => { if (incoming()) this.capture.receiveProbe(source, batch); },
-            onStatus: (event, cause) => this.sourceState(source, event, cause)
-        };
-        source.opening = Promise.resolve().then(async () => {
-            source.handle = await this.openTransport(settings, callbacks, { signal: source.openAbort?.signal });
-            source.handle.setPaused?.(!source.visible);
-            const info = source.handle.info;
-            if (info) source.detail = { ...info, label: info.name ?? info.adapter, trackRate: info.deviceSampleRate,
-                channels: info.channelCount ?? source.handle.channelCount,
-                ...(settings.mode === 'probe' && { kind: 'probe', sampleRate: source.handle.rate ?? info.sampleRate }) };
-            if (source.state === 'opening') this.sourceState(source, 'connected');
-        });
+        source.opening = this.attachTransport(source);
         try {
             await source.opening;
             if (this.sources.get(key) !== source) throw error('打开来源的请求已取消', 'source-closed');
@@ -388,6 +383,89 @@ class NodeBackend {
             throw cause;
         } finally { source.opening = null; }
     }
+    async attachTransport(source, recovered = false) {
+        const attempt = {}, mode = source.settings.mode;
+        source.transportAttempt = attempt;
+        const current = () => this.sources.get(source.key) === source && source.transportAttempt === attempt;
+        const incoming = () => current() && (!recovered || attempt.ready) && source.visible;
+        const offset = recovered ? source.sequence : 0;
+        let firstAudio = recovered, audioMetadata, initialStatus;
+        const callbacks = {
+            onBytes: bytes => { if (incoming() && bytes.length) this.capture.receive(source, bytes); },
+            onMetadata: metadata => { audioMetadata = metadata; },
+            onAudio: (first, rate, values, channels, metadata) => {
+                if (!incoming()) return;
+                const timing = metadata ?? audioMetadata;
+                const accepted = this.capture.receivePcm(source, first + offset, rate, channels, values,
+                    firstAudio ? { ...timing, discontinuity: true } : timing);
+                if (accepted) firstAudio = false;
+            },
+            onSamples: batch => { if (incoming()) this.capture.receiveProbe(source, batch); },
+            onStatus: (event, cause) => {
+                if (!current()) return;
+                if (!attempt.ready) { initialStatus = { event, cause }; return; }
+                const serialFault = serialModes.has(mode) && (event === 'error' || event === 'disconnected');
+                const audioFault = mode === 'microphone' && event === 'error' && audioInvalidation.has(cause?.hresult);
+                if (source.state === 'connected' && (serialFault || audioFault))
+                    this.beginTransportRecovery(source, cause);
+                else this.sourceState(source, event, cause);
+            }
+        };
+        const handle = await this.openTransport(source.settings, callbacks, { signal: source.openAbort?.signal });
+        try {
+            if (!current()) throw error('打开来源的请求已取消', 'source-closed');
+            if (['disconnected', 'error'].includes(initialStatus?.event))
+                throw error(initialStatus.cause?.message ?? initialStatus.cause ?? '设备在连接期间中断', 'source-closed');
+            const info = handle.info;
+            if (recovered && mode === 'microphone' && source.detail?.channels !== info?.channelCount)
+                throw error('音频通道数已变化，请手动重新连接以更新通道配置', 'audio-layout-changed');
+            if (info) source.detail = { ...info, label: info.name ?? info.adapter, trackRate: info.deviceSampleRate,
+                channels: info.channelCount ?? handle.channelCount,
+                ...(mode === 'probe' && { kind: 'probe', sampleRate: handle.rate ?? info.sampleRate }) };
+            handle.setPaused?.(!source.visible);
+            source.handle = handle;
+            attempt.ready = true;
+            this.sourceState(source, initialStatus?.event ?? 'connected', initialStatus?.cause,
+                recovered ? { recovered: true, info: source.detail } : {});
+        } catch (cause) {
+            if (current()) source.transportAttempt = null;
+            await handle.close();
+            throw cause;
+        }
+    }
+    beginTransportRecovery(source, cause) {
+        const previous = source.handle;
+        source.transportAttempt = null;
+        source.handle = null;
+        this.capture.reset?.(source);
+        this.sourceState(source, 'reconnecting', cause ?? '设备连接中断');
+        const signal = source.openAbort.signal;
+        if (!source.recoveredAt || performance.now() - source.recoveredAt >= 5000) source.reopenAttempts = 0;
+        source.recovery = (async () => {
+            let failure = cause;
+            try {
+                await previous.close();
+                while (source.reopenAttempts < reopenDelays.length) {
+                    await delay(reopenDelays[source.reopenAttempts++], undefined, { signal });
+                    try {
+                        await this.attachTransport(source, true);
+                        source.recoveredAt = performance.now();
+                        return;
+                    } catch (error) {
+                        if (signal.aborted) return;
+                        failure = error;
+                        this.recordConnection('source-reconnect-error', { source, detail: error });
+                        this.logSource(source, '自动重连未成功', error);
+                        if (error.code === 'audio-layout-changed') break;
+                    }
+                }
+            } catch (error) {
+                if (signal.aborted) return;
+                failure = error;
+            }
+            this.sourceState(source, 'error', '自动重连已停止 · ' + (failure?.message ?? failure ?? '设备连接中断'));
+        })().finally(() => { source.recovery = null; });
+    }
     closeSource(key, retain = false) {
         const source = this.sources.get(key);
         if (!source) {
@@ -401,7 +479,9 @@ class NodeBackend {
         source.openAbort?.abort();
         const closing = (async () => {
             await source.opening?.catch(() => {});
+            await source.recovery;
             const wasDisconnected = source.state === 'disconnected';
+            const hadTransport = source.handle || source.state === 'reconnecting';
             try {
                 await this.capture.close(source, { retain });
                 if (retain) {
@@ -416,7 +496,7 @@ class NodeBackend {
                     this.logSource(source, '断开失败', cause);
                     throw cause;
                 }
-                if (source.handle && !wasDisconnected) {
+                if (hadTransport && !wasDisconnected) {
                     this.recordConnection('source-disconnected', { source });
                     this.logSource(source, '已断开');
                 }
@@ -605,8 +685,9 @@ class NodeBackend {
             return {};
         }
         const source = this.sources.get(key);
-        if (!source?.handle) throw error('来源未连接', 'source-closed');
+        if (!source || !source.handle && source.state !== 'reconnecting') throw error('来源未连接', 'source-closed');
         if (cmd === 'send') {
+            if (!source.handle) throw error('来源正在自动重连', 'source-reconnecting');
             if (!source.handle.send) throw error('该来源不支持发送');
             await source.handle.send(payload);
             if (this.sources.get(key) === source) this.capture.record(source, { event: 'tx', timestamp: Date.now() }, payload);
@@ -615,8 +696,8 @@ class NodeBackend {
             const changed = source.visible !== (header.visible !== false);
             source.visible = header.visible !== false;
             if (changed) {
-                if (source.handle.setPaused) source.handle.setPaused(!source.visible);
-                else source.handle.discardPending?.();
+                if (source.handle?.setPaused) source.handle.setPaused(!source.visible);
+                else source.handle?.discardPending?.();
             }
             await this.capture.reset(source);
         } else if (cmd === 'array-format') await this.capture.setFormats(source, header);

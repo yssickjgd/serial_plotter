@@ -491,6 +491,77 @@ test('V3 protects active sessions, resumes disconnected owners and releases over
     assert.notEqual(fresh.session, paired.session);
 });
 
+test('audio endpoint invalidation reopens the source and keeps sample positions and the gap', async t => {
+    const drivers = [], released = [];
+    const { service, origin } = await fixture(t, { captureFactory: undefined, openTransport: async (settings, callbacks) => {
+        const id = drivers.push(callbacks);
+        assert.equal(settings.audioDeviceId, '');
+        return { info: { name: 'Default endpoint ' + id, sampleRate: 48000, channelCount: 1 },
+            close: async () => { released.push(id); } };
+    } });
+    const owner = await connection(t, origin);
+    assert.equal((await owner.request({ cmd: 'pair', code: 'test-owner-code' })).ok, true);
+    const { backend } = service;
+    const { stream } = await backend.open('microphone', { mode: 'microphone', audioDeviceId: '' });
+    const source = backend.sources.get('microphone'), pcm = new Float32Array([1, 2]);
+    drivers[0].onAudio(0, 48000, pcm, 1);
+    drivers[0].onStatus('error', Object.assign(new Error('GetBuffer (0x88890004)'), { hresult: 0x88890004 }));
+    assert.equal(source.state, 'reconnecting');
+    await source.recovery;
+    assert.equal(drivers.length, 2);
+    assert.deepEqual(released, [1]);
+    assert.equal(source.stream, stream);
+    assert.equal(source.state, 'connected');
+    assert.equal(source.detail.label, 'Default endpoint 2');
+    drivers[0].onAudio(2, 48000, pcm, 1);
+    await backend.command({ cmd: 'visibility', source: 'microphone', visible: false });
+    drivers[1].onAudio(0, 48000, pcm, 1);
+    await backend.command({ cmd: 'visibility', source: 'microphone', visible: true });
+    const cutoff = source.captureAfter;
+    drivers[1].onAudio(0, 48000, pcm, 1, { timestamp: cutoff - 1 });
+    drivers[1].onAudio(0, 48000, pcm, 1, { timestamp: cutoff });
+    const journal = backend.capture.journal;
+    const { header: last } = decodeV3Packet(journal.packetAt(stream, journal.head(stream)));
+    assert.equal(last.first, 2);
+    assert.equal(last.discontinuity, true);
+    assert.equal(source.sequence, 4);
+    assert.equal(source.captureCounts.audioFrames, 4);
+    assert.ok(backend.connectionEvents.some(event => event.type === 'source-reconnecting' && /88890004/.test(event.detail)));
+    assert.ok(backend.connectionEvents.some(event => event.type === 'source-reconnected'));
+});
+
+test('serial recovery retries the configured port and manual close cancels another recovery', async t => {
+    const drivers = [], released = [], paths = [];
+    const { service } = await fixture(t, { captureFactory: undefined, openTransport: async ({ path }, callbacks) => {
+        const id = paths.push(path);
+        if (id === 2) throw new Error('Port temporarily absent');
+        drivers.push(callbacks);
+        return { close: async () => { released.push(id); } };
+    } });
+    const { backend } = service;
+    const { stream } = await backend.open('serial', { mode: 'serial', path: 'COM518',
+        arrayFormat: { revision: 1, format: { header: [0xAB], footer: [], channels: 1, type: 'uint16', littleEndian: true } } });
+    const source = backend.sources.get('serial');
+    drivers[0].onBytes(Buffer.from([0xAB, 2]));
+    drivers[0].onStatus('disconnected');
+    assert.equal(source.state, 'reconnecting');
+    await source.recovery;
+    drivers[1].onBytes(Buffer.from([3]));
+    assert.equal(source.captureCounts.arrayRecords ?? 0, 0, 'a partial frame must not bridge a reconnect');
+    drivers[1].onBytes(Buffer.from([0xAB, 4, 5]));
+    assert.equal(source.stream, stream);
+    assert.equal(source.sequence, 6);
+    assert.equal(source.captureCounts.arrayRecords, 1);
+    assert.deepEqual(paths, ['COM518', 'COM518', 'COM518']);
+    assert.deepEqual(released, [1]);
+    assert.equal(source.state, 'connected');
+    drivers[1].onStatus('disconnected');
+    await backend.closeSource('serial', true);
+    assert.deepEqual(released, [1, 3]);
+    assert.equal(paths.length, 3);
+    assert.equal(backend.retired.get('serial').state, 'disconnected');
+});
+
 test('connection diagnostics survive a page reconnect and distinguish driver faults from requested closes', async t => {
     const drivers = new Map();
     const { origin } = await fixture(t, { captureFactory: undefined,
