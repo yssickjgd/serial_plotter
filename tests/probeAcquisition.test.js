@@ -23,6 +23,7 @@ function clock() {
             })
         },
         spend: ms => { now += ms; },
+        get waitMs() { return next?.delay; },
         async wake(ms) {
             assert.ok(next, 'the acquisition loop is waiting');
             const { resolve, delay } = next;
@@ -226,10 +227,10 @@ test('ST-Link waits for the same probe after a temporarily empty enumeration', a
 test('ST-Link recovery will not open a different adapter or continue after a manual close', async t => {
     await t.test('older probe is absent', async sub => {
         const { scheduler, events, opens, closes } = await recoveringStLink(sub, { attached: false });
-        for (let attempt = 0; attempt < 3; attempt++) await scheduler.wake();
+        for (let attempt = 0; attempt < 5; attempt++) await scheduler.wake();
         assert.deepEqual(opens, ['same-STLink']);
         assert.deepEqual(closes, [1]);
-        assert.deepEqual(events, ['connected', 'probe-reconnecting', ...Array(3).fill('probe-reconnect-error'), 'error', 'disconnected']);
+        assert.deepEqual(events, ['connected', 'probe-reconnecting', ...Array(5).fill('probe-reconnect-error'), 'error', 'disconnected']);
     });
     await t.test('user cancels during retry delay', async sub => {
         const { handle, opens, closes, events } = await recoveringStLink(sub);
@@ -252,14 +253,17 @@ test('ST-Link recovery will not open a different adapter or continue after a man
     });
 });
 
-test('ST-Link stops after three failed recovery attempts', async t => {
+test('ST-Link waits one more second each time and stops after five failed recovery attempts', async t => {
     const { scheduler, events, opens, closes } = await recoveringStLink(t, {
         beforeReopen() { throw new Error('reattach failed'); }
     });
-    for (let attempt = 0; attempt < 3; attempt++) await scheduler.wake();
-    assert.deepEqual(opens, Array(4).fill('same-STLink'));
+    for (const wait of [1000, 2000, 3000, 4000, 5000]) {
+        assert.equal(scheduler.waitMs, wait);
+        await scheduler.wake();
+    }
+    assert.deepEqual(opens, Array(6).fill('same-STLink'));
     assert.deepEqual(closes, [1]);
-    assert.deepEqual(events, ['connected', 'probe-reconnecting', ...Array(3).fill('probe-reconnect-error'), 'error', 'disconnected']);
+    assert.deepEqual(events, ['connected', 'probe-reconnecting', ...Array(5).fill('probe-reconnect-error'), 'error', 'disconnected']);
 });
 
 function ring(capacity, { epoch = 1, layout = 7 } = {}) {

@@ -10,6 +10,7 @@ const { relative, resolve, sep, extname } = require('node:path');
 const { WebSocketServer, WebSocket } = require('ws');
 const { decodeV3Packet, encodeV3Packet, decodeAnalysisJob, encodeAnalysisJob } = require('../v3Backend.js');
 const { createAnalysis, analysisWorkerCount } = require('./node_analysis.cjs');
+const deviceReconnectDelays = require('./device_reconnect_delays.cjs');
 
 const analysisLimit = 96 * 1048576;
 const liveAnalysisRequestLimit = 64 * 1024;
@@ -21,7 +22,6 @@ const queueByteLimit = 2 * 1048576;
 const captureBatchDelayMs = 8;
 const captureIdleWaitMs = 200;
 const connectionEventLimit = 256;
-const reopenDelays = [250, 750, 1500, 3000];
 const serialModes = new Set(['serial', 'bridge-serial']);
 const audioInvalidation = new Set([0x88890004, 0x88890010, 0x88890026]);
 const probeRecoveryLabels = new Map([
@@ -445,8 +445,8 @@ class NodeBackend {
             let failure = cause;
             try {
                 await previous.close();
-                while (source.reopenAttempts < reopenDelays.length) {
-                    await delay(reopenDelays[source.reopenAttempts++], undefined, { signal });
+                while (source.reopenAttempts < deviceReconnectDelays.length) {
+                    await delay(deviceReconnectDelays[source.reopenAttempts++], undefined, { signal });
                     try {
                         await this.attachTransport(source, true);
                         source.recoveredAt = performance.now();

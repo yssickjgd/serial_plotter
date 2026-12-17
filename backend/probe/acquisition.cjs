@@ -3,6 +3,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { createDirectWait } = require('./direct_wait.cjs');
 const { openSnapshotReader } = require('./snapshot.cjs');
 const { listUsbProbes } = require('./openocd-usb.cjs');
+const deviceReconnectDelays = require('../device_reconnect_delays.cjs');
 
 const sleepFor = (ms, signal) => delay(ms, undefined, { signal });
 
@@ -11,7 +12,6 @@ const MEM_AP_BOUNDARY = 1024;
 const TERMINAL_READ_ERRORS = new Set(['PROBE_TIMEOUT', 'PROBE_DISCONNECTED', 'PROBE_READ_FAILED']);
 const RECONNECTABLE_READ_ERRORS = new Set(['PROBE_TIMEOUT', 'PROBE_DISCONNECTED']);
 const NON_RECONNECTABLE_OPEN_ERRORS = new Set(['PROBE_CONFIG', 'OPENOCD_CONFIG', 'PROBE_ATTACH_FAILED']);
-const RECONNECT_DELAYS = [250, 750, 1500];
 const MAX_CONSECUTIVE_READ_REJECTIONS = 8;
 const SCALARS = new Map([
     ['int8', [1, 'readInt8', 'readInt8']], ['uint8', [1, 'readUInt8', 'readUInt8']],
@@ -303,12 +303,12 @@ async function openProbeAcquisition(settings, callbacks = {}, options = {}) {
         rememberReadTimeout(error);
         if (!serial || !RECONNECTABLE_READ_ERRORS.has(error.code)) return false;
         if (stats.publishedGroups - recoveryAt >= directRate) recoveryAttempts = 0;
-        if (recoveryAttempts >= RECONNECT_DELAYS.length) return false;
+        if (recoveryAttempts >= deviceReconnectDelays.length) return false;
         notify('probe-reconnecting', error.message);
         await closeProbe();
         const runtime = probe.info?.runtime;
-        while (recoveryAttempts < RECONNECT_DELAYS.length) {
-            await sleep(RECONNECT_DELAYS[recoveryAttempts], signal);
+        while (recoveryAttempts < deviceReconnectDelays.length) {
+            await sleep(deviceReconnectDelays[recoveryAttempts], signal);
             signal.throwIfAborted();
             recoveryAttempts++;
             try {
